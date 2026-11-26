@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from layercut.core.media_probe import IMAGE_EXTENSIONS
 from layercut.core.models import (
     BlendMode,
+    CanvasCallout,
     Clip,
     Project,
     TrackKind,
+    evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    resolve_callout_attachment,
 )
 from layercut.paths import find_ffmpeg
 
@@ -249,7 +252,159 @@ def _prepare_video_clip_chains(
     return [f"{','.join(parts)}[{out_label}]"]
 
 
-def build_filter_complex(project: Project) -> FilterGraphSpec:
+@dataclass(frozen=True)
+class _CalloutMotionSpec:
+    w_expr: str | None
+    h_expr: str | None
+    x_expr: str
+    y_expr: str
+    dynamic_scale: bool
+    dynamic_overlay: bool
+    static_scale: float
+    static_opacity: float
+    op_expr_T: str | None
+
+
+def _resolve_callout_motion_exprs(
+    callout: CanvasCallout,
+    project: Project,
+) -> _CalloutMotionSpec:
+    """Return scale, overlay, and opacity expressions for fixed or clip-attached callouts."""
+    resolved = resolve_callout_attachment(callout, project)
+    if resolved is None or len(resolved[1].keyframes) <= 1:
+        st = evaluate_callout_state(callout, project, callout.timeline_start)
+        assert st is not None
+        return _CalloutMotionSpec(
+            w_expr=None,
+            h_expr=None,
+            x_expr=_offset_expr("(W-w)/2", st.offset_x),
+            y_expr=_offset_expr("(H-h)/2", st.offset_y),
+            dynamic_scale=False,
+            dynamic_overlay=False,
+            static_scale=st.scale,
+            static_opacity=st.opacity,
+            op_expr_T=None,
+        )
+
+    _track, clip = resolved
+    kfs = clip.keyframes
+    scales = [max(1e-4, callout.scale * kf.scale) for kf in kfs]
+    xs = [kf.offset_x + callout.offset_x * kf.scale for kf in kfs]
+    ys = [kf.offset_y + callout.offset_y * kf.scale for kf in kfs]
+    ops = [min(1.0, max(0.0, callout.opacity * kf.opacity)) for kf in kfs]
+
+    dynamic_scale = (max(scales) - min(scales)) >= 1e-6
+    dynamic_x = (max(xs) - min(xs)) >= 1e-6
+    dynamic_y = (max(ys) - min(ys)) >= 1e-6
+    dynamic_opacity = (max(ops) - min(ops)) >= 1e-6
+
+    w_expr: str | None = None
+    h_expr: str | None = None
+    if dynamic_scale:
+        s_expr = _build_piecewise_linear_expr(
+            [(clip.timeline_start + kf.time_offset, s) for kf, s in zip(kfs, scales)],
+            time_var="t",
+        )
+        w_expr = f"max(2,round(iw*({s_expr})))"
+        h_expr = f"max(2,round(ih*({s_expr})))"
+
+    if dynamic_x:
+        ox_expr = _build_piecewise_linear_expr(
+            [(clip.timeline_start + kf.time_offset, x_val) for kf, x_val in zip(kfs, xs)],
+            time_var="t",
+        )
+        x_expr = f"'((W-w)/2+({ox_expr}))'"
+    else:
+        x_expr = _offset_expr("(W-w)/2", xs[0])
+
+    if dynamic_y:
+        oy_expr = _build_piecewise_linear_expr(
+            [(clip.timeline_start + kf.time_offset, y_val) for kf, y_val in zip(kfs, ys)],
+            time_var="t",
+        )
+        y_expr = f"'((H-h)/2+({oy_expr}))'"
+    else:
+        y_expr = _offset_expr("(H-h)/2", ys[0])
+
+    op_expr_T = (
+        _build_piecewise_linear_expr(
+            [(clip.timeline_start + kf.time_offset, op_val) for kf, op_val in zip(kfs, ops)],
+            time_var="T",
+        )
+        if dynamic_opacity
+        else None
+    )
+
+    return _CalloutMotionSpec(
+        w_expr=w_expr,
+        h_expr=h_expr,
+        x_expr=x_expr,
+        y_expr=y_expr,
+        dynamic_scale=dynamic_scale,
+        dynamic_overlay=dynamic_scale or dynamic_x or dynamic_y,
+        static_scale=scales[0],
+        static_opacity=ops[0],
+        op_expr_T=op_expr_T,
+    )
+
+
+def _prepare_callout_chains(
+    callout: CanvasCallout,
+    input_index: int,
+    fps: int,
+    out_label: str,
+    step_idx: int,
+    *,
+    apply_opacity: bool,
+    motion: _CalloutMotionSpec,
+) -> list[str]:
+    """Build PTS-aligned trim, optional native-pixel scaling, and static/dynamic opacity chains."""
+    pts_expr = f"PTS-STARTPTS+{callout.timeline_start:.6f}/TB"
+    scale_filter: str | None = None
+    if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
+        scale_filter = f"scale=w='{motion.w_expr}':h='{motion.h_expr}':flags=bilinear:eval=frame"
+    elif abs(motion.static_scale - 1.0) >= 1e-6:
+        scale_filter = (
+            f"scale=w='max(2,round(iw*{motion.static_scale:.6f}))':"
+            f"h='max(2,round(ih*{motion.static_scale:.6f}))':flags=bilinear"
+        )
+
+    if apply_opacity and motion.op_expr_T is not None:
+        tail_filters = f"{scale_filter},format=rgba" if scale_filter is not None else "format=rgba"
+        return [
+            f"[{input_index}:v]"
+            f"trim=start=0.000000:duration={callout.duration:.6f},"
+            f"fps={fps},setpts={pts_expr},format=rgba,split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
+            f"color=c=black:s=2x2:r={fps}:d={callout.duration:.6f},"
+            f"setpts={pts_expr},format=gray,"
+            f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
+            f"[v_ca0_{step_idx}]alphaextract[v_caraw_{step_idx}]",
+            f"[v_op_s_{step_idx}][v_caraw_{step_idx}]scale2ref=flags=neighbor[v_op_m_{step_idx}][v_caref_{step_idx}]",
+            f"[v_caref_{step_idx}][v_op_m_{step_idx}]blend=all_mode=multiply[v_camod_{step_idx}]",
+            f"[v_crgb_{step_idx}][v_camod_{step_idx}]alphamerge,{tail_filters}[{out_label}]",
+        ]
+
+    parts = [
+        f"[{input_index}:v]"
+        f"trim=start=0.000000:duration={callout.duration:.6f}",
+        f"fps={fps}",
+        f"setpts={pts_expr}",
+        "format=rgba",
+    ]
+    if apply_opacity and motion.static_opacity < 1.0:
+        parts.append(f"colorchannelmixer=aa={motion.static_opacity:.6f}")
+    if scale_filter is not None:
+        parts.append(scale_filter)
+        parts.append("format=rgba")
+
+    return [f"{','.join(parts)}[{out_label}]"]
+
+
+def build_filter_complex(
+    project: Project,
+    *,
+    callout_images: Mapping[str, Path | str] | None = None,
+) -> FilterGraphSpec:
     """Compile a Project into a deterministic RGB filter_complex graph and 48kHz audio mix."""
     total_duration = project.duration
     if total_duration <= 0.0:
@@ -262,26 +417,86 @@ def build_filter_complex(project: Project) -> FilterGraphSpec:
     chains: list[str] = []
     next_input_idx = 0
 
-    def register_input(clip: Clip, *, is_image: bool) -> int:
+    def register_image_input(path_str: str, duration: float) -> int:
         nonlocal next_input_idx
         idx = next_input_idx
         next_input_idx += 1
+        input_args.extend(
+            [
+                "-loop",
+                "1",
+                "-framerate",
+                str(fps),
+                "-t",
+                f"{duration:.6f}",
+                "-i",
+                path_str,
+            ]
+        )
+        return idx
+
+    def register_input(clip: Clip, *, is_image: bool) -> int:
         if is_image:
-            input_args.extend(
-                [
-                    "-loop",
-                    "1",
-                    "-framerate",
-                    str(fps),
-                    "-t",
-                    f"{clip.duration:.6f}",
-                    "-i",
-                    clip.source_path,
-                ]
+            return register_image_input(clip.source_path, clip.duration)
+        nonlocal next_input_idx
+        idx = next_input_idx
+        next_input_idx += 1
+        input_args.extend(["-i", clip.source_path])
+        return idx
+
+    def append_blended_overlay(
+        base_in: str,
+        base_out: str,
+        layer_label: str,
+        step_idx: int,
+        *,
+        ff_mode: str,
+        x_expr: str,
+        y_expr: str,
+        eval_suffix: str,
+        enable_expr: str,
+        static_opacity: float,
+        op_expr_T: str | None,
+    ) -> None:
+        chains.append(
+            f"color=c=black@0.0:s={canvas_w}x{canvas_h}:r={fps}:d={total_duration:.6f},"
+            f"format=rgba[v_lbg_{step_idx}]"
+        )
+        chains.append(
+            f"[v_lbg_{step_idx}][{layer_label}]"
+            f"overlay=x={x_expr}:y={y_expr}{eval_suffix}:format=rgb:eof_action=pass:enable='{enable_expr}',"
+            f"format=rgba,split=2[v_lrgb_{step_idx}][v_la_src_{step_idx}]"
+        )
+        chains.append(f"[{base_in}]split=2[v_bblend_src_{step_idx}][v_bkeep_{step_idx}]")
+        chains.append(f"[v_bblend_src_{step_idx}]format=gbrp[v_bblend_{step_idx}]")
+        chains.append(f"[v_lrgb_{step_idx}]format=gbrp[v_tblend_{step_idx}]")
+        chains.append(
+            f"[v_bblend_{step_idx}][v_tblend_{step_idx}]blend=all_mode={ff_mode},format=rgba[v_blended_rgb_{step_idx}]"
+        )
+        chains.append(f"[v_la_src_{step_idx}]alphaextract[v_la_{step_idx}]")
+        if op_expr_T is not None:
+            chains.append(
+                f"color=c=black:s=2x2:r={fps}:d={total_duration:.6f},"
+                f"setpts=PTS-STARTPTS,format=gray,"
+                f"geq=lum='round(255*clip({op_expr_T},0,1))',"
+                f"scale=w={canvas_w}:h={canvas_h}:flags=neighbor[v_op_mask_{step_idx}]"
+            )
+            chains.append(f"[v_la_{step_idx}][v_op_mask_{step_idx}]blend=all_mode=multiply[v_la_mod_{step_idx}]")
+            chains.append(
+                f"[v_blended_rgb_{step_idx}][v_la_mod_{step_idx}]alphamerge[v_blended_rgba_{step_idx}]"
             )
         else:
-            input_args.extend(["-i", clip.source_path])
-        return idx
+            opacity_suffix = (
+                f",colorchannelmixer=aa={static_opacity:.6f}"
+                if static_opacity < 1.0
+                else ""
+            )
+            chains.append(
+                f"[v_blended_rgb_{step_idx}][v_la_{step_idx}]alphamerge{opacity_suffix}[v_blended_rgba_{step_idx}]"
+            )
+        chains.append(
+            f"[v_bkeep_{step_idx}][v_blended_rgba_{step_idx}]overlay=format=rgb,format=rgba[{base_out}]"
+        )
 
     # Base opaque black canvas spanning [0, total_duration].
     chains.append(
@@ -360,44 +575,79 @@ def build_filter_complex(project: Project) -> FilterGraphSpec:
                         motion=motion,
                     )
                 )
-                chains.append(
-                    f"color=c=black@0.0:s={canvas_w}x{canvas_h}:r={fps}:d={total_duration:.6f},"
-                    f"format=rgba[v_lbg_{k}]"
+                append_blended_overlay(
+                    base_in,
+                    base_out,
+                    clip_label,
+                    k,
+                    ff_mode=ff_mode,
+                    x_expr=motion.x_expr,
+                    y_expr=motion.y_expr,
+                    eval_suffix=eval_suffix,
+                    enable_expr=enable_expr,
+                    static_opacity=motion.static_opacity,
+                    op_expr_T=motion.op_expr_T,
+                )
+
+    # Composite active CanvasCallout pins on top of V1-V4 in project.callouts order.
+    if callout_images:
+        for callout in project.callouts:
+            png_path = callout_images.get(callout.id)
+            if png_path is None:
+                continue
+            c_idx = register_image_input(str(png_path), callout.duration)
+            k = video_step
+            video_step += 1
+            base_in = f"v_base_{k}"
+            base_out = f"v_base_{k + 1}"
+            callout_label = f"v_callout_{k}"
+
+            motion = _resolve_callout_motion_exprs(callout, project)
+            eval_suffix = ":eval=frame" if motion.dynamic_overlay else ""
+            enable_expr = f"gte(t,{callout.timeline_start:.6f})*lt(t,{callout.timeline_end:.6f})"
+
+            ff_mode = FFMPEG_BLEND_MODES[callout.blend_mode]
+            if ff_mode is None:
+                chains.extend(
+                    _prepare_callout_chains(
+                        callout,
+                        c_idx,
+                        fps,
+                        callout_label,
+                        k,
+                        apply_opacity=True,
+                        motion=motion,
+                    )
                 )
                 chains.append(
-                    f"[v_lbg_{k}][{clip_label}]"
+                    f"[{base_in}][{callout_label}]"
                     f"overlay=x={motion.x_expr}:y={motion.y_expr}{eval_suffix}:format=rgb:eof_action=pass:enable='{enable_expr}',"
-                    f"format=rgba,split=2[v_lrgb_{k}][v_la_src_{k}]"
+                    f"format=rgba[{base_out}]"
                 )
-                chains.append(f"[{base_in}]split=2[v_bblend_src_{k}][v_bkeep_{k}]")
-                chains.append(f"[v_bblend_src_{k}]format=gbrp[v_bblend_{k}]")
-                chains.append(f"[v_lrgb_{k}]format=gbrp[v_tblend_{k}]")
-                chains.append(
-                    f"[v_bblend_{k}][v_tblend_{k}]blend=all_mode={ff_mode},format=rgba[v_blended_rgb_{k}]"
+            else:
+                chains.extend(
+                    _prepare_callout_chains(
+                        callout,
+                        c_idx,
+                        fps,
+                        callout_label,
+                        k,
+                        apply_opacity=False,
+                        motion=motion,
+                    )
                 )
-                chains.append(f"[v_la_src_{k}]alphaextract[v_la_{k}]")
-                if motion.op_expr_T is not None:
-                    chains.append(
-                        f"color=c=black:s=2x2:r={fps}:d={total_duration:.6f},"
-                        f"setpts=PTS-STARTPTS,format=gray,"
-                        f"geq=lum='round(255*clip({motion.op_expr_T},0,1))',"
-                        f"scale=w={canvas_w}:h={canvas_h}:flags=neighbor[v_op_mask_{k}]"
-                    )
-                    chains.append(f"[v_la_{k}][v_op_mask_{k}]blend=all_mode=multiply[v_la_mod_{k}]")
-                    chains.append(
-                        f"[v_blended_rgb_{k}][v_la_mod_{k}]alphamerge[v_blended_rgba_{k}]"
-                    )
-                else:
-                    opacity_suffix = (
-                        f",colorchannelmixer=aa={motion.static_opacity:.6f}"
-                        if motion.static_opacity < 1.0
-                        else ""
-                    )
-                    chains.append(
-                        f"[v_blended_rgb_{k}][v_la_{k}]alphamerge{opacity_suffix}[v_blended_rgba_{k}]"
-                    )
-                chains.append(
-                    f"[v_bkeep_{k}][v_blended_rgba_{k}]overlay=format=rgb,format=rgba[{base_out}]"
+                append_blended_overlay(
+                    base_in,
+                    base_out,
+                    callout_label,
+                    k,
+                    ff_mode=ff_mode,
+                    x_expr=motion.x_expr,
+                    y_expr=motion.y_expr,
+                    eval_suffix=eval_suffix,
+                    enable_expr=enable_expr,
+                    static_opacity=motion.static_opacity,
+                    op_expr_T=motion.op_expr_T,
                 )
 
     chains.append(f"[v_base_{video_step}]format=yuv420p[vout]")
@@ -458,6 +708,7 @@ def build_export_command(
     *,
     video_encoder: str = "libx264",
     ffmpeg_bin: str | Path | None = None,
+    callout_images: Mapping[str, Path | str] | None = None,
 ) -> list[str]:
     """Assemble the full FFmpeg CLI argument vector for exporting a Project to MP4."""
     if video_encoder not in SUPPORTED_VIDEO_ENCODERS:
@@ -466,7 +717,7 @@ def build_export_command(
         )
 
     ffmpeg_exe = Path(ffmpeg_bin) if ffmpeg_bin is not None else find_ffmpeg()
-    spec = build_filter_complex(project)
+    spec = build_filter_complex(project, callout_images=callout_images)
 
     if video_encoder == "h264_nvenc":
         encoder_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]

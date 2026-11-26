@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import Project, ResolutionPreset
 from layercut.preview.audio_player import PreviewAudioPlayer, audio_state_signature
+from layercut.preview.callout_renderer import build_callout_layer_frames
 from layercut.preview.gl_preview import (
     CpuPreviewCanvas,
     GLPreviewWidget,
@@ -82,6 +83,9 @@ class PreviewPanel(QFrame):
     playheadChanged = Signal(float)
     presetChanged = Signal(object, int)
     clipSelected = Signal(object)
+    calloutSelected = Signal(object)
+    calloutDropRequested = Signal(float, float)
+    calloutDropArmedChanged = Signal(bool)
     liveTransformChanged = Signal()
     transformDragCommitted = Signal(dict, dict, object, object, str)
 
@@ -131,6 +135,8 @@ class PreviewPanel(QFrame):
 
         self._overlay = PreviewOverlayWidget(self)
         self._overlay.clipSelected.connect(self.clipSelected.emit)
+        self._overlay.calloutSelected.connect(self.calloutSelected.emit)
+        self._overlay.calloutDropRequested.connect(self.calloutDropRequested.emit)
         self._overlay.liveTransformChanged.connect(self.liveTransformChanged.emit)
         self._overlay.transformDragCommitted.connect(self.transformDragCommitted.emit)
         self._viewport_container = _ViewportContainer(self._stack, self._overlay, self)
@@ -157,6 +163,14 @@ class PreviewPanel(QFrame):
         self._step_fwd_btn.setToolTip("Step forward 1 frame (Right)")
         self._step_fwd_btn.clicked.connect(lambda: self.step_frames(1))
         transport.addWidget(self._step_fwd_btn)
+
+        self._callout_pin_btn = QPushButton("📍 Callout Pin (P)")
+        self._callout_pin_btn.setObjectName("pinActionButton")
+        self._callout_pin_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_pin_btn.setCheckable(True)
+        self._callout_pin_btn.setToolTip("Arm callout pin placement, then click the video frame (P)")
+        self._callout_pin_btn.toggled.connect(self._on_callout_pin_toggled)
+        transport.addWidget(self._callout_pin_btn)
 
         transport.addStretch(1)
 
@@ -192,8 +206,33 @@ class PreviewPanel(QFrame):
     def overlay(self) -> PreviewOverlayWidget:
         return self._overlay
 
+    @property
+    def is_callout_drop_armed(self) -> bool:
+        return self._callout_pin_btn.isChecked()
+
+    def set_callout_drop_armed(self, armed: bool) -> None:
+        flag = bool(armed)
+        if self._callout_pin_btn.isChecked() != flag:
+            blocker = QSignalBlocker(self._callout_pin_btn)
+            self._callout_pin_btn.setChecked(flag)
+            _ = blocker
+            self._overlay.set_callout_drop_armed(flag)
+            self.calloutDropArmedChanged.emit(flag)
+        else:
+            self._overlay.set_callout_drop_armed(flag)
+
+    def toggle_callout_drop_armed(self) -> None:
+        self.set_callout_drop_armed(not self.is_callout_drop_armed)
+
+    def _on_callout_pin_toggled(self, checked: bool) -> None:
+        self._overlay.set_callout_drop_armed(checked)
+        self.calloutDropArmedChanged.emit(checked)
+
     def set_selected_clip(self, clip_id: str | None) -> None:
         self._overlay.set_selected_clip(clip_id)
+
+    def set_selected_callout(self, callout_id: str | None) -> None:
+        self._overlay.set_selected_callout(callout_id)
 
     def set_project(
         self,
@@ -285,12 +324,14 @@ class PreviewPanel(QFrame):
             return
         self._generation_id += 1
         snapshot = Project.from_dict(self._project.to_dict())
+        callout_layers = build_callout_layer_frames(snapshot, self._playhead_sec)
         self._worker.request_render(
             self._generation_id,
             snapshot,
             self._playhead_sec,
             self._media_catalog,
             use_cpu_composite=self._use_cpu_fallback,
+            extra_top_layers=callout_layers,
         )
 
     def _on_playback_tick(self) -> None:

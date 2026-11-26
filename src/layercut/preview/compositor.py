@@ -29,6 +29,7 @@ class LayerFrame:
     blend_mode: BlendMode = BlendMode.NORMAL
     opacity: float = 1.0
     transform: Transform = field(default_factory=Transform)
+    fit_to_canvas: bool = True
 
 
 @dataclass(frozen=True)
@@ -61,19 +62,24 @@ def compute_layer_placement(
     canvas_w: int,
     canvas_h: int,
     transform: Transform,
+    *,
+    fit_to_canvas: bool = True,
 ) -> LayerPlacement:
-    """Compute aspect-preserving fit and top-down canvas placement matching ffmpeg_builder.py."""
+    """Compute layer placement matching ffmpeg_builder.py (aspect-fit or native 1:1 pixels)."""
     safe_src_w = max(1, int(src_w))
     safe_src_h = max(1, int(src_h))
     safe_canvas_w = max(1, int(canvas_w))
     safe_canvas_h = max(1, int(canvas_h))
 
-    target_w = safe_canvas_w * transform.scale
-    target_h = safe_canvas_h * transform.scale
-    fit = min(target_w / safe_src_w, target_h / safe_src_h)
-
-    draw_w = safe_src_w * fit
-    draw_h = safe_src_h * fit
+    if fit_to_canvas:
+        target_w = safe_canvas_w * transform.scale
+        target_h = safe_canvas_h * transform.scale
+        fit = min(target_w / safe_src_w, target_h / safe_src_h)
+        draw_w = safe_src_w * fit
+        draw_h = safe_src_h * fit
+    else:
+        draw_w = safe_src_w * transform.scale
+        draw_h = safe_src_h * transform.scale
 
     x0 = (safe_canvas_w - draw_w) / 2.0 + transform.offset_x
     y0 = (safe_canvas_h - draw_h) / 2.0 + transform.offset_y
@@ -155,7 +161,14 @@ def composite_layers_cpu(
             continue
 
         src_h, src_w = layer.rgba.shape[:2]
-        placement = compute_layer_placement(src_w, src_h, canvas_w, canvas_h, layer.transform)
+        placement = compute_layer_placement(
+            src_w,
+            src_h,
+            canvas_w,
+            canvas_h,
+            layer.transform,
+            fit_to_canvas=layer.fit_to_canvas,
+        )
 
         x0 = int(round(placement.u0 * out_w))
         y0 = int(round(placement.v0 * out_h))

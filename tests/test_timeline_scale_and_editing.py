@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 
 from layercut.core.editing import (
+    add_callout,
     add_clip_to_track,
     add_marker,
     clamp_clip_move,
     compute_fill_frame_scale,
     create_default_project,
+    delete_callout,
     delete_clip,
     delete_marker,
     ensure_standard_tracks,
@@ -22,19 +24,25 @@ from layercut.core.editing import (
     evaluate_clip_transform,
     find_adjacent_keyframe_time,
     find_adjacent_marker,
+    find_callout,
     is_media_compatible_with_track,
+    move_callout,
     move_clip,
     move_marker,
     remove_clip_keyframe_at,
     split_clip_at_playhead,
+    trim_callout_left,
+    trim_callout_right,
     trim_clip_left,
     trim_clip_right,
+    update_callout,
     update_marker,
     upsert_clip_keyframe,
 )
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
     BlendMode,
+    CalloutStyle,
     Clip,
     Project,
     Track,
@@ -314,3 +322,58 @@ def test_keyframe_upsert_clamp_trim_and_split_continuity() -> None:
     assert left.keyframes == []
     assert left.transform.offset_x == pytest.approx(-100.0)
     assert left.opacity == pytest.approx(0.4)
+
+
+def test_callout_editing_crud_detachment_and_snap_targets() -> None:
+    project = create_default_project()
+    v1 = project.tracks[0]
+    clip = Clip(id="clip-v1", source_path="clip.mp4", timeline_start=0.0, duration=3.0)
+    v1.clips.append(clip)
+
+    c = add_callout(
+        project,
+        text="Café",
+        timeline_start=0.5,
+        duration=2.0,
+        offset_x=10.0,
+        offset_y=-20.0,
+        style=CalloutStyle.POINTER_TAG,
+        attached_clip_id=clip.id,
+    )
+    assert find_callout(project, c.id) is c
+    assert project.duration == pytest.approx(3.0)
+
+    assert update_callout(
+        project,
+        c.id,
+        text="Montréal",
+        style=CalloutStyle.STORY_PILL,
+        color="#3b82f6",
+        font_size=36,
+        opacity=0.85,
+        scale=1.25,
+    ) is True
+    assert c.text == "Montréal" and c.style is CalloutStyle.STORY_PILL
+    assert c.color == "#3b82f6" and c.font_size == 36
+
+    assert move_callout(project, c.id, 1.5) is True
+    assert c.timeline_start == pytest.approx(1.5)
+    assert project.duration == pytest.approx(3.5)
+
+    assert trim_callout_left(project, c.id, 2.0) is True
+    assert c.timeline_start == pytest.approx(2.0)
+    assert c.duration == pytest.approx(1.5)
+
+    assert trim_callout_right(project, c.id, 4.25) is True
+    assert c.timeline_end == pytest.approx(4.25)
+
+    scale = TimelineScale(pixels_per_second=100.0)
+    targets = scale.project_snap_targets(project)
+    assert 2.0 in targets and 4.25 in targets
+
+    # Deleting the attached clip cleanly detaches attached_clip_id -> None
+    assert delete_clip(project, clip.id) is True
+    assert c.attached_clip_id is None
+
+    assert delete_callout(project, c.id) is True
+    assert find_callout(project, c.id) is None

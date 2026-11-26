@@ -31,16 +31,21 @@ from layercut.core.editing import (
     add_clip_to_track,
     add_marker,
     clamp_clip_move,
+    delete_callout,
     delete_clip,
     delete_marker,
     find_adjacent_marker,
+    find_callout,
     find_clip_and_track,
     find_marker,
     is_media_compatible_with_track,
+    move_callout,
     move_clip,
     move_marker,
     remove_clip_keyframe_at,
     split_clip_at_playhead,
+    trim_callout_left,
+    trim_callout_right,
     trim_clip_left,
     trim_clip_right,
     update_marker,
@@ -49,6 +54,7 @@ from layercut.core.editing import (
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
 from layercut.core.models import (
     BlendMode,
+    CanvasCallout,
     Clip,
     Project,
     TimelineMarker,
@@ -65,6 +71,7 @@ from layercut.ui.theme import format_timecode
 from layercut.ui.timeline_scale import TimelineScale
 
 RULER_HEIGHT_PX = 28
+CALLOUT_LANE_HEIGHT_PX = 32
 TRACK_HEIGHT_PX = 46
 TRACK_GAP_PX = 2
 EDGE_TRIM_HANDLE_PX = 6
@@ -166,6 +173,7 @@ class _TimelineCanvas(QWidget):
 
         self._drag_mode: str | None = None
         self._drag_clip_id: str | None = None
+        self._drag_callout_id: str | None = None
         self._drag_marker_id: str | None = None
         self._drag_before_dict: dict[str, Any] | None = None
         self._drag_grab_offset_sec: float = 0.0
@@ -187,17 +195,50 @@ class _TimelineCanvas(QWidget):
         audios = [t for t in project.tracks if t.kind is TrackKind.AUDIO]
         return list(reversed(videos)) + audios
 
+    def _callout_lane_y_bounds(self) -> tuple[float, float]:
+        top = float(RULER_HEIGHT_PX) - self._scroll_y_px
+        return top, top + CALLOUT_LANE_HEIGHT_PX
+
     def _track_y_bounds(self, visual_index: int) -> tuple[float, float]:
-        top = float(RULER_HEIGHT_PX + visual_index * (TRACK_HEIGHT_PX + TRACK_GAP_PX)) - self._scroll_y_px
+        tracks_start = float(RULER_HEIGHT_PX + CALLOUT_LANE_HEIGHT_PX + TRACK_GAP_PX)
+        top = tracks_start + float(visual_index * (TRACK_HEIGHT_PX + TRACK_GAP_PX)) - self._scroll_y_px
         return top, top + TRACK_HEIGHT_PX
 
     def _track_at_y(self, y_px: float) -> Track | None:
         if y_px < RULER_HEIGHT_PX:
             return None
-        idx = int((y_px - RULER_HEIGHT_PX + self._scroll_y_px) // (TRACK_HEIGHT_PX + TRACK_GAP_PX))
+        tracks_start = float(RULER_HEIGHT_PX + CALLOUT_LANE_HEIGHT_PX + TRACK_GAP_PX)
+        rel_y = y_px + self._scroll_y_px - tracks_start
+        if rel_y < 0.0:
+            return None
+        idx = int(rel_y // (TRACK_HEIGHT_PX + TRACK_GAP_PX))
         tracks = self._visual_tracks()
         if 0 <= idx < len(tracks):
             return tracks[idx]
+        return None
+
+    def _callout_rect(self, callout: CanvasCallout, top: float) -> QRectF:
+        x0 = self._scale.time_to_x(callout.timeline_start)
+        x1 = self._scale.time_to_x(callout.timeline_end)
+        return QRectF(x0, top + 4.0, max(6.0, x1 - x0), CALLOUT_LANE_HEIGHT_PX - 8.0)
+
+    def _hit_test_callout(self, x_px: float, y_px: float) -> tuple[CanvasCallout, str] | None:
+        if x_px < self._scale.header_width_px or y_px < RULER_HEIGHT_PX:
+            return None
+        project = self._owner.project
+        if project is None:
+            return None
+        top, bottom = self._callout_lane_y_bounds()
+        if not (top <= y_px <= bottom):
+            return None
+        for callout in reversed(project.callouts):
+            rect = self._callout_rect(callout, top)
+            if rect.contains(x_px, y_px):
+                if x_px - rect.left() <= EDGE_TRIM_HANDLE_PX and rect.width() > 14.0:
+                    return callout, "trim_callout_left"
+                if rect.right() - x_px <= EDGE_TRIM_HANDLE_PX and rect.width() > 14.0:
+                    return callout, "trim_callout_right"
+                return callout, "move_callout"
         return None
 
     def _header_toggle_rects(self, top: float) -> tuple[QRectF, QRectF]:
@@ -232,6 +273,7 @@ class _TimelineCanvas(QWidget):
         *,
         exclude_clip_id: str | None = None,
         exclude_marker_id: str | None = None,
+        exclude_callout_id: str | None = None,
         include_playhead: bool = True,
     ) -> list[float]:
         return self._scale.project_snap_targets(
@@ -239,6 +281,7 @@ class _TimelineCanvas(QWidget):
             playhead_sec=(self._owner.playhead_seconds if include_playhead else None),
             exclude_clip_id=exclude_clip_id,
             exclude_marker_id=exclude_marker_id,
+            exclude_callout_id=exclude_callout_id,
         )
 
     def _hit_test_marker(self, x_px: float, y_px: float) -> TimelineMarker | None:
@@ -355,13 +398,62 @@ class _TimelineCanvas(QWidget):
                 painter.setPen(QColor("#94a3b8"))
                 painter.drawText(int(round(x_px)) + 4, 13, f"{t_sec:.1f}s")
 
-        # Track lanes, headers, and clips (clipped below the sticky ruler)
+        # Track lanes, Callouts lane, headers, and clips (clipped below the sticky ruler)
         painter.save()
         painter.setClipRect(QRectF(0.0, float(RULER_HEIGHT_PX), w, max(0.0, h - float(RULER_HEIGHT_PX))))
         tracks = self._visual_tracks()
         selected_id = self._owner.selected_clip_id
+        selected_callout_id = self._owner.selected_callout_id
         project = self._owner.project
         pin_tol = 0.5 / float(max(1, project.fps if project is not None else 30))
+
+        # Compact Callouts lane above V4
+        ctop, cbot = self._callout_lane_y_bounds()
+        if cbot >= float(RULER_HEIGHT_PX) and ctop <= h:
+            painter.fillRect(QRectF(header_w, ctop, max(0.0, w - header_w), CALLOUT_LANE_HEIGHT_PX), QColor("#171923"))
+            painter.setPen(QPen(QColor("#262b38"), 1.0))
+            painter.drawLine(0, int(cbot), int(w), int(cbot))
+
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            painter.setPen(QColor("#fbbf24"))
+            callout_count = len(project.callouts) if project is not None else 0
+            header_lbl = f"Callouts ({callout_count})" if callout_count else "Callouts"
+            painter.drawText(12, int(ctop + 20), header_lbl)
+
+            if project is not None and project.callouts:
+                c_clip_top = max(float(RULER_HEIGHT_PX), ctop)
+                c_clip_h = max(0.0, min(h, cbot) - c_clip_top)
+                if c_clip_h > 0.0:
+                    painter.save()
+                    painter.setClipRect(QRectF(header_w, c_clip_top, max(0.0, w - header_w), c_clip_h))
+                    for callout in project.callouts:
+                        crect = self._callout_rect(callout, ctop)
+                        if crect.right() < header_w or crect.left() > w:
+                            continue
+                        is_sel = callout.id == selected_callout_id
+                        base_col = QColor(callout.color)
+                        if not base_col.isValid():
+                            base_col = QColor("#f59e0b")
+                        fill = QColor(base_col.red(), base_col.green(), base_col.blue(), 175 if is_sel else 125)
+                        border = QColor("#fef3c7") if is_sel else base_col.lighter(120)
+                        painter.setBrush(fill)
+                        painter.setPen(QPen(border, 2.0 if is_sel else 1.0))
+                        painter.drawRoundedRect(crect, 4.0, 4.0)
+
+                        if is_sel and crect.width() > 16.0:
+                            painter.setPen(QPen(QColor("#fef3c7"), 1.5))
+                            painter.drawLine(int(crect.left() + 3), int(crect.top() + 5), int(crect.left() + 3), int(crect.bottom() - 5))
+                            painter.drawLine(int(crect.right() - 3), int(crect.top() + 5), int(crect.right() - 3), int(crect.bottom() - 5))
+
+                        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+                        painter.setPen(QColor("#ffffff"))
+                        prefix = "📎 " if callout.attached_clip_id else "📍 "
+                        painter.drawText(
+                            crect.adjusted(6.0, 0.0, -6.0, 0.0),
+                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                            f"{prefix}{callout.text}",
+                        )
+                    painter.restore()
         for idx, track in enumerate(tracks):
             top, bottom = self._track_y_bounds(idx)
             if bottom < float(RULER_HEIGHT_PX) or top > h:
@@ -650,9 +742,23 @@ class _TimelineCanvas(QWidget):
             self._owner.set_playhead(kf_time, emit_signal=True)
             self._drag_mode = None
             self._drag_clip_id = None
+            self._drag_callout_id = None
             self._drag_marker_id = None
             self._drag_before_dict = None
             self._did_exceed_click_slop = False
+            return
+
+        callout_hit = self._hit_test_callout(x, y)
+        if callout_hit is not None:
+            callout, mode = callout_hit
+            self._owner.select_callout(callout.id)
+            self._press_pos = QPointF(x, y)
+            self._did_exceed_click_slop = False
+            self._drag_mode = mode
+            self._drag_callout_id = callout.id
+            self._drag_clip_id = None
+            self._drag_before_dict = self._owner.project.to_dict()
+            self._drag_grab_offset_sec = self._scale.x_to_time(x) - callout.timeline_start
             return
 
         hit = self._hit_test_clip(x, y)
@@ -663,6 +769,7 @@ class _TimelineCanvas(QWidget):
             self._did_exceed_click_slop = False
             self._drag_mode = mode
             self._drag_clip_id = clip.id
+            self._drag_callout_id = None
             self._drag_before_dict = self._owner.project.to_dict()
             self._drag_grab_offset_sec = self._scale.x_to_time(x) - clip.timeline_start
             return
@@ -702,6 +809,58 @@ class _TimelineCanvas(QWidget):
             if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
                 scrub_t = self._scale.snap_time(scrub_t, self._snap_targets(include_playhead=False))
             self._owner.set_playhead(scrub_t, emit_signal=True)
+            return
+
+        if self._drag_mode == "move_callout" and self._drag_callout_id is not None:
+            if not self._did_exceed_click_slop:
+                return
+            callout = find_callout(project, self._drag_callout_id)
+            if callout is None:
+                return
+            raw_start = max(0.0, self._scale.x_to_time(x) - self._drag_grab_offset_sec)
+            if self._owner.snap_enabled:
+                targets = self._snap_targets(exclude_callout_id=callout.id)
+                snapped_start = self._scale.snap_time(raw_start, targets)
+                if abs(snapped_start - raw_start) > 1e-6:
+                    raw_start = snapped_start
+                else:
+                    snapped_end = self._scale.snap_time(raw_start + callout.duration, targets)
+                    if abs(snapped_end - (raw_start + callout.duration)) > 1e-6:
+                        raw_start = max(0.0, snapped_end - callout.duration)
+            if move_callout(project, callout.id, raw_start):
+                self._owner.notify_live_mutation()
+            return
+
+        if self._drag_mode == "trim_callout_left" and self._drag_callout_id is not None:
+            callout = find_callout(project, self._drag_callout_id)
+            if callout is None:
+                return
+            desired = self._scale.x_to_time(x)
+            if self._owner.snap_enabled:
+                desired = self._scale.snap_time(desired, self._snap_targets(exclude_callout_id=callout.id))
+            if trim_callout_left(
+                project,
+                callout.id,
+                desired,
+                min_duration=self._minimum_clip_duration(),
+            ):
+                self._owner.notify_live_mutation()
+            return
+
+        if self._drag_mode == "trim_callout_right" and self._drag_callout_id is not None:
+            callout = find_callout(project, self._drag_callout_id)
+            if callout is None:
+                return
+            desired = self._scale.x_to_time(x)
+            if self._owner.snap_enabled:
+                desired = self._scale.snap_time(desired, self._snap_targets(exclude_callout_id=callout.id))
+            if trim_callout_right(
+                project,
+                callout.id,
+                desired,
+                min_duration=self._minimum_clip_duration(),
+            ):
+                self._owner.notify_live_mutation()
             return
 
         if self._drag_mode == "move" and self._drag_clip_id is not None:
@@ -779,6 +938,11 @@ class _TimelineCanvas(QWidget):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             return
 
+        callout_hover = self._hit_test_callout(x, y)
+        if callout_hover is not None and callout_hover[1] in ("trim_callout_left", "trim_callout_right"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            return
+
         hit = self._hit_test_clip(x, y)
         if hit is not None and hit[2] in ("trim_left", "trim_right"):
             self.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -804,10 +968,25 @@ class _TimelineCanvas(QWidget):
                     if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
                         target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
                 self._owner.set_playhead(target_t, emit_signal=True)
+        elif self._drag_mode == "move_callout" and not self._did_exceed_click_slop:
+            target_t = self._scale.x_to_time(x)
+            if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
+            self._owner.set_playhead(target_t, emit_signal=True)
         elif self._drag_mode == "scrub_empty" and not self._did_exceed_click_slop:
             self._owner.select_clip(None)
+            self._owner.select_callout(None)
         elif (
-            self._drag_mode in ("move", "trim_left", "trim_right", "move_marker")
+            self._drag_mode
+            in (
+                "move",
+                "trim_left",
+                "trim_right",
+                "move_marker",
+                "move_callout",
+                "trim_callout_left",
+                "trim_callout_right",
+            )
             and self._drag_before_dict is not None
             and self._owner.project is not None
         ):
@@ -818,12 +997,16 @@ class _TimelineCanvas(QWidget):
                     "trim_left": "Trim clip start",
                     "trim_right": "Trim clip end",
                     "move_marker": "Move marker",
+                    "move_callout": "Move callout",
+                    "trim_callout_left": "Trim callout start",
+                    "trim_callout_right": "Trim callout end",
                 }[self._drag_mode]
-                target_sel = (
-                    self._owner.selected_clip_id
-                    if self._drag_mode == "move_marker"
-                    else self._drag_clip_id
-                )
+                if self._drag_mode == "move_marker":
+                    target_sel = self._owner.selected_callout_id or self._owner.selected_clip_id
+                elif self._drag_mode in ("move_callout", "trim_callout_left", "trim_callout_right"):
+                    target_sel = self._drag_callout_id
+                else:
+                    target_sel = self._drag_clip_id
                 self._owner.commit_live_mutation(
                     self._drag_before_dict,
                     after_dict,
@@ -833,6 +1016,7 @@ class _TimelineCanvas(QWidget):
                 )
         self._drag_mode = None
         self._drag_clip_id = None
+        self._drag_callout_id = None
         self._drag_marker_id = None
         self._drag_before_dict = None
         self._did_exceed_click_slop = False
@@ -866,6 +1050,17 @@ class _TimelineCanvas(QWidget):
                 self._owner.delete_marker_by_id(marker.id)
             elif chosen in color_actions:
                 self._owner.set_marker_color(marker.id, color_actions[chosen])
+            return
+
+        callout_hit = self._hit_test_callout(x, y)
+        if callout_hit is not None:
+            callout, _mode = callout_hit
+            self._owner.select_callout(callout.id)
+            menu = QMenu(self)
+            delete_act = menu.addAction("Delete Callout")
+            chosen = menu.exec(event.globalPos())
+            if chosen is delete_act:
+                self._owner.delete_callout_by_id(callout.id)
             return
 
         diamond_hit = self._hit_test_clip_diamond(x, y)
@@ -999,10 +1194,11 @@ class _TimelineCanvas(QWidget):
 
 
 class TimelineWidget(QFrame):
-    """Bottom multi-track timeline (V4-V1, A1-A2) with zoom, snap, and undo integration."""
+    """Bottom multi-track timeline (Callouts, V4-V1, A1-A2) with zoom, snap, and undo."""
 
     playheadChanged = Signal(float)
     selectionChanged = Signal(object)
+    calloutSelectionChanged = Signal(object)
     projectMutated = Signal(dict, dict, object, object, str)
     liveRefreshRequested = Signal()
     statusMessage = Signal(str)
@@ -1016,6 +1212,7 @@ class TimelineWidget(QFrame):
         self._media_catalog: Mapping[str, MediaInfo] = {}
         self._playhead_sec: float = 0.0
         self._selected_clip_id: str | None = None
+        self._selected_callout_id: str | None = None
         self._snap_enabled: bool = True
 
         self._waveform_cache = WaveformCache(use_disk_cache=True)
@@ -1041,7 +1238,7 @@ class TimelineWidget(QFrame):
 
         self._delete_btn = QPushButton("Delete")
         self._delete_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self._delete_btn.clicked.connect(self.delete_selected_clip)
+        self._delete_btn.clicked.connect(self.delete_selected)
         toolbar.addWidget(self._delete_btn)
 
         self._add_pin_btn = QPushButton("◆ Add Pin (K)")
@@ -1128,6 +1325,10 @@ class TimelineWidget(QFrame):
         return self._selected_clip_id
 
     @property
+    def selected_callout_id(self) -> str | None:
+        return self._selected_callout_id
+
+    @property
     def snap_enabled(self) -> bool:
         return self._snap_enabled
 
@@ -1142,6 +1343,9 @@ class TimelineWidget(QFrame):
         if self._selected_clip_id is not None and find_clip_and_track(project, self._selected_clip_id) is None:
             self._selected_clip_id = None
             self.selectionChanged.emit(None)
+        if self._selected_callout_id is not None and find_callout(project, self._selected_callout_id) is None:
+            self._selected_callout_id = None
+            self.calloutSelectionChanged.emit(None)
         self.sync_zoom_and_scroll()
         self._refresh_pin_button_state()
 
@@ -1156,9 +1360,22 @@ class TimelineWidget(QFrame):
             self.playheadChanged.emit(self._playhead_sec)
 
     def select_clip(self, clip_id: str | None) -> None:
+        if clip_id is not None and self._selected_callout_id is not None:
+            self._selected_callout_id = None
+            self.calloutSelectionChanged.emit(None)
         if self._selected_clip_id != clip_id:
             self._selected_clip_id = clip_id
             self.selectionChanged.emit(clip_id)
+        self._canvas.update()
+        self._refresh_pin_button_state()
+
+    def select_callout(self, callout_id: str | None) -> None:
+        if callout_id is not None and self._selected_clip_id is not None:
+            self._selected_clip_id = None
+            self.selectionChanged.emit(None)
+        if self._selected_callout_id != callout_id:
+            self._selected_callout_id = callout_id
+            self.calloutSelectionChanged.emit(callout_id)
         self._canvas.update()
         self._refresh_pin_button_state()
 
@@ -1352,6 +1569,27 @@ class TimelineWidget(QFrame):
         self.commit_live_mutation(before, after, before_sel, None, "Delete clip")
         return True
 
+    def delete_callout_by_id(self, callout_id: str) -> bool:
+        """Delete a CanvasCallout by id as an undoable action."""
+        if self._project is None:
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_callout_id or self._selected_clip_id
+        if not delete_callout(self._project, callout_id):
+            return False
+        after = self._project.to_dict()
+        after_sel = None if self._selected_callout_id == callout_id else before_sel
+        if self._selected_callout_id == callout_id:
+            self.select_callout(None)
+        self.commit_live_mutation(before, after, before_sel, after_sel, "Delete callout")
+        return True
+
+    def delete_selected(self) -> bool:
+        """Delete whichever callout or clip is currently selected."""
+        if self._selected_callout_id is not None:
+            return self.delete_callout_by_id(self._selected_callout_id)
+        return self.delete_selected_clip()
+
     def add_marker_at_playhead(
         self,
         label: str = "",
@@ -1501,7 +1739,12 @@ class TimelineWidget(QFrame):
             self._hscroll.setValue(int(round(self._scale.scroll_x_px)))
 
         num_tracks = max(6, len(self._canvas._visual_tracks()))
-        tracks_content_h = num_tracks * (TRACK_HEIGHT_PX + TRACK_GAP_PX) + 4
+        tracks_content_h = (
+            CALLOUT_LANE_HEIGHT_PX
+            + TRACK_GAP_PX
+            + num_tracks * (TRACK_HEIGHT_PX + TRACK_GAP_PX)
+            + 4
+        )
         tracks_vp_h = max(1, self._canvas.height() - RULER_HEIGHT_PX)
         max_vscroll = max(0, tracks_content_h - tracks_vp_h)
         clamped_vy = min(self._canvas._scroll_y_px, float(max_vscroll))

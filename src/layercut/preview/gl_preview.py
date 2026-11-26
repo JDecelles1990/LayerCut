@@ -263,7 +263,14 @@ class GLCompositorRenderer:
             tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
             tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
 
-            placement = compute_layer_placement(src_w, src_h, canvas_w, canvas_h, layer.transform)
+            placement = compute_layer_placement(
+                src_w,
+                src_h,
+                canvas_w,
+                canvas_h,
+                layer.transform,
+                fit_to_canvas=layer.fit_to_canvas,
+            )
 
             self._fbo_b.bind()
             gl.glViewport(0, 0, render_w, render_h)
@@ -526,7 +533,7 @@ class PreviewDecodeWorker(QThread):
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._cancel_current = threading.Event()
-        self._pending: tuple[int, Project, float, dict[str, MediaInfo], bool] | None = None
+        self._pending: tuple[int, Project, float, dict[str, MediaInfo], bool, tuple[LayerFrame, ...]] | None = None
 
     def request_render(
         self,
@@ -536,6 +543,7 @@ class PreviewDecodeWorker(QThread):
         media_catalog: Mapping[str, MediaInfo],
         *,
         use_cpu_composite: bool = False,
+        extra_top_layers: Sequence[LayerFrame] = (),
     ) -> None:
         """Schedule a frame decode, coalescing any superseded unstarted request."""
         with self._lock:
@@ -545,6 +553,7 @@ class PreviewDecodeWorker(QThread):
                 float(timestamp_sec),
                 dict(media_catalog),
                 bool(use_cpu_composite),
+                tuple(extra_top_layers),
             )
             self._cancel_current.set()
             self._wake.set()
@@ -564,7 +573,7 @@ class PreviewDecodeWorker(QThread):
             if job is None:
                 continue
 
-            gen_id, project_snap, ts, catalog, use_cpu = job
+            gen_id, project_snap, ts, catalog, use_cpu, extra_top_layers = job
             layers = self._decoder.decode_project_layers(
                 project_snap,
                 ts,
@@ -573,6 +582,9 @@ class PreviewDecodeWorker(QThread):
             )
             if self._stop.is_set() or self._cancel_current.is_set():
                 continue
+
+            if extra_top_layers:
+                layers.extend(extra_top_layers)
 
             canvas_size = project_snap.resolution.dimensions
             render_size = compute_preview_render_size(canvas_size)

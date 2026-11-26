@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,8 @@ from PySide6.QtWidgets import (
 )
 
 from layercut.core.models import Project, ResolutionPreset
+from layercut.paths import cache_dir
+from layercut.preview.callout_renderer import export_callout_pngs
 from layercut.render.exporter import (
     ExportCancelledError,
     ExportError,
@@ -71,12 +76,14 @@ class ExportWorker(QThread):
         project_snapshot: Project,
         output_path: Path,
         cancel_event: threading.Event,
+        callout_images: Mapping[str, Path] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._project = project_snapshot
         self._output_path = output_path
         self._cancel_event = cancel_event
+        self._callout_images = dict(callout_images) if callout_images else None
 
     def run(self) -> None:
         try:
@@ -86,6 +93,7 @@ class ExportWorker(QThread):
                 on_progress=self.progressChanged.emit,
                 cancel_event=self._cancel_event,
                 prefer_nvenc=True,
+                callout_images=self._callout_images,
             )
         except ExportCancelledError:
             self.exportCancelled.emit()
@@ -108,6 +116,7 @@ class ExportDialog(QDialog):
         self._source_project = project
         self._cancel_event = threading.Event()
         self._worker: ExportWorker | None = None
+        self._temp_callout_dir: Path | None = None
         self._export_start_mono: float = 0.0
 
         layout = QVBoxLayout(self)
@@ -219,18 +228,37 @@ class ExportDialog(QDialog):
         snapshot.fps = fps
 
         self._cancel_event.clear()
+        self._cleanup_callout_temp_dir()
+        callout_images: dict[str, Path] | None = None
+        if snapshot.callouts:
+            callout_root = cache_dir(ensure_exists=True) / "callouts"
+            callout_root.mkdir(parents=True, exist_ok=True)
+            self._temp_callout_dir = Path(tempfile.mkdtemp(prefix="export_", dir=str(callout_root)))
+            callout_images = export_callout_pngs(snapshot, self._temp_callout_dir)
+
         self._progress_bar.setValue(0)
         self._status_label.setText("Starting FFmpeg export...")
         self._export_start_mono = time.monotonic()
         self._set_running_state(True)
         self._elapsed_timer.start()
 
-        self._worker = ExportWorker(snapshot, Path(out_str), self._cancel_event, self)
+        self._worker = ExportWorker(
+            snapshot,
+            Path(out_str),
+            self._cancel_event,
+            callout_images=callout_images,
+            parent=self,
+        )
         self._worker.progressChanged.connect(self._on_progress)
         self._worker.exportFinished.connect(self._on_finished)
         self._worker.exportCancelled.connect(self._on_cancelled)
         self._worker.exportFailed.connect(self._on_failed)
         self._worker.start()
+
+    def _cleanup_callout_temp_dir(self) -> None:
+        if self._temp_callout_dir is not None:
+            shutil.rmtree(self._temp_callout_dir, ignore_errors=True)
+            self._temp_callout_dir = None
 
     def _update_elapsed_label(self) -> None:
         elapsed = max(0.0, time.monotonic() - self._export_start_mono)
@@ -248,6 +276,7 @@ class ExportDialog(QDialog):
     def _on_finished(self, result: ExportResult) -> None:
         self._elapsed_timer.stop()
         self._worker = None
+        self._cleanup_callout_temp_dir()
         self._progress_bar.setValue(100)
         badge = "NVENC" if result.encoder_used == "h264_nvenc" else "x264"
         self._encoder_badge.setText(f"{badge} ({result.encoder_used})")
@@ -265,6 +294,7 @@ class ExportDialog(QDialog):
     def _on_cancelled(self) -> None:
         self._elapsed_timer.stop()
         self._worker = None
+        self._cleanup_callout_temp_dir()
         self._status_label.setText("Export cancelled")
         self._progress_bar.setValue(0)
         self._set_running_state(False)
@@ -272,6 +302,7 @@ class ExportDialog(QDialog):
     def _on_failed(self, detail: str) -> None:
         self._elapsed_timer.stop()
         self._worker = None
+        self._cleanup_callout_temp_dir()
         self._status_label.setText("Export failed")
         self._set_running_state(False)
         QMessageBox.critical(self, "Export Failed", detail)
@@ -290,5 +321,6 @@ class ExportDialog(QDialog):
             self._worker.wait(5000)
         if self._probe_worker.isRunning():
             self._probe_worker.wait(2000)
+        self._cleanup_callout_temp_dir()
         self._elapsed_timer.stop()
         super().closeEvent(event)

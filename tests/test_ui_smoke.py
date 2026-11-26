@@ -12,7 +12,7 @@ from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication, QLineEdit, QSplitter
 
 from layercut.core.editing import compute_fill_frame_scale
-from layercut.core.models import BlendMode, ResolutionPreset, TrackKind
+from layercut.core.models import BlendMode, CalloutStyle, ResolutionPreset, TrackKind
 from layercut.main import configure_default_surface_format
 from layercut.preview.viewport_math import canvas_to_widget
 from layercut.ui.demo_project import build_demo_project
@@ -706,6 +706,102 @@ def test_toolbar_add_pin_auto_select_inspector_visibility_and_gl_playback(tmp_pa
         assert p04[ply0:ply1, plx0:plx1, 2].mean() > p20[ply0:ply1, plx0:plx1, 2].mean() + 25.0
         assert p12[ply0:ply1, prx0:prx1, 0].mean() > p04[ply0:ply1, prx0:prx1, 0].mean() + 15.0
         assert p04[ply0:ply1, pcx0:pcx1].mean() > p12[ply0:ply1, pcx0:pcx1].mean() > p20[ply0:ply1, pcx0:pcx1].mean()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_1280x720_height_budget_callout_pin_drop_gl_preview_and_undo(tmp_path: Path) -> None:
+    app = _get_app()
+    project, media_list, _demo_dir = build_demo_project(tmp_path / "demo_m3b")
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        # Guardrail #8: 1280x720 Window Height Budget
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, media_list)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        pin_btn = win.preview_panel._callout_pin_btn
+        assert pin_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert pin_btn.isCheckable() is True
+        assert pin_btn.isChecked() is False
+
+        win.timeline.set_playhead(0.5, emit_signal=True)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        before_rgb = _grab_preview_rgb(win, app)
+
+        # Arm Callout Pin mode -> overlay switches to CrossCursor -> click canvas to drop pin
+        pin_btn.click()
+        app.processEvents()
+        assert win.preview_panel.is_callout_drop_armed is True
+        overlay = win.preview_panel.overlay
+        assert overlay.cursor().shape() == Qt.CursorShape.CrossCursor
+
+        cw, ch = win.project.resolution.dimensions
+        drop_pos = QPointF(*canvas_to_widget(cw * 0.5, ch * 0.5, overlay.width(), overlay.height(), cw, ch))
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, drop_pos)
+        app.processEvents()
+
+        assert len(win.project.callouts) == 1
+        callout = win.project.callouts[0]
+        assert callout.timeline_start == pytest.approx(0.5)
+        assert win.timeline.selected_callout_id == callout.id
+        assert win.preview_panel.is_callout_drop_armed is False
+        assert win.inspector._callout_text_edit.hasFocus() is True
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        pin_badge_rgb = _grab_preview_rgb(win, app)
+
+        # Safeguard 2: Delete, Backspace, and P must NOT trigger global actions while editing text
+        assert win.eventFilter(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier)) is False
+        assert win.eventFilter(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)) is False
+        assert win.eventFilter(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_P, Qt.KeyboardModifier.NoModifier)) is False
+        assert len(win.project.callouts) == 1
+        assert win.preview_panel.is_callout_drop_armed is False
+
+        # Edit callout label and style in Inspector -> updates GLPreviewWidget framebuffer
+        win.inspector._callout_text_edit.setText("Montréal • 9:16")
+        pill_idx = win.inspector._callout_style_combo.findData(CalloutStyle.STORY_PILL.value)
+        assert pill_idx >= 0
+        win.inspector._callout_style_combo.setCurrentIndex(pill_idx)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        after_rgb = _grab_preview_rgb(win, app)
+        assert callout.style is CalloutStyle.STORY_PILL
+        assert callout.text == "Montréal • 9:16"
+        fh, fw = after_rgb.shape[:2]
+        cx0, cy0 = canvas_to_widget(cw * 0.5 - 120.0, ch * 0.5 - 40.0, fw, fh, cw, ch)
+        cx1, cy1 = canvas_to_widget(cw * 0.5 + 120.0, ch * 0.5 + 40.0, fw, fh, cw, ch)
+        center_delta_drop = float(np.abs(after_rgb[int(cy0):int(cy1), int(cx0):int(cx1)] - before_rgb[int(cy0):int(cy1), int(cx0):int(cx1)]).mean())
+        center_delta_style = float(np.abs(after_rgb[int(cy0):int(cy1), int(cx0):int(cx1)] - pin_badge_rgb[int(cy0):int(cy1), int(cx0):int(cx1)]).mean())
+        assert center_delta_drop > 15.0
+        assert center_delta_style > 10.0
+
+        # Timeline Callouts lane drag + trim
+        tc = win.timeline._canvas
+        ctop, cbot = tc._callout_lane_y_bounds()
+        cy = (ctop + cbot) * 0.5
+        p_start = QPointF(win.timeline.scale.time_to_x(callout.timeline_start + 0.5), cy)
+        p_move = QPointF(win.timeline.scale.time_to_x(callout.timeline_start + 1.0), cy)
+        _send_canvas_mouse(tc, QEvent.Type.MouseButtonPress, p_start)
+        _send_canvas_mouse(tc, QEvent.Type.MouseMove, p_move)
+        _send_canvas_mouse(tc, QEvent.Type.MouseButtonRelease, p_move, buttons=Qt.MouseButton.NoButton)
+        app.processEvents()
+        assert win.project.callouts[0].timeline_start > 0.8
+
+        # Ctrl+Z cleanly undoes timeline move, style, text edits, and drop
+        win.undo_stack.undo()  # undo timeline move
+        assert win.project.callouts[0].timeline_start == pytest.approx(0.5)
+        while win.undo_stack.canUndo():
+            win.undo_stack.undo()
+        app.processEvents()
+        assert len(win.project.callouts) == 0
     finally:
         win.close()
         app.processEvents()

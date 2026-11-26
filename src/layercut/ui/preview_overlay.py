@@ -9,24 +9,32 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from layercut.core.editing import find_clip_and_track, upsert_clip_keyframe
+from layercut.core.editing import find_callout, find_clip_and_track, upsert_clip_keyframe
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
+    CanvasCallout,
     Clip,
+    EvaluatedCallout,
     Project,
     Track,
     TrackKind,
     Transform,
+    evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
+    resolve_callout_attachment,
 )
+from layercut.preview.callout_renderer import measure_callout_size
 from layercut.preview.viewport_math import (
     CornerHandle,
     ViewportRect,
+    canvas_delta_to_callout_local_offset,
+    compute_callout_widget_rect,
     compute_canvas_viewport,
     compute_clip_widget_rect,
     compute_corner_scale,
+    hit_test_callouts,
     hit_test_corner_handle,
     hit_test_layers,
     snap_offset_to_center,
@@ -37,9 +45,11 @@ _HANDLE_SIZE_PX = 8.0
 
 
 class PreviewOverlayWidget(QWidget):
-    """Transparent 2D vector overlay for selecting, moving, and corner-scaling video layers."""
+    """Transparent 2D vector overlay for selecting, dropping, moving, and scaling layers/callouts."""
 
     clipSelected = Signal(object)
+    calloutSelected = Signal(object)
+    calloutDropRequested = Signal(float, float)
     liveTransformChanged = Signal()
     transformDragCommitted = Signal(dict, dict, object, object, str)
 
@@ -53,13 +63,18 @@ class PreviewOverlayWidget(QWidget):
         self._project: Project | None = None
         self._media_catalog: Mapping[str, MediaInfo] = {}
         self._selected_clip_id: str | None = None
+        self._selected_callout_id: str | None = None
+        self._callout_drop_armed: bool = False
         self._playhead_sec: float = 0.0
 
         self._drag_mode: str | None = None
         self._drag_clip_id: str | None = None
+        self._drag_callout_id: str | None = None
         self._drag_before_dict: dict[str, Any] | None = None
         self._drag_before_sel: str | None = None
         self._start_transform: Transform | None = None
+        self._start_callout_local: tuple[float, float, float] | None = None
+        self._start_callout_world: tuple[float, float] | None = None
         self._start_canvas_pt: tuple[float, float] = (0.0, 0.0)
         self._active_corner: CornerHandle | None = None
         self._snap_x_active: bool = False
@@ -80,8 +95,28 @@ class PreviewOverlayWidget(QWidget):
         self.update()
 
     def set_selected_clip(self, clip_id: str | None) -> None:
-        if self._selected_clip_id != clip_id:
-            self._selected_clip_id = clip_id
+        changed = self._selected_clip_id != clip_id
+        self._selected_clip_id = clip_id
+        if clip_id is not None and self._selected_callout_id is not None:
+            self._selected_callout_id = None
+            changed = True
+        if changed:
+            self.update()
+
+    def set_selected_callout(self, callout_id: str | None) -> None:
+        changed = self._selected_callout_id != callout_id
+        self._selected_callout_id = callout_id
+        if callout_id is not None and self._selected_clip_id is not None:
+            self._selected_clip_id = None
+            changed = True
+        if changed:
+            self.update()
+
+    def set_callout_drop_armed(self, armed: bool) -> None:
+        flag = bool(armed)
+        if self._callout_drop_armed != flag:
+            self._callout_drop_armed = flag
+            self.setCursor(Qt.CursorShape.CrossCursor if flag else Qt.CursorShape.ArrowCursor)
             self.update()
 
     def set_playhead(self, seconds: float) -> None:
@@ -137,6 +172,36 @@ class PreviewOverlayWidget(QWidget):
             return None
         return active[1], active[2]
 
+    def _callout_sizes(self) -> dict[str, tuple[int, int]]:
+        if self._project is None:
+            return {}
+        return {c.id: measure_callout_size(c) for c in self._project.callouts}
+
+    def _active_selected_callout(self) -> tuple[CanvasCallout, EvaluatedCallout, ViewportRect] | None:
+        if self._project is None or self._selected_callout_id is None:
+            return None
+        callout = find_callout(self._project, self._selected_callout_id)
+        if callout is None:
+            return None
+        state = evaluate_callout_state(callout, self._project, self._playhead_sec)
+        if state is None:
+            return None
+        canvas_w, canvas_h = self._project.resolution.dimensions
+        img_w, img_h = measure_callout_size(callout)
+        wrect = compute_callout_widget_rect(
+            img_w,
+            img_h,
+            max(1, self.width()),
+            max(1, self.height()),
+            canvas_w,
+            canvas_h,
+            state.transform,
+        )
+        return callout, state, wrect
+
+    def _current_selection_id(self) -> str | None:
+        return self._selected_callout_id if self._selected_callout_id is not None else self._selected_clip_id
+
     def _apply_live_transform(self, clip: Clip, new_tf: Transform) -> None:
         if clip.keyframes and self._project is not None:
             tol = 0.5 / float(max(1, self._project.fps))
@@ -174,6 +239,23 @@ class PreviewOverlayWidget(QWidget):
             if self._snap_y_active:
                 painter.drawLine(QPointF(vp.x, vp.center_y), QPointF(vp.right, vp.center_y))
 
+        active_callout = self._active_selected_callout()
+        if active_callout is not None:
+            _callout, _state, wrect = active_callout
+            qrect = QRectF(wrect.x, wrect.y, wrect.width, wrect.height)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(15, 23, 42, 200), 3.0))
+            painter.drawRect(qrect)
+            painter.setPen(QPen(QColor("#f59e0b"), 1.6))
+            painter.drawRect(qrect)
+
+            half = _HANDLE_SIZE_PX * 0.5
+            painter.setBrush(QColor("#fef3c7"))
+            painter.setPen(QPen(QColor("#d97706"), 1.5))
+            for hx, hy in wrect.corners().values():
+                painter.drawRect(QRectF(hx - half, hy - half, _HANDLE_SIZE_PX, _HANDLE_SIZE_PX))
+            return
+
         active = self._active_selected_clip_widget_rect()
         if active is None:
             return
@@ -205,6 +287,35 @@ class PreviewOverlayWidget(QWidget):
         canvas_w, canvas_h = self._project.resolution.dimensions
         cx, cy = widget_to_canvas(wx, wy, ww, wh, canvas_w, canvas_h)
 
+        if self._callout_drop_armed:
+            clamped_cx = min(float(canvas_w), max(0.0, cx))
+            clamped_cy = min(float(canvas_h), max(0.0, cy))
+            self.calloutDropRequested.emit(
+                clamped_cx - canvas_w * 0.5,
+                clamped_cy - canvas_h * 0.5,
+            )
+            return
+
+        active_callout = self._active_selected_callout()
+        if active_callout is not None:
+            sel_callout, sel_state, sel_crect = active_callout
+            corner = hit_test_corner_handle(wx, wy, sel_crect, hit_radius_px=8.0)
+            if corner is not None:
+                self._drag_mode = "callout_scale"
+                self._active_corner = corner
+                self._drag_callout_id = sel_callout.id
+                self._drag_before_dict = self._project.to_dict()
+                self._drag_before_sel = self._current_selection_id()
+                self._start_callout_local = (
+                    sel_callout.offset_x,
+                    sel_callout.offset_y,
+                    sel_callout.scale,
+                )
+                self._start_callout_world = (sel_state.offset_x, sel_state.offset_y)
+                self._start_canvas_pt = (cx, cy)
+                self.setCursor(self._cursor_for_corner(corner))
+                return
+
         active_layer = self._active_selected_layer()
         if active_layer is not None:
             _sel_track, sel_clip, sel_rect = active_layer
@@ -214,11 +325,54 @@ class PreviewOverlayWidget(QWidget):
                 self._active_corner = corner
                 self._drag_clip_id = sel_clip.id
                 self._drag_before_dict = self._project.to_dict()
-                self._drag_before_sel = self._selected_clip_id
+                self._drag_before_sel = self._current_selection_id()
                 self._start_transform = evaluate_clip_transform(sel_clip, self._playhead_sec)
                 self._start_canvas_pt = (cx, cy)
                 self.setCursor(self._cursor_for_corner(corner))
                 return
+
+        callout_sizes = self._callout_sizes()
+        callout_hit = hit_test_callouts(cx, cy, self._project, self._playhead_sec, callout_sizes)
+        if active_callout is not None:
+            sel_callout, sel_state, sel_crect = active_callout
+            hit_higher_callout = (
+                callout_hit is not None
+                and self._project.callouts.index(callout_hit[0])
+                > self._project.callouts.index(sel_callout)
+            )
+            if sel_crect.contains(wx, wy) and not hit_higher_callout:
+                self._drag_before_dict = self._project.to_dict()
+                self._drag_before_sel = self._current_selection_id()
+                self._drag_callout_id = sel_callout.id
+                self._drag_mode = "callout_move"
+                self._start_callout_local = (
+                    sel_callout.offset_x,
+                    sel_callout.offset_y,
+                    sel_callout.scale,
+                )
+                self._start_callout_world = (sel_state.offset_x, sel_state.offset_y)
+                self._start_canvas_pt = (cx, cy)
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                self.update()
+                return
+
+        if callout_hit is not None:
+            callout, state, _rect = callout_hit
+            prev_sel = self._current_selection_id()
+            self._drag_before_dict = self._project.to_dict()
+            self._drag_before_sel = prev_sel
+            self._drag_callout_id = callout.id
+            self._drag_mode = "callout_move"
+            self._start_callout_local = (callout.offset_x, callout.offset_y, callout.scale)
+            self._start_callout_world = (state.offset_x, state.offset_y)
+            self._start_canvas_pt = (cx, cy)
+            if self._selected_callout_id != callout.id:
+                self._selected_callout_id = callout.id
+                self._selected_clip_id = None
+                self.calloutSelected.emit(callout.id)
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            self.update()
+            return
 
         hit = hit_test_layers(cx, cy, self._project, self._playhead_sec, self._media_dimensions())
         if active_layer is not None:
@@ -235,7 +389,7 @@ class PreviewOverlayWidget(QWidget):
             # Safeguard 1: allow dragging inside the selected active clip even at 0% opacity.
             if sel_rect.contains(wx, wy) and not hit_higher:
                 self._drag_before_dict = self._project.to_dict()
-                self._drag_before_sel = self._selected_clip_id
+                self._drag_before_sel = self._current_selection_id()
                 self._drag_clip_id = sel_clip.id
                 self._drag_mode = "move"
                 self._start_transform = evaluate_clip_transform(sel_clip, self._playhead_sec)
@@ -246,7 +400,7 @@ class PreviewOverlayWidget(QWidget):
 
         if hit is not None:
             _track, clip, _rect = hit
-            prev_sel = self._selected_clip_id
+            prev_sel = self._current_selection_id()
             self._drag_before_dict = self._project.to_dict()
             self._drag_before_sel = prev_sel
             self._drag_clip_id = clip.id
@@ -255,12 +409,17 @@ class PreviewOverlayWidget(QWidget):
             self._start_canvas_pt = (cx, cy)
             if prev_sel != clip.id:
                 self._selected_clip_id = clip.id
+                self._selected_callout_id = None
                 self.clipSelected.emit(clip.id)
             self.setCursor(Qt.CursorShape.SizeAllCursor)
             self.update()
             return
 
-        if self._selected_clip_id is not None:
+        if self._selected_callout_id is not None:
+            self._selected_callout_id = None
+            self.calloutSelected.emit(None)
+            self.update()
+        elif self._selected_clip_id is not None:
             self._selected_clip_id = None
             self.clipSelected.emit(None)
             self.update()
@@ -269,12 +428,83 @@ class PreviewOverlayWidget(QWidget):
         if self._project is None:
             return
 
+        if self._callout_drop_armed:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+
         wx = float(event.position().x())
         wy = float(event.position().y())
         ww = max(1, self.width())
         wh = max(1, self.height())
         canvas_w, canvas_h = self._project.resolution.dimensions
         cx, cy = widget_to_canvas(wx, wy, ww, wh, canvas_w, canvas_h)
+
+        if (
+            self._drag_mode == "callout_move"
+            and self._drag_callout_id is not None
+            and self._start_callout_local is not None
+            and self._start_callout_world is not None
+        ):
+            callout = find_callout(self._project, self._drag_callout_id)
+            if callout is None:
+                return
+            dx_canvas = cx - self._start_canvas_pt[0]
+            dy_canvas = cy - self._start_canvas_pt[1]
+            raw_wx = self._start_callout_world[0] + dx_canvas
+            raw_wy = self._start_callout_world[1] + dy_canvas
+            vp = compute_canvas_viewport(ww, wh, canvas_w, canvas_h)
+            thresh_canvas = 8.0 * (canvas_w / max(1.0, vp.width))
+            disable_snap = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            sx, sy, self._snap_x_active, self._snap_y_active = snap_offset_to_center(
+                raw_wx,
+                raw_wy,
+                threshold_px=thresh_canvas,
+                disable_snap=disable_snap,
+            )
+            resolved = resolve_callout_attachment(callout, self._project)
+            if resolved is not None:
+                clip_tf = evaluate_clip_transform(resolved[1], self._playhead_sec)
+                eff_dx = sx - self._start_callout_world[0]
+                eff_dy = sy - self._start_callout_world[1]
+                callout.offset_x, callout.offset_y = canvas_delta_to_callout_local_offset(
+                    self._start_callout_local[0],
+                    self._start_callout_local[1],
+                    eff_dx,
+                    eff_dy,
+                    clip_tf.scale,
+                )
+            else:
+                callout.offset_x = sx
+                callout.offset_y = sy
+            self.update()
+            self.liveTransformChanged.emit()
+            return
+
+        if (
+            self._drag_mode == "callout_scale"
+            and self._drag_callout_id is not None
+            and self._start_callout_local is not None
+            and self._start_callout_world is not None
+        ):
+            callout = find_callout(self._project, self._drag_callout_id)
+            if callout is None:
+                return
+            center_cx = canvas_w * 0.5 + self._start_callout_world[0]
+            center_cy = canvas_h * 0.5 + self._start_callout_world[1]
+            callout.scale = compute_corner_scale(
+                cx,
+                cy,
+                self._start_canvas_pt[0],
+                self._start_canvas_pt[1],
+                center_cx,
+                center_cy,
+                self._start_callout_local[2],
+                min_scale=0.1,
+                max_scale=5.0,
+            )
+            self.update()
+            self.liveTransformChanged.emit()
+            return
 
         if (
             self._drag_mode == "move"
@@ -336,6 +566,20 @@ class PreviewOverlayWidget(QWidget):
             self.liveTransformChanged.emit()
             return
 
+        active_callout = self._active_selected_callout()
+        if active_callout is not None:
+            corner = hit_test_corner_handle(wx, wy, active_callout[2], hit_radius_px=8.0)
+            if corner is not None:
+                self.setCursor(self._cursor_for_corner(corner))
+                return
+            if active_callout[2].contains(wx, wy):
+                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                return
+
+        if hit_test_callouts(cx, cy, self._project, self._playhead_sec, self._callout_sizes()) is not None:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return
+
         active = self._active_selected_clip_widget_rect()
         if active is not None:
             corner = hit_test_corner_handle(wx, wy, active[1], hit_radius_px=8.0)
@@ -356,24 +600,37 @@ class PreviewOverlayWidget(QWidget):
         self._snap_x_active = False
         self._snap_y_active = False
         if (
-            self._drag_mode in ("move", "scale")
+            self._drag_mode in ("move", "scale", "callout_move", "callout_scale")
             and self._drag_before_dict is not None
             and self._project is not None
         ):
             after_dict = self._project.to_dict()
             if after_dict != self._drag_before_dict:
-                desc = "Move clip in preview" if self._drag_mode == "move" else "Scale clip in preview"
+                desc = {
+                    "move": "Move clip in preview",
+                    "scale": "Scale clip in preview",
+                    "callout_move": "Move callout pin",
+                    "callout_scale": "Scale callout pin",
+                }[self._drag_mode]
+                after_sel = (
+                    self._drag_callout_id
+                    if self._drag_mode in ("callout_move", "callout_scale")
+                    else self._drag_clip_id
+                )
                 self.transformDragCommitted.emit(
                     self._drag_before_dict,
                     after_dict,
                     self._drag_before_sel,
-                    self._drag_clip_id,
+                    after_sel,
                     desc,
                 )
         self._drag_mode = None
         self._drag_clip_id = None
+        self._drag_callout_id = None
         self._drag_before_dict = None
         self._drag_before_sel = None
         self._start_transform = None
+        self._start_callout_local = None
+        self._start_callout_world = None
         self._active_corner = None
         self.update()

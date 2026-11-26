@@ -16,3 +16,5 @@
    - `QComboBox.itemData()` / `currentData()` marshals bare `StrEnum` values into plain `str`—store `.value` strings (or primitive tuples such as `(preset.value, fps)`) in `addItem()` and explicitly reconstruct the enum (`BlendMode(raw)`, `ResolutionPreset(raw)`) on read.
 7. **`QSignalBlocker` Scope Safety:**
    - Keep `QSignalBlocker` instances bound to local variables for the full scope of widget updates—never delete blockers before widget setters complete.
+8. **`1280x720` Window Height Budget:**
+   - Keep `MainWindow.minimumSizeHint().height() <= 700` (using `QScrollArea` in Inspector and scrollable track lanes in `TimelineWidget`) so controls are never pushed off-screen on Windows 11 DPI-scaled displays. Enforce this in `test_ui_smoke.py`.

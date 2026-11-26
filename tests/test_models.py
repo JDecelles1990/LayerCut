@@ -12,6 +12,8 @@ import pytest
 from layercut.core.models import (
     SCHEMA_VERSION,
     BlendMode,
+    CalloutStyle,
+    CanvasCallout,
     Clip,
     Project,
     ResolutionPreset,
@@ -20,8 +22,10 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    resolve_callout_attachment,
 )
 
 
@@ -90,6 +94,24 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
         markers=[
             TimelineMarker(id="m-2", time_sec=2.5, label="Beat", color="#3b82f6"),
             TimelineMarker(id="m-1", time_sec=0.5, label="Intro", color="#f59e0b"),
+        ],
+        callouts=[
+            CanvasCallout(
+                id="cal-1",
+                text="Montréal • 9:16",
+                timeline_start=0.5,
+                duration=2.5,
+                offset_x=45.0,
+                offset_y=-110.0,
+                scale=1.25,
+                opacity=0.9,
+                blend_mode=BlendMode.SCREEN,
+                style=CalloutStyle.STORY_PILL,
+                color="#3b82f6",
+                text_color="#ffffff",
+                font_size=32,
+                attached_clip_id="clip-1",
+            )
         ],
     )
 
@@ -183,10 +205,10 @@ def test_model_validation_constraints() -> None:
 def test_core_and_render_never_import_pyside6() -> None:
     check_code = (
         "import sys; "
-        "import layercut.paths, layercut.core.models, layercut.core.media_probe, "
-        "layercut.core.editing, layercut.render.ffmpeg_builder, layercut.render.exporter, "
-        "layercut.preview.viewport_math, layercut.preview.waveform; "
-        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/viewport_math/waveform!'"
+        "import layercut.paths, layercut.core, layercut.core.models, layercut.core.media_probe, "
+        "layercut.core.editing, layercut.render, layercut.render.ffmpeg_builder, layercut.render.exporter, "
+        "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform; "
+        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/preview pure modules!'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", check_code],
@@ -247,3 +269,84 @@ def test_marker_and_keyframe_validation_and_interpolation() -> None:
         }
     )
     assert legacy_clip.keyframes[0].opacity == pytest.approx(0.65)
+
+
+def test_callout_validation_and_evaluate_callout_state() -> None:
+    with pytest.raises(ValueError, match="timeline_start"):
+        CanvasCallout(timeline_start=-0.5)
+    with pytest.raises(ValueError, match="duration"):
+        CanvasCallout(duration=0.0)
+    with pytest.raises(ValueError, match="scale"):
+        CanvasCallout(scale=0.0)
+    with pytest.raises(ValueError, match="opacity"):
+        CanvasCallout(opacity=1.5)
+    with pytest.raises(ValueError, match="font_size"):
+        CanvasCallout(font_size=4)
+
+    moving_clip = Clip(
+        id="clip-move",
+        source_path="clip.mp4",
+        timeline_start=0.5,
+        duration=2.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=-100.0, offset_y=20.0, scale=0.5, opacity=0.4),
+            TransformKeyframe(time_offset=2.0, offset_x=100.0, offset_y=-20.0, scale=1.5, opacity=1.0),
+        ],
+    )
+    track = Track(name="V1", kind=TrackKind.VIDEO, visible=True, clips=[moving_clip])
+    attached = CanvasCallout(
+        id="c-attached",
+        timeline_start=0.25,
+        duration=2.5,
+        offset_x=40.0,
+        offset_y=-10.0,
+        scale=0.8,
+        opacity=0.5,
+        attached_clip_id="clip-move",
+    )
+    fixed = CanvasCallout(
+        id="c-fixed",
+        timeline_start=0.5,
+        duration=1.5,
+        offset_x=25.0,
+        offset_y=30.0,
+        scale=1.2,
+        opacity=0.9,
+    )
+    project = Project(tracks=[track], callouts=[attached, fixed])
+
+    # Outside active window returns None; inclusive endpoint returns EvaluatedCallout
+    assert evaluate_callout_state(fixed, project, 0.49) is None
+    assert evaluate_callout_state(fixed, project, 2.0) is not None
+    assert evaluate_callout_state(fixed, project, 2.01) is None
+
+    # Fixed callout preserves its own coordinates
+    st_fixed = evaluate_callout_state(fixed, project, 1.0)
+    assert st_fixed is not None and st_fixed.attached is False
+    assert (st_fixed.offset_x, st_fixed.offset_y, st_fixed.scale, st_fixed.opacity) == pytest.approx(
+        (25.0, 30.0, 1.2, 0.9)
+    )
+
+    # Attached callout at midpoint t=1.5 (clip: x=0, y=0, scale=1.0, opacity=0.7)
+    st_mid = evaluate_callout_state(attached, project, 1.5)
+    assert st_mid is not None and st_mid.attached is True
+    assert st_mid.offset_x == pytest.approx(0.0 + 40.0 * 1.0)
+    assert st_mid.offset_y == pytest.approx(0.0 + -10.0 * 1.0)
+    assert st_mid.scale == pytest.approx(0.8 * 1.0)
+    assert st_mid.opacity == pytest.approx(0.5 * 0.7)
+
+    # Before clip starts (t=0.25s), attached clip clamps flat to first keyframe (x=-100, y=20, scale=0.5, op=0.4)
+    st_pre = evaluate_callout_state(attached, project, 0.25)
+    assert st_pre is not None and st_pre.attached is True
+    assert st_pre.offset_x == pytest.approx(-100.0 + 40.0 * 0.5)
+    assert st_pre.offset_y == pytest.approx(20.0 + -10.0 * 0.5)
+    assert st_pre.scale == pytest.approx(0.8 * 0.5)
+    assert st_pre.opacity == pytest.approx(0.5 * 0.4)
+
+    # Hidden track falls back cleanly to unattached values via shared resolve_callout_attachment
+    track.visible = False
+    assert resolve_callout_attachment(attached, project) is None
+    st_hidden = evaluate_callout_state(attached, project, 1.5)
+    assert st_hidden is not None and st_hidden.attached is False
+    assert st_hidden.offset_x == pytest.approx(40.0)
+    assert st_hidden.scale == pytest.approx(0.8)

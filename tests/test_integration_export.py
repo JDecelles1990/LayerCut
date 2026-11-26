@@ -13,6 +13,8 @@ from layercut.core.editing import compute_fill_frame_scale
 from layercut.core.media_probe import probe_media
 from layercut.core.models import (
     BlendMode,
+    CalloutStyle,
+    CanvasCallout,
     Clip,
     Project,
     ResolutionPreset,
@@ -21,6 +23,7 @@ from layercut.core.models import (
     Transform,
     TransformKeyframe,
 )
+from layercut.preview.callout_renderer import build_callout_layer_frames, export_callout_pngs
 from layercut.preview.compositor import composite_layers_cpu
 from layercut.preview.proxy_decoder import ProxyDecoder
 from layercut.render.exporter import (
@@ -426,5 +429,109 @@ def test_export_keyframed_move_and_scale_with_screen_blend_matches_preview(
             mid_x = int(round((cx.min() + cx.max()) * 0.5))
             np.testing.assert_allclose(exp_rgb[mid_y, mid_x], cpu_rgb[mid_y, mid_x], atol=12.0)
             np.testing.assert_allclose(exp_rgb[20, 20], cpu_rgb[20, 20], atol=10.0)
+    finally:
+        decoder.close()
+
+
+def test_export_9x16_attached_callout_tracks_keyframed_clip_and_matches_preview(
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    base_clip = make_color_clip("story_base.mp4", "#1E293B", duration=2.0, width=720, height=1280)
+    overlay_clip = make_color_clip("story_card.mp4", "#334155", duration=2.0, width=360, height=360)
+
+    moving_clip = Clip(
+        id="moving-card",
+        source_path=str(overlay_clip),
+        timeline_start=0.0,
+        duration=2.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=-140.0, offset_y=-240.0, scale=0.45, opacity=0.6),
+            TransformKeyframe(time_offset=2.0, offset_x=140.0, offset_y=240.0, scale=0.75, opacity=1.0),
+        ],
+    )
+    # Safeguard 3: non-zero timeline_start=0.25s so looped PNG PTS alignment is verified.
+    callout = CanvasCallout(
+        id="story-pin",
+        text="Montréal • 9:16",
+        timeline_start=0.25,
+        duration=1.65,
+        offset_x=0.0,
+        offset_y=-120.0,
+        scale=1.0,
+        opacity=1.0,
+        blend_mode=BlendMode.NORMAL,
+        style=CalloutStyle.STORY_PILL,
+        color="#f59e0b",
+        text_color="#ffffff",
+        font_size=28,
+        attached_clip_id="moving-card",
+    )
+    project = Project(
+        name="9x16 Attached Callout Export",
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(base_clip), timeline_start=0.0, duration=2.0)],
+            ),
+            Track(name="V2", kind=TrackKind.VIDEO, clips=[moving_clip]),
+        ],
+        callouts=[callout],
+    )
+
+    callout_pngs = export_callout_pngs(project, tmp_path / "callout_pngs")
+    out_mp4 = tmp_path / "export_9x16_callout.mp4"
+    result = export_project(
+        project,
+        out_mp4,
+        prefer_nvenc=False,
+        callout_images=callout_pngs,
+    )
+    assert result.output_path == out_mp4 and out_mp4.is_file()
+
+    decoder = ProxyDecoder(max_height=540, use_disk_cache=False)
+    try:
+        # Before callout timeline_start=0.25s (t=0.1s), amber callout pill must be absent.
+        pre_exp = _decode_midpoint_rgb(out_mp4, 0.1)
+        amber_pre = (pre_exp[..., 0] - pre_exp[..., 2]) > 50.0
+        assert not amber_pre.any()
+
+        centers_y: list[float] = []
+        centers_x: list[float] = []
+        for t in (0.3, 1.7):
+            exp_rgb = _decode_midpoint_rgb(out_mp4, t)
+            layers = decoder.decode_project_layers(project, t) + build_callout_layer_frames(project, t)
+            cpu_rgb = composite_layers_cpu(layers, (720, 1280), render_size=(720, 1280))[..., :3].astype(
+                np.float32
+            )
+
+            exp_pill = (exp_rgb[..., 0] - exp_rgb[..., 2]) > 50.0
+            cpu_pill = (cpu_rgb[..., 0] - cpu_rgb[..., 2]) > 50.0
+            assert exp_pill.any() and cpu_pill.any(), f"Missing amber callout pill at t={t}"
+
+            ey, ex = np.where(exp_pill)
+            cy, cx = np.where(cpu_pill)
+            exp_cx = float((ex.min() + ex.max()) * 0.5)
+            exp_cy = float((ey.min() + ey.max()) * 0.5)
+            cpu_cx = float((cx.min() + cx.max()) * 0.5)
+            cpu_cy = float((cy.min() + cy.max()) * 0.5)
+
+            assert exp_cx == pytest.approx(cpu_cx, abs=6.0)
+            assert exp_cy == pytest.approx(cpu_cy, abs=6.0)
+            assert (ex.max() - ex.min() + 1) == pytest.approx(cx.max() - cx.min() + 1, abs=8.0)
+            centers_x.append(exp_cx)
+            centers_y.append(exp_cy)
+
+            # Verify blended opacity/color parity between FFmpeg export and CPU compositor across the pill
+            exp_med = np.median(exp_rgb[exp_pill], axis=0)
+            cpu_med = np.median(cpu_rgb[cpu_pill], axis=0)
+            np.testing.assert_allclose(exp_med, cpu_med, atol=10.0)
+
+        # Callout must move substantially down and right from t=0.3s to t=1.7s along with the clip.
+        assert centers_x[1] > centers_x[0] + 150.0
+        assert centers_y[1] > centers_y[0] + 220.0
     finally:
         decoder.close()

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
     MAX_AUDIO_TRACKS,
     MAX_VIDEO_TRACKS,
+    BlendMode,
+    CalloutStyle,
+    CanvasCallout,
     Clip,
     Project,
     ResolutionPreset,
@@ -25,6 +29,7 @@ from layercut.core.models import (
 EPSILON = 1e-6
 DEFAULT_IMAGE_DURATION = 3.0
 MIN_CLIP_DURATION = 1.0 / 60.0
+_UNSET = object()
 
 
 def create_default_project(
@@ -488,11 +493,14 @@ def split_clip_at_playhead(
 
 
 def delete_clip(project: Project, clip_id: str) -> bool:
-    """Remove clip_id from its track; return True if a clip was deleted."""
+    """Remove clip_id from its track and detach any attached callouts; return True if deleted."""
     for track in project.tracks:
         before = len(track.clips)
         track.clips = [c for c in track.clips if c.id != clip_id]
         if len(track.clips) < before:
+            for callout in project.callouts:
+                if callout.attached_clip_id == clip_id:
+                    callout.attached_clip_id = None
             return True
     return False
 
@@ -705,3 +713,160 @@ def compute_fill_frame_scale(
     fitted_w = safe_src_w * fit
     fitted_h = safe_src_h * fit
     return max(safe_canvas_w / fitted_w, safe_canvas_h / fitted_h)
+
+
+def find_callout(project: Project, callout_id: str) -> CanvasCallout | None:
+    """Return the CanvasCallout with callout_id, or None."""
+    for callout in project.callouts:
+        if callout.id == callout_id:
+            return callout
+    return None
+
+
+def add_callout(
+    project: Project,
+    *,
+    text: str = "Pin Label",
+    timeline_start: float = 0.0,
+    duration: float = 3.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    scale: float = 1.0,
+    opacity: float = 1.0,
+    blend_mode: BlendMode = BlendMode.NORMAL,
+    style: CalloutStyle = CalloutStyle.PIN_BADGE,
+    color: str = "#f59e0b",
+    text_color: str = "#ffffff",
+    font_size: int = 28,
+    attached_clip_id: str | None = None,
+) -> CanvasCallout:
+    """Create and append a CanvasCallout to project.callouts."""
+    callout = CanvasCallout(
+        text=text,
+        timeline_start=max(0.0, float(timeline_start)),
+        duration=float(duration),
+        offset_x=float(offset_x),
+        offset_y=float(offset_y),
+        scale=float(scale),
+        opacity=float(opacity),
+        blend_mode=BlendMode(blend_mode),
+        style=CalloutStyle(style),
+        color=color,
+        text_color=text_color,
+        font_size=int(font_size),
+        attached_clip_id=attached_clip_id,
+    )
+    project.callouts.append(callout)
+    return callout
+
+
+def update_callout(
+    project: Project,
+    callout_id: str,
+    *,
+    text: str | None = None,
+    timeline_start: float | None = None,
+    duration: float | None = None,
+    offset_x: float | None = None,
+    offset_y: float | None = None,
+    scale: float | None = None,
+    opacity: float | None = None,
+    blend_mode: BlendMode | str | None = None,
+    style: CalloutStyle | str | None = None,
+    color: str | None = None,
+    text_color: str | None = None,
+    font_size: int | None = None,
+    attached_clip_id: Any = _UNSET,
+) -> bool:
+    """Update fields on callout_id in place; return True if found."""
+    callout = find_callout(project, callout_id)
+    if callout is None:
+        return False
+    if text is not None:
+        callout.text = str(text)
+    if timeline_start is not None:
+        callout.timeline_start = max(0.0, float(timeline_start))
+    if duration is not None:
+        new_dur = float(duration)
+        if new_dur <= 0.0:
+            raise ValueError(f"CanvasCallout.duration must be > 0, got {new_dur}")
+        callout.duration = new_dur
+    if offset_x is not None:
+        callout.offset_x = float(offset_x)
+    if offset_y is not None:
+        callout.offset_y = float(offset_y)
+    if scale is not None:
+        new_scale = float(scale)
+        if new_scale <= 0.0:
+            raise ValueError(f"CanvasCallout.scale must be > 0, got {new_scale}")
+        callout.scale = new_scale
+    if opacity is not None:
+        callout.opacity = min(1.0, max(0.0, float(opacity)))
+    if blend_mode is not None:
+        callout.blend_mode = BlendMode(blend_mode)
+    if style is not None:
+        callout.style = CalloutStyle(style)
+    if color is not None and str(color):
+        callout.color = str(color)
+    if text_color is not None and str(text_color):
+        callout.text_color = str(text_color)
+    if font_size is not None:
+        callout.font_size = min(200, max(8, int(font_size)))
+    if attached_clip_id is not _UNSET:
+        callout.attached_clip_id = str(attached_clip_id) if attached_clip_id else None
+    return True
+
+
+def move_callout(project: Project, callout_id: str, desired_start: float) -> bool:
+    """Reposition a callout horizontally in time clamped to >= 0.0."""
+    callout = find_callout(project, callout_id)
+    if callout is None:
+        return False
+    callout.timeline_start = max(0.0, float(desired_start))
+    return True
+
+
+def trim_callout_left(
+    project: Project,
+    callout_id: str,
+    desired_start: float,
+    *,
+    min_duration: float = 1.0 / 30.0,
+) -> bool:
+    """Trim a callout's left edge while preserving its timeline_end and min_duration."""
+    callout = find_callout(project, callout_id)
+    if callout is None:
+        return False
+    old_end = callout.timeline_end
+    max_start = old_end - max(EPSILON, float(min_duration))
+    if max_start < -EPSILON:
+        return False
+    new_start = min(max(0.0, float(desired_start)), max(0.0, max_start))
+    callout.timeline_start = new_start
+    callout.duration = max(float(min_duration), old_end - new_start)
+    return True
+
+
+def trim_callout_right(
+    project: Project,
+    callout_id: str,
+    desired_end: float,
+    *,
+    min_duration: float = 1.0 / 30.0,
+) -> bool:
+    """Trim a callout's right edge while preserving timeline_start and min_duration."""
+    callout = find_callout(project, callout_id)
+    if callout is None:
+        return False
+    min_dur = max(EPSILON, float(min_duration))
+    min_end = callout.timeline_start + min_dur
+    new_end = max(min_end, float(desired_end))
+    callout.duration = max(min_dur, new_end - callout.timeline_start)
+    return True
+
+
+def delete_callout(project: Project, callout_id: str) -> bool:
+    """Remove callout_id from project.callouts; return True if deleted."""
+    before = len(project.callouts)
+    project.callouts = [c for c in project.callouts if c.id != callout_id]
+    return len(project.callouts) < before

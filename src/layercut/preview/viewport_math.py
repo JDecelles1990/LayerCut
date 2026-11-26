@@ -9,11 +9,14 @@ from enum import StrEnum
 from pathlib import Path
 
 from layercut.core.models import (
+    CanvasCallout,
     Clip,
+    EvaluatedCallout,
     Project,
     Track,
     TrackKind,
     Transform,
+    evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
@@ -279,3 +282,100 @@ def compute_corner_scale(
     d_now = math.hypot(float(cx) - float(center_cx), float(cy) - float(center_cy))
     scaled = float(start_scale) * (d_now / d0)
     return min(float(max_scale), max(float(min_scale), scaled))
+
+
+def compute_callout_canvas_rect(
+    img_w: int,
+    img_h: int,
+    canvas_w: int,
+    canvas_h: int,
+    transform: Transform,
+) -> ViewportRect:
+    """Compute a callout's rendered 1:1 pixel rectangle in project canvas coordinates."""
+    safe_cw = max(1, int(canvas_w))
+    safe_ch = max(1, int(canvas_h))
+    placement = compute_layer_placement(
+        img_w,
+        img_h,
+        safe_cw,
+        safe_ch,
+        transform,
+        fit_to_canvas=False,
+    )
+    return ViewportRect(
+        x=placement.u0 * safe_cw,
+        y=placement.v0 * safe_ch,
+        width=placement.u_size * safe_cw,
+        height=placement.v_size * safe_ch,
+    )
+
+
+def compute_callout_widget_rect(
+    img_w: int,
+    img_h: int,
+    widget_w: float,
+    widget_h: float,
+    canvas_w: int,
+    canvas_h: int,
+    transform: Transform,
+) -> ViewportRect:
+    """Compute a callout's rendered rectangle in widget pixel coordinates."""
+    canvas_rect = compute_callout_canvas_rect(img_w, img_h, canvas_w, canvas_h, transform)
+    x0, y0 = canvas_to_widget(
+        canvas_rect.x,
+        canvas_rect.y,
+        widget_w,
+        widget_h,
+        canvas_w,
+        canvas_h,
+    )
+    x1, y1 = canvas_to_widget(
+        canvas_rect.right,
+        canvas_rect.bottom,
+        widget_w,
+        widget_h,
+        canvas_w,
+        canvas_h,
+    )
+    return ViewportRect(x=x0, y=y0, width=max(1.0, x1 - x0), height=max(1.0, y1 - y0))
+
+
+def hit_test_callouts(
+    cx: float,
+    cy: float,
+    project: Project,
+    playhead_sec: float,
+    callout_sizes: Mapping[str, tuple[int, int]] | None = None,
+) -> tuple[CanvasCallout, EvaluatedCallout, ViewportRect] | None:
+    """Hit-test active callouts top-down (reverse project.callouts order) at canvas point (cx, cy)."""
+    canvas_w, canvas_h = project.resolution.dimensions
+    t = max(0.0, float(playhead_sec))
+
+    for callout in reversed(project.callouts):
+        state = evaluate_callout_state(callout, project, t)
+        if state is None or state.opacity <= 0.0:
+            continue
+        img_w, img_h = (
+            callout_sizes.get(callout.id, (160, 48))
+            if callout_sizes is not None
+            else (160, 48)
+        )
+        rect = compute_callout_canvas_rect(img_w, img_h, canvas_w, canvas_h, state.transform)
+        if rect.contains(cx, cy):
+            return callout, state, rect
+    return None
+
+
+def canvas_delta_to_callout_local_offset(
+    start_offset_x: float,
+    start_offset_y: float,
+    dx_canvas: float,
+    dy_canvas: float,
+    attached_clip_scale: float,
+) -> tuple[float, float]:
+    """Convert a canvas-space drag delta into callout local offset relative to attached clip scale."""
+    safe_s = max(1e-4, float(attached_clip_scale))
+    return (
+        float(start_offset_x) + float(dx_canvas) / safe_s,
+        float(start_offset_y) + float(dy_canvas) / safe_s,
+    )

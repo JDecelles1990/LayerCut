@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from layercut.core.models import (
+    CanvasCallout,
     Clip,
     Project,
     ResolutionPreset,
@@ -15,10 +16,13 @@ from layercut.core.models import (
 )
 from layercut.preview.viewport_math import (
     CornerHandle,
+    canvas_delta_to_callout_local_offset,
     canvas_to_widget,
+    compute_callout_canvas_rect,
     compute_canvas_viewport,
     compute_clip_widget_rect,
     compute_corner_scale,
+    hit_test_callouts,
     hit_test_corner_handle,
     hit_test_layers,
     snap_offset_to_center,
@@ -131,3 +135,55 @@ def test_corner_handle_hit_test_proportional_scale_and_center_snap() -> None:
     bx, by, bax, bay = snap_offset_to_center(6.5, -4.0, threshold_px=10.0, disable_snap=True)
     assert bx == pytest.approx(6.5) and by == pytest.approx(-4.0)
     assert bax is False and bay is False
+
+
+def test_hit_test_callouts_top_down_and_attached_local_delta() -> None:
+    clip = Clip(
+        id="v1",
+        source_path="v1.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        transform=Transform(scale=0.5, offset_x=100.0, offset_y=-40.0),
+    )
+    c_bottom = CanvasCallout(
+        id="c1",
+        timeline_start=0.0,
+        duration=3.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        scale=1.0,
+    )
+    c_top = CanvasCallout(
+        id="c2",
+        timeline_start=0.0,
+        duration=3.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        scale=1.0,
+        attached_clip_id="v1",
+    )
+    project = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[clip])],
+        callouts=[c_bottom, c_top],
+    )
+    sizes = {"c1": (180, 60), "c2": (180, 60)}
+
+    # c_bottom sits at canvas center (640, 360)
+    rect_c1 = compute_callout_canvas_rect(180, 60, 1280, 720, Transform())
+    assert rect_c1.center_x == pytest.approx(640.0)
+    assert rect_c1.center_y == pytest.approx(360.0)
+    assert rect_c1.width == pytest.approx(180.0)
+
+    hit_center = hit_test_callouts(640.0, 360.0, project, 1.0, sizes)
+    assert hit_center is not None and hit_center[0].id == "c1"
+
+    # c_top rides with clip center (640+100, 360-40) = (740, 320)
+    hit_attached = hit_test_callouts(740.0, 320.0, project, 1.0, sizes)
+    assert hit_attached is not None and hit_attached[0].id == "c2"
+
+    # Moving a callout +30px in canvas space when attached clip scale=0.5 adds +60px to local offset
+    nx, ny = canvas_delta_to_callout_local_offset(10.0, -5.0, 30.0, -15.0, 0.5)
+    assert nx == pytest.approx(70.0)
+    assert ny == pytest.approx(-35.0)

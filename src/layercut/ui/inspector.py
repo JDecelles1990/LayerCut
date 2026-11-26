@@ -6,17 +6,21 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -31,6 +35,8 @@ from layercut.core.editing import (
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
     BlendMode,
+    CalloutStyle,
+    CanvasCallout,
     Clip,
     Project,
     Track,
@@ -38,14 +44,26 @@ from layercut.core.models import (
     Transform,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    resolve_callout_attachment,
 )
 from layercut.ui.theme import format_timecode
 
+CALLOUT_ACCENT_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Amber", "#f59e0b"),
+    ("Red", "#ef4444"),
+    ("Blue", "#3b82f6"),
+    ("Emerald", "#10b981"),
+    ("Purple", "#a855f7"),
+    ("Cyan", "#06b6d4"),
+)
+
 
 class ClipInspectorWidget(QFrame):
-    """Top-right Inspector bound to the currently selected timeline Clip."""
+    """Top-right Inspector editing selected Clip or CanvasCallout properties."""
 
     clipEdited = Signal(dict, str, str)
+    calloutEdited = Signal(dict, str, str)
+    calloutDeleteRequested = Signal(str)
     playheadJumpRequested = Signal(float)
     statusMessage = Signal(str)
 
@@ -57,6 +75,7 @@ class ClipInspectorWidget(QFrame):
         self._project: Project | None = None
         self._track: Track | None = None
         self._clip: Clip | None = None
+        self._callout: CanvasCallout | None = None
         self._media_info: MediaInfo | None = None
         self._playhead_sec: float = 0.0
 
@@ -65,9 +84,9 @@ class ClipInspectorWidget(QFrame):
         layout.setSpacing(6)
 
         header = QHBoxLayout()
-        title = QLabel("Clip Inspector")
-        title.setObjectName("panelTitle")
-        header.addWidget(title)
+        self._panel_title = QLabel("Clip Inspector")
+        self._panel_title.setObjectName("panelTitle")
+        header.addWidget(self._panel_title)
         header.addStretch(1)
         self._track_badge = QLabel("No Selection")
         self._track_badge.setObjectName("badgeLabel")
@@ -83,10 +102,16 @@ class ClipInspectorWidget(QFrame):
 
         content = QWidget()
         content.setObjectName("inspectorScrollContent")
-        body = QVBoxLayout(content)
-        body.setContentsMargins(0, 0, 4, 0)
-        body.setSpacing(8)
+        outer_body = QVBoxLayout(content)
+        outer_body.setContentsMargins(0, 0, 4, 0)
+        outer_body.setSpacing(8)
         self._scroll_area.setWidget(content)
+
+        self._clip_container = QWidget(content)
+        body = QVBoxLayout(self._clip_container)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        outer_body.addWidget(self._clip_container)
 
         self._clip_name_label = QLabel("Select a clip on the timeline")
         self._clip_name_label.setStyleSheet("color: #94a3b8; font-weight: 600;")
@@ -251,7 +276,123 @@ class ClipInspectorWidget(QFrame):
         audio_form.addRow("Audio", self._mute_check)
         body.addLayout(audio_form)
 
-        body.addStretch(1)
+        # Callout Inspector section (toggled inside the same QScrollArea)
+        self._callout_container = QWidget(content)
+        cbody = QVBoxLayout(self._callout_container)
+        cbody.setContentsMargins(0, 0, 0, 0)
+        cbody.setSpacing(8)
+        self._callout_container.setVisible(False)
+        outer_body.addWidget(self._callout_container)
+
+        cform = QFormLayout()
+        cform.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        cform.setSpacing(8)
+
+        self._callout_text_edit = QLineEdit()
+        self._callout_text_edit.setPlaceholderText("Callout label...")
+        self._callout_text_edit.textChanged.connect(self._on_callout_text_changed)
+        cform.addRow("Label", self._callout_text_edit)
+
+        self._callout_style_combo = QComboBox()
+        self._callout_style_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_style_combo.addItem("Pin Badge", CalloutStyle.PIN_BADGE.value)
+        self._callout_style_combo.addItem("Story Pill", CalloutStyle.STORY_PILL.value)
+        self._callout_style_combo.addItem("Pointer Tag", CalloutStyle.POINTER_TAG.value)
+        self._callout_style_combo.currentIndexChanged.connect(self._on_callout_style_changed)
+        cform.addRow("Style", self._callout_style_combo)
+
+        color_row = QHBoxLayout()
+        color_row.setSpacing(4)
+        self._callout_color_btns: list[QPushButton] = []
+        for cname, chex in CALLOUT_ACCENT_PRESETS:
+            btn = QPushButton()
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFixedSize(20, 20)
+            btn.setToolTip(f"{cname} ({chex})")
+            btn.setStyleSheet(
+                f"background-color: {chex}; border: 1px solid #475569; border-radius: 4px; padding: 0;"
+            )
+            btn.clicked.connect(lambda _checked=False, hx=chex: self._apply_callout_color(hx))
+            color_row.addWidget(btn)
+            self._callout_color_btns.append(btn)
+        self._callout_color_pick_btn = QPushButton("Pick...")
+        self._callout_color_pick_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_color_pick_btn.clicked.connect(self._on_pick_callout_color)
+        color_row.addWidget(self._callout_color_pick_btn, 1)
+        cform.addRow("Accent", color_row)
+
+        self._callout_font_spin = QSpinBox()
+        self._callout_font_spin.setRange(12, 96)
+        self._callout_font_spin.setSuffix(" px")
+        self._callout_font_spin.valueChanged.connect(self._on_callout_font_changed)
+        cform.addRow("Font Size", self._callout_font_spin)
+
+        self._callout_attach_combo = QComboBox()
+        self._callout_attach_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_attach_combo.currentIndexChanged.connect(self._on_callout_attach_changed)
+        cform.addRow("Attach Clip", self._callout_attach_combo)
+
+        self._callout_blend_combo = QComboBox()
+        self._callout_blend_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for mode in BlendMode:
+            self._callout_blend_combo.addItem(mode.value.capitalize(), mode.value)
+        self._callout_blend_combo.currentIndexChanged.connect(self._on_callout_blend_changed)
+        cform.addRow("Blend Mode", self._callout_blend_combo)
+
+        cop_row = QHBoxLayout()
+        self._callout_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._callout_opacity_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_opacity_slider.setRange(0, 100)
+        self._callout_opacity_spin = QDoubleSpinBox()
+        self._callout_opacity_spin.setRange(0.0, 100.0)
+        self._callout_opacity_spin.setDecimals(1)
+        self._callout_opacity_spin.setSuffix("%")
+        self._callout_opacity_spin.setSingleStep(5.0)
+        self._callout_opacity_slider.valueChanged.connect(self._on_callout_opacity_slider)
+        self._callout_opacity_spin.valueChanged.connect(self._on_callout_opacity_spin)
+        cop_row.addWidget(self._callout_opacity_slider, 1)
+        cop_row.addWidget(self._callout_opacity_spin)
+        cform.addRow("Opacity", cop_row)
+
+        cscale_row = QHBoxLayout()
+        self._callout_scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self._callout_scale_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_scale_slider.setRange(10, 400)
+        self._callout_scale_spin = QDoubleSpinBox()
+        self._callout_scale_spin.setRange(10.0, 500.0)
+        self._callout_scale_spin.setDecimals(1)
+        self._callout_scale_spin.setSuffix("%")
+        self._callout_scale_spin.setSingleStep(5.0)
+        self._callout_scale_slider.valueChanged.connect(self._on_callout_scale_slider)
+        self._callout_scale_spin.valueChanged.connect(self._on_callout_scale_spin)
+        cscale_row.addWidget(self._callout_scale_slider, 1)
+        cscale_row.addWidget(self._callout_scale_spin)
+        cform.addRow("Scale", cscale_row)
+
+        self._callout_offset_x_spin = QDoubleSpinBox()
+        self._callout_offset_x_spin.setRange(-4096.0, 4096.0)
+        self._callout_offset_x_spin.setDecimals(1)
+        self._callout_offset_x_spin.setSuffix(" px")
+        self._callout_offset_x_spin.setSingleStep(5.0)
+        self._callout_offset_x_spin.valueChanged.connect(self._on_callout_offset_x_changed)
+        cform.addRow("Offset X", self._callout_offset_x_spin)
+
+        self._callout_offset_y_spin = QDoubleSpinBox()
+        self._callout_offset_y_spin.setRange(-4096.0, 4096.0)
+        self._callout_offset_y_spin.setDecimals(1)
+        self._callout_offset_y_spin.setSuffix(" px")
+        self._callout_offset_y_spin.setSingleStep(5.0)
+        self._callout_offset_y_spin.valueChanged.connect(self._on_callout_offset_y_changed)
+        cform.addRow("Offset Y", self._callout_offset_y_spin)
+        cbody.addLayout(cform)
+
+        self._callout_delete_btn = QPushButton("Delete Callout")
+        self._callout_delete_btn.setObjectName("dangerSubtleButton")
+        self._callout_delete_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._callout_delete_btn.clicked.connect(self._on_delete_callout_clicked)
+        cbody.addWidget(self._callout_delete_btn)
+
+        outer_body.addStretch(1)
         self.set_clip(None, None, None)
 
     def _keyframe_tolerance(self) -> float:
@@ -386,9 +527,14 @@ class ClipInspectorWidget(QFrame):
         self._project = project
         self._track = track
         self._clip = clip
+        self._callout = None
         self._media_info = media_info
         if playhead_sec is not None:
             self._playhead_sec = max(0.0, float(playhead_sec))
+
+        self._panel_title.setText("Clip Inspector")
+        self._callout_container.setVisible(False)
+        self._clip_container.setVisible(True)
 
         has_clip = project is not None and track is not None and clip is not None
         is_video = has_clip and track is not None and track.kind is TrackKind.VIDEO
@@ -752,3 +898,259 @@ class ClipInspectorWidget(QFrame):
         target = find_adjacent_keyframe_time(self._clip, self._playhead_sec, 1)
         if target is not None:
             self.playheadJumpRequested.emit(target)
+
+    def focus_callout_text(self) -> None:
+        """Focus and select all text in the Callout Inspector label field."""
+        if self._callout is not None:
+            self._callout_text_edit.setFocus()
+            self._callout_text_edit.selectAll()
+
+    def set_callout(
+        self,
+        project: Project | None,
+        callout: CanvasCallout | None,
+        *,
+        playhead_sec: float | None = None,
+    ) -> None:
+        """Bind widgets to the selected CanvasCallout without firing edit signals."""
+        self._project = project
+        self._track = None
+        self._clip = None
+        self._media_info = None
+        self._callout = callout
+        if playhead_sec is not None:
+            self._playhead_sec = max(0.0, float(playhead_sec))
+
+        if project is None or callout is None:
+            self.set_clip(project, None, None, playhead_sec=self._playhead_sec)
+            return
+
+        self._panel_title.setText("Callout Inspector")
+        self._clip_container.setVisible(False)
+        self._callout_container.setVisible(True)
+
+        resolved = resolve_callout_attachment(callout, project)
+        self._track_badge.setText(
+            f"Pin • {resolved[0].name}" if resolved is not None else "Callout Pin"
+        )
+
+        blockers = [
+            QSignalBlocker(self._callout_text_edit),
+            QSignalBlocker(self._callout_style_combo),
+            QSignalBlocker(self._callout_font_spin),
+            QSignalBlocker(self._callout_attach_combo),
+            QSignalBlocker(self._callout_blend_combo),
+            QSignalBlocker(self._callout_opacity_slider),
+            QSignalBlocker(self._callout_opacity_spin),
+            QSignalBlocker(self._callout_scale_slider),
+            QSignalBlocker(self._callout_scale_spin),
+            QSignalBlocker(self._callout_offset_x_spin),
+            QSignalBlocker(self._callout_offset_y_spin),
+        ]
+
+        self._callout_text_edit.setText(callout.text)
+        style_idx = self._callout_style_combo.findData(callout.style.value)
+        if style_idx >= 0:
+            self._callout_style_combo.setCurrentIndex(style_idx)
+
+        self._callout_font_spin.setValue(int(callout.font_size))
+
+        self._callout_attach_combo.clear()
+        self._callout_attach_combo.addItem("Fixed on Screen", "")
+        for track in project.tracks:
+            if track.kind is not TrackKind.VIDEO:
+                continue
+            for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id)):
+                self._callout_attach_combo.addItem(
+                    f"{track.name}: {Path(clip.source_path).name}",
+                    clip.id,
+                )
+        attach_idx = self._callout_attach_combo.findData(callout.attached_clip_id or "")
+        self._callout_attach_combo.setCurrentIndex(attach_idx if attach_idx >= 0 else 0)
+
+        blend_idx = self._callout_blend_combo.findData(callout.blend_mode.value)
+        if blend_idx >= 0:
+            self._callout_blend_combo.setCurrentIndex(blend_idx)
+
+        op_pct = callout.opacity * 100.0
+        self._callout_opacity_slider.setValue(int(round(op_pct)))
+        self._callout_opacity_spin.setValue(op_pct)
+
+        sc_pct = callout.scale * 100.0
+        self._callout_scale_slider.setValue(min(400, max(10, int(round(sc_pct)))))
+        self._callout_scale_spin.setValue(sc_pct)
+
+        self._callout_offset_x_spin.setValue(callout.offset_x)
+        self._callout_offset_y_spin.setValue(callout.offset_y)
+        _ = blockers
+
+    def _emit_callout_edit(self, before_dict: dict[str, Any], merge_key: str, desc: str) -> None:
+        if self._callout is None:
+            return
+        full_key = f"{merge_key}:{self._callout.id}" if merge_key else ""
+        self.calloutEdited.emit(before_dict, full_key, desc)
+
+    def _on_callout_text_changed(self, text: str) -> None:
+        if self._project is None or self._callout is None or text == self._callout.text:
+            return
+        before = self._project.to_dict()
+        self._callout.text = text
+        self._emit_callout_edit(before, "callout_text", "Edit callout text")
+
+    def _on_callout_style_changed(self, index: int) -> None:
+        if self._project is None or self._callout is None:
+            return
+        raw_style = self._callout_style_combo.itemData(index)
+        if not isinstance(raw_style, str):
+            return
+        try:
+            style = CalloutStyle(raw_style)
+        except ValueError:
+            return
+        if style == self._callout.style:
+            return
+        before = self._project.to_dict()
+        self._callout.style = style
+        self._emit_callout_edit(before, "callout_style", f"Change callout style to {style.value}")
+
+    def _apply_callout_color(self, color_hex: str) -> None:
+        if self._project is None or self._callout is None:
+            return
+        norm = str(color_hex).strip()
+        if not norm or norm.lower() == self._callout.color.lower():
+            return
+        before = self._project.to_dict()
+        self._callout.color = norm
+        self._emit_callout_edit(before, "callout_color", "Change callout color")
+
+    def _on_pick_callout_color(self) -> None:
+        if self._callout is None:
+            return
+        chosen = QColorDialog.getColor(QColor(self._callout.color), self, "Choose Callout Color")
+        if chosen.isValid():
+            self._apply_callout_color(chosen.name())
+
+    def _on_callout_font_changed(self, value: int) -> None:
+        if self._project is None or self._callout is None or int(value) == self._callout.font_size:
+            return
+        before = self._project.to_dict()
+        self._callout.font_size = int(value)
+        self._emit_callout_edit(before, "callout_font", "Change callout font size")
+
+    def _on_callout_attach_changed(self, index: int) -> None:
+        if self._project is None or self._callout is None:
+            return
+        raw_id = self._callout_attach_combo.itemData(index)
+        new_id = str(raw_id) if isinstance(raw_id, str) and raw_id else None
+        if new_id == self._callout.attached_clip_id:
+            return
+
+        before = self._project.to_dict()
+        old_resolved = resolve_callout_attachment(self._callout, self._project)
+        if old_resolved is not None:
+            old_tf = evaluate_clip_transform(old_resolved[1], self._playhead_sec)
+            world_x = old_tf.offset_x + self._callout.offset_x * old_tf.scale
+            world_y = old_tf.offset_y + self._callout.offset_y * old_tf.scale
+            world_scale = self._callout.scale * old_tf.scale
+        else:
+            world_x = self._callout.offset_x
+            world_y = self._callout.offset_y
+            world_scale = self._callout.scale
+
+        self._callout.attached_clip_id = new_id
+        new_resolved = resolve_callout_attachment(self._callout, self._project)
+        if new_resolved is not None:
+            new_tf = evaluate_clip_transform(new_resolved[1], self._playhead_sec)
+            s = max(1e-4, new_tf.scale)
+            self._callout.offset_x = (world_x - new_tf.offset_x) / s
+            self._callout.offset_y = (world_y - new_tf.offset_y) / s
+            self._callout.scale = min(5.0, max(0.1, world_scale / s))
+        else:
+            self._callout.offset_x = world_x
+            self._callout.offset_y = world_y
+            self._callout.scale = min(5.0, max(0.1, world_scale))
+
+        self.set_callout(self._project, self._callout, playhead_sec=self._playhead_sec)
+        self._emit_callout_edit(before, "", "Change callout clip attachment")
+
+    def _on_callout_blend_changed(self, index: int) -> None:
+        if self._project is None or self._callout is None:
+            return
+        raw_mode = self._callout_blend_combo.itemData(index)
+        if not isinstance(raw_mode, str):
+            return
+        try:
+            mode = BlendMode(raw_mode)
+        except ValueError:
+            return
+        if mode == self._callout.blend_mode:
+            return
+        before = self._project.to_dict()
+        self._callout.blend_mode = mode
+        self._emit_callout_edit(before, "callout_blend", f"Change callout blend mode to {mode.value}")
+
+    def _apply_callout_opacity_pct(self, pct: float) -> None:
+        if self._project is None or self._callout is None:
+            return
+        new_op = min(1.0, max(0.0, pct / 100.0))
+        if abs(new_op - self._callout.opacity) < 1e-6:
+            return
+        before = self._project.to_dict()
+        self._callout.opacity = new_op
+        self._emit_callout_edit(before, "callout_opacity", "Change callout opacity")
+
+    def _on_callout_opacity_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._callout_opacity_spin)
+        self._callout_opacity_spin.setValue(float(value))
+        _ = blocker
+        self._apply_callout_opacity_pct(float(value))
+
+    def _on_callout_opacity_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._callout_opacity_slider)
+        self._callout_opacity_slider.setValue(int(round(value)))
+        _ = blocker
+        self._apply_callout_opacity_pct(value)
+
+    def _apply_callout_scale_pct(self, pct: float) -> None:
+        if self._project is None or self._callout is None:
+            return
+        new_scale = max(0.1, pct / 100.0)
+        if abs(new_scale - self._callout.scale) < 1e-6:
+            return
+        before = self._project.to_dict()
+        self._callout.scale = new_scale
+        self._emit_callout_edit(before, "callout_scale", "Change callout scale")
+
+    def _on_callout_scale_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._callout_scale_spin)
+        self._callout_scale_spin.setValue(float(value))
+        _ = blocker
+        self._apply_callout_scale_pct(float(value))
+
+    def _on_callout_scale_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._callout_scale_slider)
+        self._callout_scale_slider.setValue(min(400, max(10, int(round(value)))))
+        _ = blocker
+        self._apply_callout_scale_pct(value)
+
+    def _on_callout_offset_x_changed(self, value: float) -> None:
+        if self._project is None or self._callout is None:
+            return
+        if abs(value - self._callout.offset_x) < 1e-6:
+            return
+        before = self._project.to_dict()
+        self._callout.offset_x = float(value)
+        self._emit_callout_edit(before, "callout_offset_x", "Change callout X offset")
+
+    def _on_callout_offset_y_changed(self, value: float) -> None:
+        if self._project is None or self._callout is None:
+            return
+        if abs(value - self._callout.offset_y) < 1e-6:
+            return
+        before = self._project.to_dict()
+        self._callout.offset_y = float(value)
+        self._emit_callout_edit(before, "callout_offset_y", "Change callout Y offset")
+
+    def _on_delete_callout_clicked(self) -> None:
+        if self._callout is not None:
+            self.calloutDeleteRequested.emit(self._callout.id)

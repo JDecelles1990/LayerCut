@@ -7,6 +7,8 @@ import pytest
 from layercut.core.editing import compute_fill_frame_scale
 from layercut.core.models import (
     BlendMode,
+    CalloutStyle,
+    CanvasCallout,
     Clip,
     Project,
     ResolutionPreset,
@@ -368,3 +370,69 @@ def test_dynamic_opacity_2x2_geq_for_normal_and_screen_modes() -> None:
     assert "blend=all_mode=screen" in fc_screen
     assert "color=c=black:s=2x2:r=30:d=2.500000,setpts=PTS-STARTPTS,format=gray,geq=" in fc_screen
     assert "scale=w=1280:h=720:flags=neighbor" in fc_screen
+
+
+def test_callout_static_attached_dynamic_and_blended_filter_graphs() -> None:
+    moving_clip = Clip(
+        id="clip-1",
+        source_path="base.mp4",
+        timeline_start=0.0,
+        duration=2.5,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=-150.0, offset_y=-30.0, scale=0.5, opacity=0.3),
+            TransformKeyframe(time_offset=2.0, offset_x=150.0, offset_y=30.0, scale=1.0, opacity=1.0),
+        ],
+    )
+    c_static = CanvasCallout(
+        id="c_static",
+        text="Fixed",
+        timeline_start=0.4,
+        duration=1.5,
+        offset_x=20.0,
+        offset_y=-40.0,
+        scale=1.0,
+        opacity=0.8,
+        blend_mode=BlendMode.SCREEN,
+        style=CalloutStyle.STORY_PILL,
+    )
+    c_attached = CanvasCallout(
+        id="c_attached",
+        text="Attached",
+        timeline_start=0.4,
+        duration=1.6,
+        offset_x=30.0,
+        offset_y=-20.0,
+        scale=0.9,
+        opacity=0.9,
+        blend_mode=BlendMode.NORMAL,
+        style=CalloutStyle.PIN_BADGE,
+        attached_clip_id="clip-1",
+    )
+    track = Track(name="V1", kind=TrackKind.VIDEO, visible=True, clips=[moving_clip])
+    project = Project(
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[track],
+        callouts=[c_static, c_attached],
+    )
+    callout_imgs = {"c_static": "c_static.png", "c_attached": "c_attached.png"}
+    spec = build_filter_complex(project, callout_images=callout_imgs)
+    fc = spec.filter_complex
+
+    # Safeguard 3: looped PNGs always apply trim + fps + setpts=PTS-STARTPTS+<start>/TB
+    assert "trim=start=0.000000:duration=1.500000,fps=30,setpts=PTS-STARTPTS+0.400000/TB" in fc
+    assert "trim=start=0.000000:duration=1.600000,fps=30,setpts=PTS-STARTPTS+0.400000/TB" in fc
+    # Static callout uses Screen blend via gbrp
+    assert "blend=all_mode=screen" in fc
+    # Attached callout emits dynamic native-pixel scale=eval=frame, overlay=eval=frame, and 2x2 geq opacity
+    assert "scale=w='max(2,round(iw*(" in fc
+    assert ":flags=bilinear:eval=frame" in fc
+    assert "overlay=x='((W-w)/2+(" in fc
+    assert ":eval=frame:format=rgb:eof_action=pass:enable='gte(t,0.400000)*lt(t,2.000000)'" in fc
+    assert "color=c=black:s=2x2:r=30:d=1.600000,setpts=PTS-STARTPTS+0.400000/TB,format=gray,geq=" in fc
+
+    # Safeguard 4: hiding the attached clip's track falls back identically to static unattached values
+    track.visible = False
+    spec_hidden = build_filter_complex(project, callout_images={"c_attached": "c_attached.png"})
+    assert "eval=frame" not in spec_hidden.filter_complex
+    assert "x=(W-w)/2+30:y=(H-h)/2-20" in spec_hidden.filter_complex

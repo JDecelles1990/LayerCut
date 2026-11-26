@@ -69,6 +69,14 @@ class TrackKind(StrEnum):
     AUDIO = "audio"
 
 
+class CalloutStyle(StrEnum):
+    """Visual callout pin styles shared across model, QPainter rasterizer, and UI."""
+
+    PIN_BADGE = "pin_badge"
+    STORY_PILL = "story_pill"
+    POINTER_TAG = "pointer_tag"
+
+
 @dataclass
 class Transform:
     """Spatial transform relative to canvas center."""
@@ -185,6 +193,121 @@ class TimelineMarker:
             label=str(data.get("label", "")),
             color=str(data.get("color", "#f59e0b")),
         )
+
+
+@dataclass
+class CanvasCallout:
+    """An on-video styled callout pin that can be fixed on screen or attached to a clip."""
+
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    text: str = "Pin Label"
+    timeline_start: float = 0.0
+    duration: float = 3.0
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    opacity: float = 1.0
+    blend_mode: BlendMode = BlendMode.NORMAL
+    style: CalloutStyle = CalloutStyle.PIN_BADGE
+    color: str = "#f59e0b"
+    text_color: str = "#ffffff"
+    font_size: int = 28
+    attached_clip_id: str | None = None
+
+    def __post_init__(self) -> None:
+        self.id = str(self.id) if self.id else uuid.uuid4().hex
+        self.text = str(self.text)
+        self.timeline_start = float(self.timeline_start)
+        self.duration = float(self.duration)
+        self.offset_x = float(self.offset_x)
+        self.offset_y = float(self.offset_y)
+        self.scale = float(self.scale)
+        self.opacity = float(self.opacity)
+        self.blend_mode = BlendMode(self.blend_mode)
+        self.style = CalloutStyle(self.style)
+        self.color = str(self.color) if self.color else "#f59e0b"
+        self.text_color = str(self.text_color) if self.text_color else "#ffffff"
+        self.font_size = int(self.font_size)
+        self.attached_clip_id = (
+            str(self.attached_clip_id) if self.attached_clip_id else None
+        )
+
+        if self.timeline_start < 0.0:
+            raise ValueError(
+                f"CanvasCallout.timeline_start must be >= 0, got {self.timeline_start}"
+            )
+        if self.duration <= 0.0:
+            raise ValueError(
+                f"CanvasCallout.duration must be > 0, got {self.duration}"
+            )
+        if self.scale <= 0.0:
+            raise ValueError(f"CanvasCallout.scale must be > 0, got {self.scale}")
+        if not (0.0 <= self.opacity <= 1.0):
+            raise ValueError(
+                f"CanvasCallout.opacity must be in [0.0, 1.0], got {self.opacity}"
+            )
+        if not (8 <= self.font_size <= 200):
+            raise ValueError(
+                f"CanvasCallout.font_size must be in [8, 200], got {self.font_size}"
+            )
+
+    @property
+    def timeline_end(self) -> float:
+        return self.timeline_start + self.duration
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "timeline_start": self.timeline_start,
+            "duration": self.duration,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+            "scale": self.scale,
+            "opacity": self.opacity,
+            "blend_mode": self.blend_mode.value,
+            "style": self.style.value,
+            "color": self.color,
+            "text_color": self.text_color,
+            "font_size": self.font_size,
+            "attached_clip_id": self.attached_clip_id,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CanvasCallout:
+        raw_attached = data.get("attached_clip_id")
+        return cls(
+            id=str(data["id"]) if data.get("id") else uuid.uuid4().hex,
+            text=str(data.get("text", "Pin Label")),
+            timeline_start=float(data.get("timeline_start", 0.0)),
+            duration=float(data.get("duration", 3.0)),
+            offset_x=float(data.get("offset_x", 0.0)),
+            offset_y=float(data.get("offset_y", 0.0)),
+            scale=float(data.get("scale", 1.0)),
+            opacity=float(data.get("opacity", 1.0)),
+            blend_mode=BlendMode(data.get("blend_mode", BlendMode.NORMAL.value)),
+            style=CalloutStyle(data.get("style", CalloutStyle.PIN_BADGE.value)),
+            color=str(data.get("color", "#f59e0b")),
+            text_color=str(data.get("text_color", "#ffffff")),
+            font_size=int(data.get("font_size", 28)),
+            attached_clip_id=str(raw_attached) if raw_attached else None,
+        )
+
+
+@dataclass(frozen=True)
+class EvaluatedCallout:
+    """World-space evaluated callout transform and opacity at a timeline timestamp."""
+
+    callout: CanvasCallout
+    offset_x: float
+    offset_y: float
+    scale: float
+    opacity: float
+    attached: bool = False
+
+    @property
+    def transform(self) -> Transform:
+        return Transform(scale=self.scale, offset_x=self.offset_x, offset_y=self.offset_y)
 
 
 @dataclass
@@ -365,6 +488,67 @@ def is_clip_active_at_time(
     return False
 
 
+def is_callout_active_at_time(callout: CanvasCallout, timeline_time: float) -> bool:
+    """Return True on [start, end) and at exact timeline_end (inclusive endpoint parity)."""
+    t = float(timeline_time)
+    if callout.timeline_start <= t < callout.timeline_end:
+        return True
+    return abs(t - callout.timeline_end) <= 1e-6
+
+
+def resolve_callout_attachment(
+    callout: CanvasCallout,
+    project: Project,
+) -> tuple[Track, Clip] | None:
+    """Resolve callout.attached_clip_id against visible video tracks, or return None."""
+    if not callout.attached_clip_id:
+        return None
+    for track in project.tracks:
+        if track.kind is not TrackKind.VIDEO or not track.visible:
+            continue
+        for clip in track.clips:
+            if clip.id == callout.attached_clip_id:
+                return track, clip
+    return None
+
+
+def evaluate_callout_state(
+    callout: CanvasCallout,
+    project: Project,
+    timeline_time: float,
+) -> EvaluatedCallout | None:
+    """Evaluate callout world position, scale, and opacity at timeline_time, or None if inactive."""
+    if not is_callout_active_at_time(callout, timeline_time):
+        return None
+
+    resolved = resolve_callout_attachment(callout, project)
+    if resolved is None:
+        return EvaluatedCallout(
+            callout=callout,
+            offset_x=callout.offset_x,
+            offset_y=callout.offset_y,
+            scale=callout.scale,
+            opacity=callout.opacity,
+            attached=False,
+        )
+
+    _track, clip = resolved
+    clip_tf = evaluate_clip_transform(clip, timeline_time)
+    clip_op = evaluate_clip_opacity(clip, timeline_time)
+    world_x = clip_tf.offset_x + callout.offset_x * clip_tf.scale
+    world_y = clip_tf.offset_y + callout.offset_y * clip_tf.scale
+    eff_scale = max(1e-4, callout.scale * clip_tf.scale)
+    eff_opacity = min(1.0, max(0.0, callout.opacity * clip_op))
+    return EvaluatedCallout(
+        callout=callout,
+        offset_x=world_x,
+        offset_y=world_y,
+        scale=eff_scale,
+        opacity=eff_opacity,
+        attached=True,
+    )
+
+
 @dataclass
 class Track:
     """A single video or audio timeline track."""
@@ -413,6 +597,7 @@ class Project:
     fps: int = 30
     tracks: list[Track] = field(default_factory=list)
     markers: list[TimelineMarker] = field(default_factory=list)
+    callouts: list[CanvasCallout] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.resolution = ResolutionPreset(self.resolution)
@@ -429,7 +614,7 @@ class Project:
 
     @property
     def duration(self) -> float:
-        """Total timeline duration in seconds across active tracks."""
+        """Total timeline duration in seconds across active tracks and callouts."""
         end = 0.0
         for track in self.tracks:
             if track.kind is TrackKind.VIDEO and not track.visible:
@@ -437,6 +622,9 @@ class Project:
             for clip in track.clips:
                 if clip.timeline_end > end:
                     end = clip.timeline_end
+        for callout in self.callouts:
+            if callout.timeline_end > end:
+                end = callout.timeline_end
         return end
 
     def to_dict(self) -> dict[str, Any]:
@@ -447,6 +635,7 @@ class Project:
             "fps": self.fps,
             "tracks": [track.to_dict() for track in self.tracks],
             "markers": [marker.to_dict() for marker in self.markers],
+            "callouts": [callout.to_dict() for callout in self.callouts],
         }
 
     @classmethod
@@ -458,6 +647,7 @@ class Project:
             )
         tracks_raw = data.get("tracks", [])
         markers_raw = data.get("markers", [])
+        callouts_raw = data.get("callouts", [])
         return cls(
             name=str(data.get("name", "Untitled Project")),
             resolution=ResolutionPreset(data.get("resolution", ResolutionPreset.HD_720P.value)),
@@ -466,6 +656,11 @@ class Project:
             markers=[
                 TimelineMarker.from_dict(item)
                 for item in markers_raw
+                if isinstance(item, dict)
+            ],
+            callouts=[
+                CanvasCallout.from_dict(item)
+                for item in callouts_raw
                 if isinstance(item, dict)
             ],
         )

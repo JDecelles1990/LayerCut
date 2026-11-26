@@ -97,8 +97,9 @@ class TimelineScale:
         playhead_sec: float | None = None,
         exclude_clip_id: str | None = None,
         exclude_marker_id: str | None = None,
+        exclude_callout_id: str | None = None,
     ) -> list[float]:
-        """Collect clip boundaries, marker pins, and optional playhead as snap targets."""
+        """Collect clip boundaries, callout boundaries, marker pins, and optional playhead."""
         targets: list[float] = [0.0]
         if playhead_sec is not None:
             targets.append(max(0.0, float(playhead_sec)))
@@ -110,6 +111,11 @@ class TimelineScale:
                     continue
                 targets.append(clip.timeline_start)
                 targets.append(clip.timeline_end)
+        for callout in project.callouts:
+            if exclude_callout_id is not None and callout.id == exclude_callout_id:
+                continue
+            targets.append(callout.timeline_start)
+            targets.append(callout.timeline_end)
         for marker in project.markers:
             if exclude_marker_id is not None and marker.id == exclude_marker_id:
                 continue

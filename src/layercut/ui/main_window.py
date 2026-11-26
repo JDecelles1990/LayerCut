@@ -23,8 +23,10 @@ from PySide6.QtWidgets import (
 )
 
 from layercut.core.editing import (
+    add_callout,
     create_default_project,
     ensure_standard_tracks,
+    find_callout,
     find_clip_and_track,
 )
 from layercut.core.media_probe import MediaInfo
@@ -169,11 +171,15 @@ class MainWindow(QMainWindow):
         split_act.triggered.connect(self._timeline.split_selected_at_playhead)
         timeline_menu.addAction(split_act)
 
-        delete_act = QAction("Delete Selected Clip", self)
-        delete_act.triggered.connect(self._timeline.delete_selected_clip)
+        delete_act = QAction("Delete Selected", self)
+        delete_act.triggered.connect(self._timeline.delete_selected)
         timeline_menu.addAction(delete_act)
 
         timeline_menu.addSeparator()
+
+        drop_callout_act = QAction("Drop Callout Pin (P)", self)
+        drop_callout_act.triggered.connect(self._preview_panel.toggle_callout_drop_armed)
+        timeline_menu.addAction(drop_callout_act)
 
         add_anim_pin_act = QAction("Add/Update Animation Pin (K)", self)
         add_anim_pin_act.triggered.connect(self._timeline.add_animation_pin_at_playhead)
@@ -212,16 +218,22 @@ class MainWindow(QMainWindow):
         self._preview_panel.playheadChanged.connect(self._on_preview_playhead_changed)
         self._preview_panel.presetChanged.connect(self._on_preset_changed)
         self._preview_panel.clipSelected.connect(self._on_preview_clip_selected)
+        self._preview_panel.calloutSelected.connect(self._on_preview_callout_selected)
+        self._preview_panel.calloutDropRequested.connect(self._on_callout_drop_requested)
+        self._preview_panel.calloutDropArmedChanged.connect(self._on_callout_drop_armed_changed)
         self._preview_panel.liveTransformChanged.connect(self._on_preview_live_transform_changed)
         self._preview_panel.transformDragCommitted.connect(self._on_timeline_project_mutated)
 
         self._timeline.playheadChanged.connect(self._on_timeline_playhead_changed)
         self._timeline.selectionChanged.connect(self._on_selection_changed)
+        self._timeline.calloutSelectionChanged.connect(self._on_callout_selection_changed)
         self._timeline.projectMutated.connect(self._on_timeline_project_mutated)
         self._timeline.liveRefreshRequested.connect(self._on_live_refresh)
         self._timeline.statusMessage.connect(self.statusBar().showMessage)
 
         self._inspector.clipEdited.connect(self._on_inspector_clip_edited)
+        self._inspector.calloutEdited.connect(self._on_inspector_callout_edited)
+        self._inspector.calloutDeleteRequested.connect(self._timeline.delete_callout_by_id)
         self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
         self._inspector.statusMessage.connect(self.statusBar().showMessage)
 
@@ -252,6 +264,12 @@ class MainWindow(QMainWindow):
                 if key == Qt.Key.Key_K:
                     self._timeline.add_animation_pin_at_playhead()
                     return True
+                if key == Qt.Key.Key_P:
+                    self._preview_panel.toggle_callout_drop_armed()
+                    return True
+                if key == Qt.Key.Key_Escape and self._preview_panel.is_callout_drop_armed:
+                    self._preview_panel.set_callout_drop_armed(False)
+                    return True
                 if key == Qt.Key.Key_M:
                     self._timeline.add_marker_at_playhead()
                     return True
@@ -262,7 +280,7 @@ class MainWindow(QMainWindow):
                     self._timeline.jump_to_adjacent_marker(1)
                     return True
                 if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-                    self._timeline.delete_selected_clip()
+                    self._timeline.delete_selected()
                     return True
         return super().eventFilter(watched, event)
 
@@ -270,21 +288,45 @@ class MainWindow(QMainWindow):
         suffix = f" — {self._project_path.name}" if self._project_path else ""
         self.setWindowTitle(f"LayerCut — {self._project.name}{suffix}")
 
-    def _sync_all_views(self, *, select_clip_id: str | None) -> None:
+    def _current_selection_id(self) -> str | None:
+        return self._timeline.selected_callout_id or self._timeline.selected_clip_id
+
+    def _sync_all_views(
+        self,
+        *,
+        select_clip_id: str | None = None,
+        select_callout_id: str | None = None,
+    ) -> None:
         catalog = self._media_bin.media_catalog
         self._timeline.set_project(self._project, catalog)
-        self._timeline.select_clip(select_clip_id)
+        if select_callout_id is not None:
+            self._timeline.select_callout(select_callout_id)
+        else:
+            self._timeline.select_clip(select_clip_id)
         self._preview_panel.set_project(self._project, catalog)
-        self._preview_panel.set_selected_clip(self._timeline.selected_clip_id)
+        if self._timeline.selected_callout_id is not None:
+            self._preview_panel.set_selected_callout(self._timeline.selected_callout_id)
+        else:
+            self._preview_panel.set_selected_clip(self._timeline.selected_clip_id)
         self._refresh_inspector()
         self._update_window_title()
 
-    def _apply_snapshot(self, project_dict: dict[str, Any], selected_clip_id: str | None) -> None:
+    def _apply_snapshot(self, project_dict: dict[str, Any], selected_id: str | None) -> None:
         self._project = ensure_standard_tracks(Project.from_dict(project_dict))
-        self._sync_all_views(select_clip_id=selected_clip_id)
+        if selected_id is not None and find_callout(self._project, selected_id) is not None:
+            self._sync_all_views(select_clip_id=None, select_callout_id=selected_id)
+        else:
+            self._sync_all_views(select_clip_id=selected_id, select_callout_id=None)
 
     def _refresh_inspector(self) -> None:
         playhead_sec = self._preview_panel.playhead_seconds
+        sel_callout = self._timeline.selected_callout_id
+        if sel_callout is not None:
+            callout = find_callout(self._project, sel_callout)
+            if callout is not None:
+                self._inspector.set_callout(self._project, callout, playhead_sec=playhead_sec)
+                return
+
         sel = self._timeline.selected_clip_id
         if sel is None:
             self._inspector.set_clip(self._project, None, None, playhead_sec=playhead_sec)
@@ -321,13 +363,62 @@ class MainWindow(QMainWindow):
 
     def _on_selection_changed(self, clip_id: object) -> None:
         sel = clip_id if isinstance(clip_id, str) else None
-        self._preview_panel.set_selected_clip(sel)
+        if sel is not None or self._timeline.selected_callout_id is None:
+            self._preview_panel.set_selected_clip(sel)
+        self._refresh_inspector()
+
+    def _on_callout_selection_changed(self, callout_id: object) -> None:
+        sel = callout_id if isinstance(callout_id, str) else None
+        self._preview_panel.set_selected_callout(sel)
         self._refresh_inspector()
 
     def _on_preview_clip_selected(self, clip_id: object) -> None:
         sel = clip_id if isinstance(clip_id, str) else None
         self._timeline.select_clip(sel)
         self._preview_panel.set_selected_clip(self._timeline.selected_clip_id)
+
+    def _on_preview_callout_selected(self, callout_id: object) -> None:
+        sel = callout_id if isinstance(callout_id, str) else None
+        self._timeline.select_callout(sel)
+        self._preview_panel.set_selected_callout(self._timeline.selected_callout_id)
+
+    def _on_callout_drop_armed_changed(self, armed: bool) -> None:
+        if armed:
+            self.statusBar().showMessage("Click anywhere on the video frame to drop a Callout Pin (Esc to cancel)")
+        else:
+            self.statusBar().showMessage("Ready")
+
+    def _on_callout_drop_requested(self, offset_x: float, offset_y: float) -> None:
+        before = self._project.to_dict()
+        before_sel = self._current_selection_id()
+        created = add_callout(
+            self._project,
+            text="Pin Label",
+            timeline_start=self._preview_panel.playhead_seconds,
+            duration=3.0,
+            offset_x=offset_x,
+            offset_y=offset_y,
+        )
+        after = self._project.to_dict()
+        self._preview_panel.set_callout_drop_armed(False)
+        self._timeline.sync_zoom_and_scroll()
+        self._timeline.select_callout(created.id)
+        self._preview_panel.set_selected_callout(created.id)
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before,
+                after,
+                before_sel,
+                created.id,
+                "Drop callout pin",
+                already_applied=True,
+            )
+        )
+        self._refresh_inspector()
+        self._inspector.focus_callout_text()
+        self._preview_panel.request_refresh()
+        self.statusBar().showMessage("Dropped Callout Pin — type label in Inspector or drag to adjust")
 
     def _on_preview_live_transform_changed(self) -> None:
         self._refresh_inspector()
@@ -337,6 +428,7 @@ class MainWindow(QMainWindow):
 
     def _on_live_refresh(self) -> None:
         self._refresh_inspector()
+        self._preview_panel.overlay.update()
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
@@ -360,6 +452,7 @@ class MainWindow(QMainWindow):
         self._undo_stack.push(cmd)
         self._refresh_inspector()
         self._timeline._canvas.update()
+        self._preview_panel.overlay.update()
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
@@ -387,6 +480,29 @@ class MainWindow(QMainWindow):
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
+    def _on_inspector_callout_edited(
+        self,
+        before_dict: dict[str, Any],
+        merge_key: str,
+        description: str,
+    ) -> None:
+        after_dict = self._project.to_dict()
+        sel = self._timeline.selected_callout_id
+        cmd = ProjectSnapshotCommand(
+            self._apply_snapshot,
+            before_dict,
+            after_dict,
+            sel,
+            sel,
+            description,
+            already_applied=True,
+            merge_key=merge_key if merge_key else None,
+        )
+        self._undo_stack.push(cmd)
+        self._timeline.sync_zoom_and_scroll()
+        self._preview_panel.overlay.update()
+        self._preview_panel.request_refresh()
+
     def _on_preset_changed(self, preset: object, fps: int) -> None:
         if not isinstance(preset, ResolutionPreset):
             return
@@ -396,7 +512,7 @@ class MainWindow(QMainWindow):
         self._project.resolution = preset
         self._project.fps = int(fps)
         after = self._project.to_dict()
-        sel = self._timeline.selected_clip_id
+        sel = self._current_selection_id()
         self._undo_stack.push(
             ProjectSnapshotCommand(
                 self._apply_snapshot,

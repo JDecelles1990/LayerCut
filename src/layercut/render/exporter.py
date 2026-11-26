@@ -6,7 +6,7 @@ import functools
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -214,6 +214,7 @@ def export_project(
     cancel_event: threading.Event | None = None,
     prefer_nvenc: bool = True,
     ffmpeg_bin: str | Path | None = None,
+    callout_images: Mapping[str, Path | str] | None = None,
 ) -> ExportResult:
     """Export a Project to MP4 using h264_nvenc when available with automatic libx264 fallback."""
     if cancel_event is not None and cancel_event.is_set():
@@ -242,6 +243,7 @@ def export_project(
             output_file,
             video_encoder=encoder,
             ffmpeg_bin=ffmpeg_exe,
+            callout_images=callout_images,
         )
         returncode, stderr_text = _run_ffmpeg_encode(
             cmd=cmd,
