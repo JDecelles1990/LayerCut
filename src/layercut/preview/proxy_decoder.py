@@ -348,6 +348,26 @@ class ProxyDecoder:
             self._cache_frame(cache_key, rgba)
             return rgba
 
+    def decode_matte_frame(
+        self,
+        matte_path: str | Path,
+        source_time_sec: float,
+        *,
+        is_image: bool | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> np.ndarray | None:
+        """Decode a single <=540p upright HxW uint8 grayscale matte frame."""
+        rgba = self.decode_frame(
+            matte_path,
+            source_time_sec,
+            is_image=is_image,
+            rotation=0,
+            cancel_event=cancel_event,
+        )
+        if rgba is None:
+            return None
+        return np.ascontiguousarray(rgba[..., 0], dtype=np.uint8)
+
     def decode_project_layers(
         self,
         project: Project,
@@ -399,12 +419,33 @@ class ProxyDecoder:
                 )
                 if rgba is None:
                     continue
+
+                matte_arr: np.ndarray | None = None
+                cutout_cfg = clip.cutout if clip.cutout.enabled else None
+                if (
+                    cutout_cfg is not None
+                    and cutout_cfg.matte_path.strip()
+                    and (cutout_cfg.remove_background or cutout_cfg.outline_enabled)
+                ):
+                    m_path = Path(cutout_cfg.matte_path)
+                    if m_path.is_file():
+                        matte_is_image = bool(is_image or (m_path.suffix.lower() in IMAGE_EXTENSIONS))
+                        matte_time = 0.0 if (is_image or matte_is_image) else src_time
+                        matte_arr = self.decode_matte_frame(
+                            m_path,
+                            matte_time,
+                            is_image=matte_is_image,
+                            cancel_event=cancel_event,
+                        )
+
                 layers.append(
                     LayerFrame(
                         rgba=rgba,
                         blend_mode=clip.blend_mode,
                         opacity=eval_opacity,
                         transform=evaluate_clip_transform(clip, t),
+                        matte=matte_arr,
+                        cutout=cutout_cfg if matte_arr is not None else None,
                     )
                 )
         return layers

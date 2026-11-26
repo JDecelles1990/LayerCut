@@ -311,6 +311,80 @@ class EvaluatedCallout:
 
 
 @dataclass
+class CutoutEffect:
+    """Per-clip AI auto-cutout and neon body outline parameters."""
+
+    enabled: bool = False
+    remove_background: bool = True
+    matte_path: str = ""
+    outline_enabled: bool = False
+    outline_color: str = "#00f5ff"
+    outline_thickness: int = 6
+    outline_glow: int = 12
+    outline_opacity: float = 1.0
+    matte_threshold: float = 0.5
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.remove_background = bool(self.remove_background)
+        self.matte_path = str(self.matte_path) if self.matte_path else ""
+        self.outline_enabled = bool(self.outline_enabled)
+        self.outline_color = str(self.outline_color).strip() if self.outline_color else "#00f5ff"
+        if not self.outline_color:
+            self.outline_color = "#00f5ff"
+        self.outline_thickness = int(self.outline_thickness)
+        self.outline_glow = int(self.outline_glow)
+        self.outline_opacity = float(self.outline_opacity)
+        self.matte_threshold = float(self.matte_threshold)
+
+        if not (1 <= self.outline_thickness <= 24):
+            raise ValueError(
+                f"CutoutEffect.outline_thickness must be in [1, 24], got {self.outline_thickness}"
+            )
+        if not (0 <= self.outline_glow <= 32):
+            raise ValueError(
+                f"CutoutEffect.outline_glow must be in [0, 32], got {self.outline_glow}"
+            )
+        if self.outline_opacity < -1e-6 or self.outline_opacity > 1.0 + 1e-6:
+            raise ValueError(
+                f"CutoutEffect.outline_opacity must be in [0.0, 1.0], got {self.outline_opacity}"
+            )
+        self.outline_opacity = min(1.0, max(0.0, self.outline_opacity))
+        if self.matte_threshold < 0.1 - 1e-6 or self.matte_threshold > 0.9 + 1e-6:
+            raise ValueError(
+                f"CutoutEffect.matte_threshold must be in [0.1, 0.9], got {self.matte_threshold}"
+            )
+        self.matte_threshold = min(0.9, max(0.1, self.matte_threshold))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "remove_background": self.remove_background,
+            "matte_path": self.matte_path,
+            "outline_enabled": self.outline_enabled,
+            "outline_color": self.outline_color,
+            "outline_thickness": self.outline_thickness,
+            "outline_glow": self.outline_glow,
+            "outline_opacity": self.outline_opacity,
+            "matte_threshold": self.matte_threshold,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CutoutEffect:
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            remove_background=bool(data.get("remove_background", True)),
+            matte_path=str(data.get("matte_path", "")),
+            outline_enabled=bool(data.get("outline_enabled", False)),
+            outline_color=str(data.get("outline_color", "#00f5ff")),
+            outline_thickness=int(data.get("outline_thickness", 6)),
+            outline_glow=int(data.get("outline_glow", 12)),
+            outline_opacity=float(data.get("outline_opacity", 1.0)),
+            matte_threshold=float(data.get("matte_threshold", 0.5)),
+        )
+
+
+@dataclass
 class Clip:
     """A media clip placed on a timeline track."""
 
@@ -326,6 +400,7 @@ class Clip:
     muted: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     keyframes: list[TransformKeyframe] = field(default_factory=list)
+    cutout: CutoutEffect = field(default_factory=CutoutEffect)
 
     def __post_init__(self) -> None:
         if not self.source_path:
@@ -336,6 +411,8 @@ class Clip:
         self.opacity = float(self.opacity)
         self.volume = float(self.volume)
         self.blend_mode = BlendMode(self.blend_mode)
+        if isinstance(self.cutout, dict):
+            self.cutout = CutoutEffect.from_dict(self.cutout)
         if self.timeline_start < 0.0:
             raise ValueError(f"Clip.timeline_start must be >= 0, got {self.timeline_start}")
         if self.duration <= 0.0:
@@ -376,6 +453,7 @@ class Clip:
             "volume": self.volume,
             "muted": self.muted,
             "keyframes": [kf.to_dict() for kf in self.keyframes],
+            "cutout": self.cutout.to_dict(),
         }
 
     @classmethod
@@ -385,6 +463,12 @@ class Clip:
             Transform.from_dict(transform_raw)
             if isinstance(transform_raw, dict)
             else Transform()
+        )
+        cutout_raw = data.get("cutout")
+        cutout = (
+            CutoutEffect.from_dict(cutout_raw)
+            if isinstance(cutout_raw, dict)
+            else CutoutEffect()
         )
         clip_opacity = float(data.get("opacity", 1.0))
         keyframes_raw = data.get("keyframes", [])
@@ -405,6 +489,7 @@ class Clip:
                 for item in keyframes_raw
                 if isinstance(item, dict)
             ],
+            cutout=cutout,
         )
 
 

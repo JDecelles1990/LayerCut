@@ -10,8 +10,18 @@ import pytest
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
+from layercut.core.editing import split_clip_at_playhead
 from layercut.core.media_probe import probe_media
-from layercut.core.models import BlendMode, Clip, Project, ResolutionPreset, Track, TrackKind, Transform
+from layercut.core.models import (
+    BlendMode,
+    Clip,
+    CutoutEffect,
+    Project,
+    ResolutionPreset,
+    Track,
+    TrackKind,
+    Transform,
+)
 from layercut.paths import find_ffmpeg, subprocess_creationflags
 from layercut.preview.compositor import (
     BLEND_MODE_GLSL_IDS,
@@ -593,3 +603,186 @@ def test_rotated_phone_clip_displaymatrix_probe_and_proxy_decoder_match_ffmpeg_e
         # Green (0,128,0) top-left, Yellow top-right, Red bottom-left, Blue bottom-right
         assert preview_full[320, 180, 1] > 100 and preview_full[320, 180, 0] < 30
         assert preview_full[960, 180, 0] > 180
+
+
+def _circle_matte(w: int, h: int, cx: float, cy: float, radius: float) -> np.ndarray:
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    dist = np.hypot(xx - cx, yy - cy)
+    alpha = np.clip(1.0 - (dist - radius), 0.0, 1.0)
+    return np.rint(alpha * 255.0).astype(np.uint8)
+
+
+@pytest.mark.parametrize(
+    ("canvas_size", "remove_bg", "outline_enabled"),
+    [
+        ((1280, 720), True, False),
+        ((1280, 720), True, True),
+        ((1280, 720), False, True),
+        ((720, 1280), True, True),
+    ],
+)
+def test_glsl_330_cutout_and_neon_outline_matches_cpu_compositor(
+    canvas_size: tuple[int, int],
+    remove_bg: bool,
+    outline_enabled: bool,
+) -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        cw, ch = canvas_size
+        rw, rh = compute_preview_render_size(canvas_size)
+        base_layer = LayerFrame(
+            rgba=_solid_rgba(rw, rh, (30, 42, 68, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+        )
+        fg_w, fg_h = 320, 180
+        matte = _circle_matte(fg_w, fg_h, fg_w * 0.5, fg_h * 0.5, 45.0)
+        top_layer = LayerFrame(
+            rgba=_solid_rgba(fg_w, fg_h, (235, 70, 70, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+            matte=matte,
+            cutout=CutoutEffect(
+                enabled=True,
+                remove_background=remove_bg,
+                matte_path="synthetic.mp4",
+                outline_enabled=outline_enabled,
+                outline_color="#00f5ff",
+                outline_thickness=6,
+                outline_glow=12,
+                outline_opacity=1.0,
+                matte_threshold=0.5,
+            ),
+        )
+        layers = [base_layer, top_layer]
+        fbo = renderer.render_to_fbo(layers, canvas_size, render_size=(rw, rh))
+        assert fbo is not None
+        gl_rgba = renderer.readback_rgba(fbo)
+        cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=(rw, rh))
+
+        assert gl_rgba.shape == cpu_rgba.shape == (rh, rw, 4)
+        mean_abs_err = float(
+            np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+        )
+        assert mean_abs_err < 2.5
+
+        cy, cx = rh // 2, rw // 2
+        # Subject interior stays untinted red.
+        assert gl_rgba[cy, cx, 0] > 210 and gl_rgba[cy, cx, 2] < 90
+        # Corner far outside subject shows V1 slate when remove_bg=True, or V2 red when remove_bg=False.
+        if remove_bg:
+            np.testing.assert_allclose(gl_rgba[20, 20, :3], [30, 42, 68], atol=3)
+        else:
+            np.testing.assert_allclose(gl_rgba[20, 20, :3], [235, 70, 70], atol=3)
+
+        # Neon cyan rim appears outside silhouette radius when outline_enabled=True.
+        cyan_mask = (gl_rgba[..., 2] > 200) & (gl_rgba[..., 1] > 180) & (gl_rgba[..., 0] < 80)
+        if outline_enabled:
+            assert int(cyan_mask.sum()) > 100
+        else:
+            assert int(cyan_mask.sum()) == 0
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+def test_glsl_330_clamp_to_edge_no_wrap_and_runtime_resize_with_outline() -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        # Safeguard #2: Subject touching left edge (x=0) must NOT wrap cyan glow to right border (x=rw-1).
+        matte_edge = _circle_matte(320, 180, 10.0, 90.0, 30.0)
+        layer = LayerFrame(
+            rgba=_solid_rgba(320, 180, (220, 80, 60, 255)),
+            matte=matte_edge,
+            cutout=CutoutEffect(
+                enabled=True,
+                remove_background=True,
+                matte_path="edge.mp4",
+                outline_enabled=True,
+                outline_color="#00f5ff",
+                outline_thickness=8,
+                outline_glow=16,
+            ),
+        )
+        for canvas_size in ((1280, 720), (720, 1280), (1280, 720)):
+            rw, rh = compute_preview_render_size(canvas_size)
+            fbo = renderer.render_to_fbo([layer], canvas_size, render_size=(rw, rh))
+            assert fbo is not None
+            gl_rgba = renderer.readback_rgba(fbo)
+            assert gl_rgba.shape == (rh, rw, 4)
+            # Right border column must remain pure black (no horizontal wrap-around glow).
+            assert int(gl_rgba[:, -1, :3].max()) == 0
+    finally:
+        renderer.cleanup()
+        assert renderer.is_initialized is False
+        assert renderer._subj_fbo is None and renderer._rim_fbo is None and renderer._glow_fbo is None
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+def test_split_clip_preserves_independent_cutout_effect_copy() -> None:
+    clip = Clip(
+        id="c1",
+        source_path="person.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        cutout=CutoutEffect(
+            enabled=True,
+            remove_background=True,
+            matte_path="cached/matte.mp4",
+            outline_enabled=True,
+            outline_color="#ff00aa",
+            outline_thickness=10,
+        ),
+    )
+    project = Project(
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[clip])]
+    )
+    res = split_clip_at_playhead(project, "c1", 2.0)
+    assert res is not None
+    left, right = res
+    assert left.cutout == right.cutout
+    assert left.cutout is not right.cutout
+    right.cutout.outline_color = "#a3e635"
+    assert left.cutout.outline_color == "#ff00aa"

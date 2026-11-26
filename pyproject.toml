@@ -18,6 +18,9 @@ dependencies = [
 layercut = "layercut.main:main"
 
 [project.optional-dependencies]
+ai = [
+    "onnxruntime-directml>=1.19",
+]
 dev = [
     "pytest>=8.0",
 ]

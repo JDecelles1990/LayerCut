@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -16,6 +17,8 @@ from PySide6.QtGui import (
     QPainter,
     QSurfaceFormat,
     QVector2D,
+    QVector3D,
+    QVector4D,
 )
 from PySide6.QtOpenGL import (
     QOpenGLFramebufferObject,
@@ -35,6 +38,7 @@ from layercut.preview.compositor import (
     composite_layers_cpu,
     compute_layer_placement,
     compute_preview_render_size,
+    parse_hex_rgb_norm,
 )
 from layercut.preview.proxy_decoder import ProxyDecoder
 
@@ -61,16 +65,102 @@ void main() {
 }
 """
 
+_MATTE_PLACE_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_top_tex;
+uniform sampler2D u_matte_tex;
+uniform vec2 u_rect_min;
+uniform vec2 u_rect_size;
+uniform float u_matte_lo;
+
+void main() {
+    vec2 canvas_td = vec2(v_uv.x, 1.0 - v_uv.y);
+    vec2 clip_uv = (canvas_td - u_rect_min) / max(u_rect_size, vec2(1e-6));
+    if (clip_uv.x < 0.0 || clip_uv.x > 1.0 || clip_uv.y < 0.0 || clip_uv.y > 1.0) {
+        fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    float src_a = texture(u_top_tex, clip_uv).a;
+    float m = texture(u_matte_tex, clip_uv).r;
+    float subj_a = clamp((m - u_matte_lo) * 5.0, 0.0, 1.0) * src_a;
+    fragColor = vec4(subj_a, subj_a, subj_a, 1.0);
+}
+"""
+
+_DILATE_3X3_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_mask_tex;
+uniform vec2 u_texel_size;
+uniform int u_cross_only;
+
+void main() {
+    vec2 uv_min = 0.5 * u_texel_size;
+    vec2 uv_max = vec2(1.0) - uv_min;
+    float m = texture(u_mask_tex, clamp(v_uv, uv_min, uv_max)).r;
+    m = max(m, texture(u_mask_tex, clamp(v_uv + vec2(-u_texel_size.x, 0.0), uv_min, uv_max)).r);
+    m = max(m, texture(u_mask_tex, clamp(v_uv + vec2( u_texel_size.x, 0.0), uv_min, uv_max)).r);
+    m = max(m, texture(u_mask_tex, clamp(v_uv + vec2(0.0, -u_texel_size.y), uv_min, uv_max)).r);
+    m = max(m, texture(u_mask_tex, clamp(v_uv + vec2(0.0,  u_texel_size.y), uv_min, uv_max)).r);
+    if (u_cross_only == 0) {
+        m = max(m, texture(u_mask_tex, clamp(v_uv + vec2(-u_texel_size.x, -u_texel_size.y), uv_min, uv_max)).r);
+        m = max(m, texture(u_mask_tex, clamp(v_uv + vec2( u_texel_size.x, -u_texel_size.y), uv_min, uv_max)).r);
+        m = max(m, texture(u_mask_tex, clamp(v_uv + vec2(-u_texel_size.x,  u_texel_size.y), uv_min, uv_max)).r);
+        m = max(m, texture(u_mask_tex, clamp(v_uv + vec2( u_texel_size.x,  u_texel_size.y), uv_min, uv_max)).r);
+    }
+    fragColor = vec4(m, m, m, 1.0);
+}
+"""
+
+_BLUR_1D_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_mask_tex;
+uniform vec2 u_step_uv;
+uniform int u_radius;
+uniform float u_sigma;
+
+void main() {
+    vec2 uv_min = 0.5 * abs(u_step_uv);
+    vec2 uv_max = vec2(1.0) - uv_min;
+    float s2 = max(1e-4, u_sigma * u_sigma);
+    float sum_w = 0.0;
+    float sum_v = 0.0;
+    for (int i = -48; i <= 48; ++i) {
+        if (abs(i) > u_radius) {
+            continue;
+        }
+        float fi = float(i);
+        float w = exp(-0.5 * fi * fi / s2);
+        vec2 sample_uv = clamp(v_uv + fi * u_step_uv, uv_min, uv_max);
+        sum_v += texture(u_mask_tex, sample_uv).r * w;
+        sum_w += w;
+    }
+    float v = sum_v / max(sum_w, 1e-6);
+    fragColor = vec4(v, v, v, 1.0);
+}
+"""
+
 _COMPOSITE_FRAGMENT_SRC = """#version 330 core
 in vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_base_tex;
 uniform sampler2D u_top_tex;
+uniform sampler2D u_subj_tex;
+uniform sampler2D u_rim_tex;
+uniform sampler2D u_glow_tex;
 uniform int u_blend_mode;
+uniform int u_cutout_mode;
 uniform vec2 u_opacity_vec;
 uniform vec2 u_rect_min;
 uniform vec2 u_rect_size;
+uniform vec3 u_outline_color;
+uniform vec4 u_outline_params;
 
 vec3 blend_rgb(vec3 base_c, vec3 top_c, int mode) {
     if (mode == 1) {
@@ -97,14 +187,41 @@ void main() {
     vec4 base = texture(u_base_tex, v_uv);
     vec2 canvas_td = vec2(v_uv.x, 1.0 - v_uv.y);
     vec2 clip_uv = (canvas_td - u_rect_min) / max(u_rect_size, vec2(1e-6));
-    if (clip_uv.x < 0.0 || clip_uv.x > 1.0 || clip_uv.y < 0.0 || clip_uv.y > 1.0) {
-        fragColor = vec4(base.rgb, 1.0);
+    bool in_bounds = (clip_uv.x >= 0.0 && clip_uv.x <= 1.0 && clip_uv.y >= 0.0 && clip_uv.y <= 1.0);
+
+    if (u_cutout_mode < 2) {
+        if (!in_bounds) {
+            fragColor = vec4(base.rgb, 1.0);
+            return;
+        }
+        vec4 top = texture(u_top_tex, clip_uv);
+        float subj_a = top.a;
+        if (u_cutout_mode == 1) {
+            float m = texture(u_subj_tex, clip_uv).r;
+            subj_a *= clamp((m - u_outline_params.w) * 5.0, 0.0, 1.0);
+        }
+        float alpha = clamp(subj_a * u_opacity_vec.x, 0.0, 1.0);
+        vec3 blended = clamp(blend_rgb(base.rgb, top.rgb, u_blend_mode), 0.0, 1.0);
+        fragColor = vec4(mix(base.rgb, blended, alpha), 1.0);
         return;
     }
 
-    vec4 top = texture(u_top_tex, clip_uv);
-    float alpha = clamp(top.a * u_opacity_vec.x, 0.0, 1.0);
-    vec3 blended = clamp(blend_rgb(base.rgb, top.rgb, u_blend_mode), 0.0, 1.0);
+    vec4 top = in_bounds ? texture(u_top_tex, clip_uv) : vec4(0.0);
+    float subj_a = texture(u_subj_tex, v_uv).r;
+    float rim = texture(u_rim_tex, v_uv).r;
+    float glow = (u_outline_params.y > 0.5) ? texture(u_glow_tex, v_uv).r : 0.0;
+    float outline_raw = clamp(rim + glow * 0.85 * (1.0 - rim), 0.0, 1.0);
+    float outline_a = outline_raw * u_outline_params.x;
+    float bg_a = (u_outline_params.z > 0.5) ? 0.0 : top.a;
+
+    float a1 = outline_a + bg_a * (1.0 - outline_a);
+    vec3 c1_premul = u_outline_color * outline_a + top.rgb * (bg_a * (1.0 - outline_a));
+    float layer_a = subj_a + a1 * (1.0 - subj_a);
+    vec3 layer_premul = top.rgb * subj_a + c1_premul * (1.0 - subj_a);
+    vec3 layer_rgb = layer_premul / max(layer_a, 1e-6);
+
+    float alpha = clamp(layer_a * u_opacity_vec.x, 0.0, 1.0);
+    vec3 blended = clamp(blend_rgb(base.rgb, layer_rgb, u_blend_mode), 0.0, 1.0);
     fragColor = vec4(mix(base.rgb, blended, alpha), 1.0);
 }
 """
@@ -155,14 +272,42 @@ class GLCompositorRenderer:
     def __init__(self) -> None:
         self._composite_prog: QOpenGLShaderProgram | None = None
         self._blit_prog: QOpenGLShaderProgram | None = None
+        self._matte_place_prog: QOpenGLShaderProgram | None = None
+        self._dilate_prog: QOpenGLShaderProgram | None = None
+        self._blur_prog: QOpenGLShaderProgram | None = None
         self._vao: QOpenGLVertexArrayObject | None = None
         self._fbo_a: QOpenGLFramebufferObject | None = None
         self._fbo_b: QOpenGLFramebufferObject | None = None
+        self._subj_fbo: QOpenGLFramebufferObject | None = None
+        self._rim_fbo: QOpenGLFramebufferObject | None = None
+        self._glow_fbo: QOpenGLFramebufferObject | None = None
+        self._aux_fbo_a: QOpenGLFramebufferObject | None = None
+        self._aux_fbo_b: QOpenGLFramebufferObject | None = None
         self._initialized = False
 
     @property
     def is_initialized(self) -> bool:
         return self._initialized
+
+    @staticmethod
+    def _compile_program(frag_src: str) -> QOpenGLShaderProgram | None:
+        prog = QOpenGLShaderProgram()
+        if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERTEX_SHADER_SRC):
+            return None
+        if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, frag_src):
+            return None
+        if not prog.link():
+            return None
+        return prog
+
+    @staticmethod
+    def _bind_fbo_tex_clamped(gl: Any, unit: int, tex_id: int) -> None:
+        gl.glActiveTexture(_GL_TEXTURE0 + unit)
+        gl.glBindTexture(_GL_TEXTURE_2D, tex_id)
+        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_LINEAR)
+        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_LINEAR)
+        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
+        gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
 
     def initialize(self) -> bool:
         """Compile GLSL 330 programs and initialize the empty VAO on the current context."""
@@ -173,24 +318,12 @@ class GLCompositorRenderer:
         if (major, minor) < (3, 3):
             return False
 
-        comp = QOpenGLShaderProgram()
-        if not comp.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERTEX_SHADER_SRC):
-            return False
-        if not comp.addShaderFromSourceCode(
-            QOpenGLShader.ShaderTypeBit.Fragment, _COMPOSITE_FRAGMENT_SRC
-        ):
-            return False
-        if not comp.link():
-            return False
-
-        blit = QOpenGLShaderProgram()
-        if not blit.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERTEX_SHADER_SRC):
-            return False
-        if not blit.addShaderFromSourceCode(
-            QOpenGLShader.ShaderTypeBit.Fragment, _BLIT_FRAGMENT_SRC
-        ):
-            return False
-        if not blit.link():
+        comp = self._compile_program(_COMPOSITE_FRAGMENT_SRC)
+        blit = self._compile_program(_BLIT_FRAGMENT_SRC)
+        matte_place = self._compile_program(_MATTE_PLACE_FRAGMENT_SRC)
+        dilate = self._compile_program(_DILATE_3X3_FRAGMENT_SRC)
+        blur = self._compile_program(_BLUR_1D_FRAGMENT_SRC)
+        if not all((comp, blit, matte_place, dilate, blur)):
             return False
 
         vao = QOpenGLVertexArrayObject()
@@ -199,6 +332,9 @@ class GLCompositorRenderer:
 
         self._composite_prog = comp
         self._blit_prog = blit
+        self._matte_place_prog = matte_place
+        self._dilate_prog = dilate
+        self._blur_prog = blur
         self._vao = vao
         self._initialized = True
         return True
@@ -209,11 +345,161 @@ class GLCompositorRenderer:
         if (
             self._fbo_a is None
             or self._fbo_b is None
+            or self._subj_fbo is None
+            or self._rim_fbo is None
+            or self._glow_fbo is None
+            or self._aux_fbo_a is None
+            or self._aux_fbo_b is None
             or self._fbo_a.width() != w
             or self._fbo_a.height() != h
         ):
             self._fbo_a = QOpenGLFramebufferObject(w, h)
             self._fbo_b = QOpenGLFramebufferObject(w, h)
+            self._subj_fbo = QOpenGLFramebufferObject(w, h)
+            self._rim_fbo = QOpenGLFramebufferObject(w, h)
+            self._glow_fbo = QOpenGLFramebufferObject(w, h)
+            self._aux_fbo_a = QOpenGLFramebufferObject(w, h)
+            self._aux_fbo_b = QOpenGLFramebufferObject(w, h)
+
+    def _run_blur_pass(
+        self,
+        gl: Any,
+        src_fbo: QOpenGLFramebufferObject,
+        dst_fbo: QOpenGLFramebufferObject,
+        render_w: int,
+        render_h: int,
+        step_x: float,
+        step_y: float,
+        radius: int,
+        sigma: float,
+    ) -> None:
+        assert self._blur_prog is not None and self._vao is not None
+        dst_fbo.bind()
+        gl.glViewport(0, 0, render_w, render_h)
+        self._vao.bind()
+        self._blur_prog.bind()
+        self._bind_fbo_tex_clamped(gl, 0, src_fbo.texture())
+        self._blur_prog.setUniformValue(self._blur_prog.uniformLocation("u_mask_tex"), 0)
+        self._blur_prog.setUniformValue(
+            self._blur_prog.uniformLocation("u_step_uv"),
+            QVector2D(step_x, step_y),
+        )
+        self._blur_prog.setUniformValue(self._blur_prog.uniformLocation("u_radius"), int(radius))
+        self._blur_prog.setUniformValue(self._blur_prog.uniformLocation("u_sigma"), float(sigma))
+        gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
+        gl.glBindTexture(_GL_TEXTURE_2D, 0)
+        self._blur_prog.release()
+        self._vao.release()
+        dst_fbo.release()
+
+    def _prepare_outline_fbos(
+        self,
+        gl: Any,
+        top_tex: QOpenGLTexture,
+        matte_tex: QOpenGLTexture,
+        placement: Any,
+        render_w: int,
+        render_h: int,
+        canvas_w: int,
+        outline_thickness: int,
+        outline_glow: int,
+        matte_lo: float,
+    ) -> bool:
+        """Render subject mask, octagonal dilated rim, and optional glow into auxiliary FBOs."""
+        assert (
+            self._matte_place_prog is not None
+            and self._dilate_prog is not None
+            and self._blur_prog is not None
+            and self._vao is not None
+            and self._subj_fbo is not None
+            and self._rim_fbo is not None
+            and self._glow_fbo is not None
+            and self._aux_fbo_a is not None
+            and self._aux_fbo_b is not None
+        )
+        px_scale = render_w / float(max(1, canvas_w))
+        rim_steps = max(1, int(round(outline_thickness * px_scale)))
+        glow_sigma = (outline_glow * px_scale) * 0.5
+        has_glow = glow_sigma > 0.05
+
+        # 1) Place thresholded subject alpha onto full render_w x render_h FBO.
+        self._subj_fbo.bind()
+        gl.glViewport(0, 0, render_w, render_h)
+        self._vao.bind()
+        self._matte_place_prog.bind()
+        top_tex.bind(0)
+        matte_tex.bind(1)
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_top_tex"), 0
+        )
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_matte_tex"), 1
+        )
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_rect_min"),
+            QVector2D(placement.u0, placement.v0),
+        )
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_rect_size"),
+            QVector2D(placement.u_size, placement.v_size),
+        )
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_matte_lo"),
+            float(matte_lo),
+        )
+        gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
+        matte_tex.release(1)
+        top_tex.release(0)
+        self._matte_place_prog.release()
+        self._vao.release()
+        self._subj_fbo.release()
+
+        # 2) Ping-pong octagonal 3x3 dilation steps.
+        texel_x = 1.0 / float(render_w)
+        texel_y = 1.0 / float(render_h)
+        src_dil = self._subj_fbo
+        dst_dil = self._aux_fbo_a
+        alt_dil = self._aux_fbo_b
+        for step_i in range(rim_steps):
+            dst_dil.bind()
+            gl.glViewport(0, 0, render_w, render_h)
+            self._vao.bind()
+            self._dilate_prog.bind()
+            self._bind_fbo_tex_clamped(gl, 0, src_dil.texture())
+            self._dilate_prog.setUniformValue(
+                self._dilate_prog.uniformLocation("u_mask_tex"), 0
+            )
+            self._dilate_prog.setUniformValue(
+                self._dilate_prog.uniformLocation("u_texel_size"),
+                QVector2D(texel_x, texel_y),
+            )
+            self._dilate_prog.setUniformValue(
+                self._dilate_prog.uniformLocation("u_cross_only"),
+                1 if (step_i % 3) == 1 else 0,
+            )
+            gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
+            gl.glBindTexture(_GL_TEXTURE_2D, 0)
+            self._dilate_prog.release()
+            self._vao.release()
+            dst_dil.release()
+            src_dil = dst_dil
+            dst_dil = alt_dil if dst_dil is self._aux_fbo_a else self._aux_fbo_a
+
+        # 3) Anti-alias dilated rim (separable sigma = 0.85 -> radius 3) into _rim_fbo.
+        aa_tmp = self._aux_fbo_b if src_dil is self._aux_fbo_a else self._aux_fbo_a
+        self._run_blur_pass(gl, src_dil, aa_tmp, render_w, render_h, texel_x, 0.0, 3, 0.85)
+        self._run_blur_pass(gl, aa_tmp, self._rim_fbo, render_w, render_h, 0.0, texel_y, 3, 0.85)
+
+        # 4) Optional outer glow separable blur from _rim_fbo into _glow_fbo.
+        if has_glow:
+            glow_rad = min(48, max(1, int(math.ceil(3.0 * glow_sigma))))
+            self._run_blur_pass(
+                gl, self._rim_fbo, self._aux_fbo_a, render_w, render_h, texel_x, 0.0, glow_rad, glow_sigma
+            )
+            self._run_blur_pass(
+                gl, self._aux_fbo_a, self._glow_fbo, render_w, render_h, 0.0, texel_y, glow_rad, glow_sigma
+            )
+        return has_glow
 
     def render_to_fbo(
         self,
@@ -272,20 +558,71 @@ class GLCompositorRenderer:
                 fit_to_canvas=layer.fit_to_canvas,
             )
 
+            cutout = layer.cutout
+            cutout_active = (
+                cutout is not None
+                and cutout.enabled
+                and layer.matte is not None
+                and layer.matte.size > 0
+                and (cutout.remove_background or cutout.outline_enabled)
+            )
+            matte_tex: QOpenGLTexture | None = None
+            cutout_mode = 0
+            has_glow = False
+            outline_rgb = (0.0, 245.0 / 255.0, 1.0)
+            outline_opacity = 1.0
+            remove_bg = 1.0
+            matte_lo = 0.4
+
+            if cutout_active and cutout is not None and layer.matte is not None:
+                m_gray = layer.matte[..., 0] if layer.matte.ndim == 3 else layer.matte
+                m_rgba = np.ascontiguousarray(np.repeat(m_gray[..., None], 4, axis=2), dtype=np.uint8)
+                mh, mw = m_rgba.shape[:2]
+                m_qimg = QImage(m_rgba.data, mw, mh, mw * 4, QImage.Format.Format_RGBA8888)
+                matte_tex = QOpenGLTexture(m_qimg, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
+                matte_tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
+                matte_tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+
+                matte_lo = float(cutout.matte_threshold) - 0.1
+                remove_bg = 1.0 if cutout.remove_background else 0.0
+                if cutout.outline_enabled:
+                    cutout_mode = 2
+                    outline_rgb = parse_hex_rgb_norm(cutout.outline_color)
+                    outline_opacity = float(cutout.outline_opacity)
+                    has_glow = self._prepare_outline_fbos(
+                        gl,
+                        tex,
+                        matte_tex,
+                        placement,
+                        render_w,
+                        render_h,
+                        canvas_w,
+                        cutout.outline_thickness,
+                        cutout.outline_glow,
+                        matte_lo,
+                    )
+                elif cutout.remove_background:
+                    cutout_mode = 1
+
             self._fbo_b.bind()
             gl.glViewport(0, 0, render_w, render_h)
 
             self._vao.bind()
             self._composite_prog.bind()
 
-            gl.glActiveTexture(_GL_TEXTURE0)
-            gl.glBindTexture(_GL_TEXTURE_2D, self._fbo_a.texture())
-            gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MIN_FILTER, _GL_LINEAR)
-            gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_MAG_FILTER, _GL_LINEAR)
-            gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_S, _GL_CLAMP_TO_EDGE)
-            gl.glTexParameteri(_GL_TEXTURE_2D, _GL_TEXTURE_WRAP_T, _GL_CLAMP_TO_EDGE)
-
+            self._bind_fbo_tex_clamped(gl, 0, self._fbo_a.texture())
             tex.bind(1)
+            if cutout_mode == 1 and matte_tex is not None:
+                matte_tex.bind(2)
+            elif cutout_mode == 2:
+                assert (
+                    self._subj_fbo is not None
+                    and self._rim_fbo is not None
+                    and self._glow_fbo is not None
+                )
+                self._bind_fbo_tex_clamped(gl, 2, self._subj_fbo.texture())
+                self._bind_fbo_tex_clamped(gl, 3, self._rim_fbo.texture())
+                self._bind_fbo_tex_clamped(gl, 4, self._glow_fbo.texture())
 
             self._composite_prog.setUniformValue(
                 self._composite_prog.uniformLocation("u_base_tex"), 0
@@ -294,8 +631,21 @@ class GLCompositorRenderer:
                 self._composite_prog.uniformLocation("u_top_tex"), 1
             )
             self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_subj_tex"), 2
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_rim_tex"), 3
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_glow_tex"), 4
+            )
+            self._composite_prog.setUniformValue(
                 self._composite_prog.uniformLocation("u_blend_mode"),
                 int(BLEND_MODE_GLSL_IDS[layer.blend_mode]),
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_cutout_mode"),
+                int(cutout_mode),
             )
             self._composite_prog.setUniformValue(
                 self._composite_prog.uniformLocation("u_opacity_vec"),
@@ -309,9 +659,28 @@ class GLCompositorRenderer:
                 self._composite_prog.uniformLocation("u_rect_size"),
                 QVector2D(placement.u_size, placement.v_size),
             )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_outline_color"),
+                QVector3D(outline_rgb[0], outline_rgb[1], outline_rgb[2]),
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_outline_params"),
+                QVector4D(
+                    outline_opacity,
+                    1.0 if has_glow else 0.0,
+                    remove_bg,
+                    matte_lo,
+                ),
+            )
 
             gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
 
+            if cutout_mode == 1 and matte_tex is not None:
+                matte_tex.release(2)
+            elif cutout_mode == 2:
+                for unit in (4, 3, 2):
+                    gl.glActiveTexture(_GL_TEXTURE0 + unit)
+                    gl.glBindTexture(_GL_TEXTURE_2D, 0)
             tex.release(1)
             gl.glActiveTexture(_GL_TEXTURE0)
             gl.glBindTexture(_GL_TEXTURE_2D, 0)
@@ -319,6 +688,8 @@ class GLCompositorRenderer:
             self._vao.release()
             self._fbo_b.release()
 
+            if matte_tex is not None:
+                matte_tex.destroy()
             tex.destroy()
             self._fbo_a, self._fbo_b = self._fbo_b, self._fbo_a
 
@@ -384,16 +755,26 @@ class GLCompositorRenderer:
         """Release FBOs, VAO, and GLSL shader programs on the active GL context."""
         self._fbo_a = None
         self._fbo_b = None
+        self._subj_fbo = None
+        self._rim_fbo = None
+        self._glow_fbo = None
+        self._aux_fbo_a = None
+        self._aux_fbo_b = None
         if self._vao is not None:
             if self._vao.isCreated():
                 self._vao.destroy()
             self._vao = None
-        if self._composite_prog is not None:
-            self._composite_prog.removeAllShaders()
-            self._composite_prog = None
-        if self._blit_prog is not None:
-            self._blit_prog.removeAllShaders()
-            self._blit_prog = None
+        for attr in (
+            "_composite_prog",
+            "_blit_prog",
+            "_matte_place_prog",
+            "_dilate_prog",
+            "_blur_prog",
+        ):
+            prog = getattr(self, attr)
+            if prog is not None:
+                prog.removeAllShaders()
+                setattr(self, attr, None)
         self._initialized = False
 
 

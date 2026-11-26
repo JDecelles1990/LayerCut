@@ -15,6 +15,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    CutoutEffect,
     Project,
     ResolutionPreset,
     TimelineMarker,
@@ -27,6 +28,7 @@ from layercut.core.models import (
     evaluate_clip_transform,
     resolve_callout_attachment,
 )
+from layercut.paths import ai_masks_dir, models_dir
 
 
 def test_project_json_round_trip(tmp_path: Path) -> None:
@@ -70,6 +72,17 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
                                 opacity=0.95,
                             ),
                         ],
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=False,
+                            matte_path="cache/matte.mp4",
+                            outline_enabled=True,
+                            outline_color="#ff00aa",
+                            outline_thickness=8,
+                            outline_glow=14,
+                            outline_opacity=0.85,
+                            matte_threshold=0.6,
+                        ),
                     )
                 ],
             ),
@@ -207,8 +220,10 @@ def test_core_and_render_never_import_pyside6() -> None:
         "import sys; "
         "import layercut.paths, layercut.core, layercut.core.models, layercut.core.media_probe, "
         "layercut.core.editing, layercut.render, layercut.render.ffmpeg_builder, layercut.render.exporter, "
-        "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform; "
-        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/preview pure modules!'"
+        "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform, "
+        "layercut.ai, layercut.ai.model_manager, layercut.ai.matte_engine; "
+        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/preview/ai pure modules!'; "
+        "assert 'onnxruntime' not in sys.modules, 'onnxruntime eagerly imported at module import time!'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", check_code],
@@ -217,6 +232,27 @@ def test_core_and_render_never_import_pyside6() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_cutout_effect_validation_paths_and_backwards_compat() -> None:
+    assert models_dir().name == "models"
+    assert ai_masks_dir().name == "ai_masks"
+    assert ai_masks_dir().parent.name == "cache"
+
+    legacy_clip = Clip.from_dict({"source_path": "old.mp4", "duration": 2.0})
+    assert legacy_clip.cutout == CutoutEffect()
+    assert legacy_clip.cutout.enabled is False
+
+    with pytest.raises(ValueError, match="outline_thickness"):
+        CutoutEffect(outline_thickness=0)
+    with pytest.raises(ValueError, match="outline_thickness"):
+        CutoutEffect(outline_thickness=25)
+    with pytest.raises(ValueError, match="outline_glow"):
+        CutoutEffect(outline_glow=33)
+    with pytest.raises(ValueError, match="outline_opacity"):
+        CutoutEffect(outline_opacity=1.2)
+    with pytest.raises(ValueError, match="matte_threshold"):
+        CutoutEffect(matte_threshold=0.05)
 
 
 def test_marker_and_keyframe_validation_and_interpolation() -> None:

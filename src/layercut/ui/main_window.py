@@ -232,6 +232,7 @@ class MainWindow(QMainWindow):
         self._timeline.statusMessage.connect(self.statusBar().showMessage)
 
         self._inspector.clipEdited.connect(self._on_inspector_clip_edited)
+        self._inspector.cutoutGenerated.connect(self._on_inspector_cutout_generated)
         self._inspector.calloutEdited.connect(self._on_inspector_callout_edited)
         self._inspector.calloutDeleteRequested.connect(self._timeline.delete_callout_by_id)
         self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
@@ -480,6 +481,47 @@ class MainWindow(QMainWindow):
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
+    def _on_inspector_cutout_generated(
+        self,
+        clip_id: str,
+        source_path: str,
+        matte_path: str,
+        provider_label: str,
+    ) -> None:
+        """Apply a finished background matte onto its exact target clip_id safely."""
+        found = find_clip_and_track(self._project, clip_id)
+        if found is None:
+            return
+        _track, clip = found
+        try:
+            same_source = Path(clip.source_path).resolve() == Path(source_path).resolve()
+        except OSError:
+            same_source = clip.source_path == source_path
+        if not same_source:
+            return
+
+        before_dict = self._project.to_dict()
+        clip.cutout.matte_path = str(matte_path)
+        clip.cutout.enabled = True
+        after_dict = self._project.to_dict()
+        sel = self._current_selection_id()
+        cmd = ProjectSnapshotCommand(
+            self._apply_snapshot,
+            before_dict,
+            after_dict,
+            sel,
+            sel,
+            "Generate AI Cutout",
+            already_applied=True,
+        )
+        self._undo_stack.push(cmd)
+        self._refresh_inspector()
+        self._preview_panel.overlay.update()
+        self._preview_panel.request_refresh()
+        self.statusBar().showMessage(
+            f"AI Cutout ready ({provider_label}): {Path(clip.source_path).name}"
+        )
+
     def _on_inspector_callout_edited(
         self,
         before_dict: dict[str, Any],
@@ -561,6 +603,10 @@ class MainWindow(QMainWindow):
                         clip.source_path = str(p)
                     if p.is_file():
                         referenced.append(p)
+                if clip.cutout.matte_path:
+                    mp = Path(clip.cutout.matte_path)
+                    if not mp.is_absolute():
+                        clip.cutout.matte_path = str((target.parent / mp).resolve())
 
         if referenced:
             self._media_bin.probe_paths_silently(referenced)
@@ -681,6 +727,7 @@ class MainWindow(QMainWindow):
 
         if self._demo_worker is not None and self._demo_worker.isRunning():
             self._demo_worker.wait(5000)
+        self._inspector.shutdown()
         self._preview_panel.shutdown()
         self._timeline.shutdown()
         self._media_bin.shutdown()

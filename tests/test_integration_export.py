@@ -9,6 +9,7 @@ import av
 import numpy as np
 import pytest
 
+from layercut.ai.matte_engine import write_grayscale_mp4, write_grayscale_png
 from layercut.core.editing import compute_fill_frame_scale
 from layercut.core.media_probe import probe_media
 from layercut.core.models import (
@@ -16,6 +17,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    CutoutEffect,
     Project,
     ResolutionPreset,
     Track,
@@ -535,3 +537,136 @@ def test_export_9x16_attached_callout_tracks_keyframed_clip_and_matches_preview(
         assert centers_y[1] > centers_y[0] + 220.0
     finally:
         decoder.close()
+
+
+@pytest.mark.parametrize("remove_bg", [True, False])
+def test_export_720p_cutout_and_neon_outline_matches_preview(
+    remove_bg: bool,
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    bg_clip = make_color_clip("v1_bg.mp4", "#1E293B", duration=1.2, width=1280, height=720)
+    fg_clip = make_color_clip("v2_fg.mp4", "#EF4444", duration=1.2, width=1280, height=720)
+
+    yy, xx = np.mgrid[0:720, 0:1280].astype(np.float32)
+    circle = np.rint(np.clip(1.0 - (np.hypot(xx - 640.0, yy - 360.0) - 160.0), 0.0, 1.0) * 255.0).astype(
+        np.uint8
+    )
+    matte_mp4 = tmp_path / f"matte_{remove_bg}.mp4"
+    write_grayscale_mp4(matte_mp4, [circle] * 36, fps=30.0)
+
+    project = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(bg_clip), timeline_start=0.0, duration=1.2)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(fg_clip),
+                        timeline_start=0.0,
+                        duration=1.2,
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=remove_bg,
+                            matte_path=str(matte_mp4),
+                            outline_enabled=True,
+                            outline_color="#00f5ff",
+                            outline_thickness=6,
+                            outline_glow=12,
+                            outline_opacity=1.0,
+                        ),
+                    )
+                ],
+            ),
+        ],
+    )
+
+    out_mp4 = tmp_path / f"export_cutout_{remove_bg}.mp4"
+    res = export_project(project, out_mp4, prefer_nvenc=False)
+    assert res.output_path == out_mp4 and out_mp4.is_file()
+
+    exp_rgb = _decode_midpoint_rgb(out_mp4, 0.6)
+    decoder = ProxyDecoder(max_height=720, use_disk_cache=False)
+    try:
+        layers = decoder.decode_project_layers(project, 0.6)
+        cpu_rgb = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(
+            np.float32
+        )
+    finally:
+        decoder.close()
+
+    # Center subject stays red, rim x=476 is bright cyan, far corner reflects remove_bg toggle.
+    np.testing.assert_allclose(exp_rgb[360, 640], cpu_rgb[360, 640], atol=10.0)
+    assert exp_rgb[360, 640, 0] > 200 and exp_rgb[360, 640, 2] < 90
+    np.testing.assert_allclose(exp_rgb[360, 476], cpu_rgb[360, 476], atol=15.0)
+    assert exp_rgb[360, 476, 2] > 210 and exp_rgb[360, 476, 0] < 40
+    np.testing.assert_allclose(exp_rgb[80, 80], cpu_rgb[80, 80], atol=10.0)
+
+
+def test_export_9x16_keyframed_cutout_and_still_image_png_matte(
+    make_color_clip,
+    make_png_image,
+    tmp_path: Path,
+) -> None:
+    bg_clip = make_color_clip("v1_9x16.mp4", "#1E293B", duration=2.0, width=720, height=1280)
+    fg_still = make_png_image("fg_still.png", "#EF4444", width=360, height=640)
+
+    yy, xx = np.mgrid[0:640, 0:360].astype(np.float32)
+    circle = np.rint(np.clip(1.0 - (np.hypot(xx - 180.0, yy - 320.0) - 90.0), 0.0, 1.0) * 255.0).astype(
+        np.uint8
+    )
+    matte_png = write_grayscale_png(tmp_path / "still_matte.png", circle)
+
+    project = Project(
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(bg_clip), timeline_start=0.0, duration=2.0)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(fg_still),
+                        timeline_start=0.3,
+                        duration=1.7,
+                        keyframes=[
+                            TransformKeyframe(time_offset=0.0, offset_x=-100.0, scale=0.6),
+                            TransformKeyframe(time_offset=1.7, offset_x=100.0, scale=0.6),
+                        ],
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=True,
+                            matte_path=str(matte_png),
+                            outline_enabled=True,
+                            outline_color="#00f5ff",
+                            outline_thickness=6,
+                            outline_glow=10,
+                        ),
+                    )
+                ],
+            ),
+        ],
+    )
+
+    out_mp4 = tmp_path / "export_9x16_still_cutout.mp4"
+    export_project(project, out_mp4, prefer_nvenc=False)
+    assert out_mp4.is_file()
+
+    # Sample late in the still clip (t=1.7s) to verify Safeguard #4 + animated neon rim shift right.
+    exp_late = _decode_midpoint_rgb(out_mp4, 1.7)
+    cyan = (exp_late[..., 2] > 190) & (exp_late[..., 1] > 170) & (exp_late[..., 0] < 80)
+    assert int(cyan.sum()) > 500
+    _ys, xs = np.where(cyan)
+    assert float((xs.min() + xs.max()) * 0.5) > 410.0

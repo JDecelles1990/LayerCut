@@ -805,3 +805,180 @@ def test_1280x720_height_budget_callout_pin_drop_gl_preview_and_undo(tmp_path: P
     finally:
         win.close()
         app.processEvents()
+
+
+def test_ai_cutout_worker_target_safety_cache_reuse_undo_and_live_neon_gl_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    from layercut.ai import MatteProgress, matte_cache_path, write_grayscale_mp4
+    from layercut.core.editing import split_clip_at_playhead
+
+    app = _get_app()
+    project, media_list, _demo_dir = build_demo_project(tmp_path / "demo_m4_ai")
+    v1_clip = project.tracks[0].clips[0]
+    v2_clip = project.tracks[1].clips[0]
+    assert v2_clip.source_path != v1_clip.source_path
+
+    # Mock MatteEngine that pauses briefly so we can switch selection to V1 mid-flight (Safeguard #1).
+    worker_started = __import__("threading").Event()
+    allow_finish = __import__("threading").Event()
+    engine_runs = {"count": 0}
+
+    class _MockMatteEngine:
+        @property
+        def active_provider_label(self) -> str:
+            return "GPU (DirectML)"
+
+        def generate_matte(
+            self,
+            source_path,
+            output_matte_path,
+            *,
+            media_info=None,
+            on_progress=None,
+            cancel_event=None,
+        ):
+            del source_path, media_info, cancel_event
+            engine_runs["count"] += 1
+            worker_started.set()
+            allow_finish.wait(timeout=4.0)
+            yy, xx = np.mgrid[0:180, 0:320].astype(np.float32)
+            circle = np.rint(
+                np.clip(1.0 - (np.hypot(xx - 160.0, yy - 90.0) - 45.0), 0.0, 1.0) * 255.0
+            ).astype(np.uint8)
+            out = write_grayscale_mp4(output_matte_path, [circle] * 30, fps=30.0)
+            if on_progress is not None:
+                on_progress(
+                    MatteProgress(
+                        stage="inferring",
+                        frame_index=30,
+                        total_frames=30,
+                        fraction=1.0,
+                        fps=60.0,
+                        eta_seconds=0.0,
+                        provider_label="GPU (DirectML)",
+                    )
+                )
+            return out
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        # Guardrail #8: height budget and Animation Pins visibility at 1280x720
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, media_list)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        vp = win.inspector._scroll_area.viewport()
+        pin_btn = win.inspector._pin_add_btn
+        assert 0 <= pin_btn.mapTo(vp, pin_btn.rect().topLeft()).y() < pin_btn.mapTo(vp, pin_btn.rect().bottomLeft()).y() <= vp.height()
+
+        # Verify NoFocus on new AI Inspector controls
+        for w in (
+            win.inspector._ai_generate_btn,
+            win.inspector._ai_enabled_check,
+            win.inspector._ai_cancel_btn,
+            win.inspector._remove_bg_check,
+            win.inspector._outline_enabled_check,
+            win.inspector._outline_color_pick_btn,
+            win.inspector._outline_thickness_slider,
+            win.inspector._outline_glow_slider,
+            win.inspector._outline_opacity_slider,
+            win.inspector._matte_threshold_slider,
+        ):
+            assert w.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+        win.inspector.set_matte_engine_factory(_MockMatteEngine)
+        # Ensure clean disk cache slot for V2 so mock engine actually executes.
+        v2_info = win.media_bin.lookup(v2_clip.source_path)
+        expected_cache = matte_cache_path(
+            v2_clip.source_path,
+            rotation=v2_info.rotation if v2_info else 0,
+            is_image=False,
+        )
+        expected_cache.unlink(missing_ok=True)
+
+        # Select V2, click Generate AI Cutout, then immediately switch selection to V1 mid-flight!
+        win.timeline.select_clip(v2_clip.id)
+        app.processEvents()
+        win.inspector._ai_generate_btn.click()
+        assert worker_started.wait(timeout=3.0)
+
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        assert win.timeline.selected_clip_id == v1_clip.id
+
+        allow_finish.set()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if win.project.tracks[1].clips[0].cutout.enabled:
+                break
+            time.sleep(0.01)
+
+        # Safeguard #1: V2 got the matte, V1 stayed untouched and still selected!
+        live_v1 = win.project.tracks[0].clips[0]
+        live_v2 = win.project.tracks[1].clips[0]
+        assert engine_runs["count"] == 1
+        assert live_v2.cutout.enabled is True
+        assert live_v2.cutout.matte_path == str(expected_cache)
+        assert live_v1.cutout.enabled is False
+        assert live_v1.cutout.matte_path == ""
+        assert win.timeline.selected_clip_id == live_v1.id
+
+        # Reselect V2, set Normal blend, capture cutout-only GL frame, then enable Neon Outline + Magenta & Thickness -> GL changes!
+        win.timeline.select_clip(live_v2.id)
+        app.processEvents()
+        norm_idx = win.inspector._blend_combo.findData(BlendMode.NORMAL.value)
+        assert norm_idx >= 0
+        win.inspector._blend_combo.setCurrentIndex(norm_idx)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        cutout_rgb = _grab_preview_rgb(win, app)
+
+        win.inspector._outline_enabled_check.setChecked(True)
+        win.inspector._outline_color_btns[1].click()  # Magenta #ff00aa
+        win.inspector._outline_thickness_spin.setValue(12)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        neon_rgb = _grab_preview_rgb(win, app)
+
+        assert float(np.abs(neon_rgb - cutout_rgb).mean()) > 1.5
+        assert float(np.abs(neon_rgb - cutout_rgb).max()) > 80.0
+        magenta_pixels = (neon_rgb[..., 0] > 180) & (neon_rgb[..., 2] > 120) & (neon_rgb[..., 1] < 90)
+        assert int(magenta_pixels.sum()) > 100
+
+        # Toggling outline during playback must NOT trigger audio resync!
+        win.preview_panel.play()
+        resyncs = win.preview_panel._audio_player.resync_count
+        win.inspector._outline_color_btns[0].click()  # Cyan #00f5ff
+        app.processEvents()
+        assert win.preview_panel._audio_player.resync_count == resyncs
+        win.preview_panel.pause()
+
+        # Undo/Redo works cleanly; splitting preserves cutout & disabling + clicking Apply reuses cache instantly!
+        win.undo_stack.undo()
+        assert win.project.tracks[1].clips[0].cutout.outline_color == "#ff00aa"
+        split_clip_at_playhead(win.project, win.project.tracks[1].clips[0].id, 1.5)
+        right_half = win.project.tracks[1].clips[1]
+        right_half.cutout.enabled = False
+        right_half.cutout.matte_path = ""
+        win.timeline.select_clip(right_half.id)
+        app.processEvents()
+        win.inspector._ai_generate_btn.click()
+        app.processEvents()
+        assert right_half.cutout.enabled is True
+        assert right_half.cutout.matte_path == str(expected_cache)
+        assert engine_runs["count"] == 1  # Instant disk-cache hit, no second inference!
+    finally:
+        win.close()
+        app.processEvents()
+        expected_cache_cleanup = locals().get("expected_cache")
+        if expected_cache_cleanup is not None:
+            expected_cache_cleanup.unlink(missing_ok=True)

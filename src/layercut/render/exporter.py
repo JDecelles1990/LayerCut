@@ -228,6 +228,14 @@ def export_project(
     if total_duration <= 0.0:
         raise ValueError("Cannot export an empty or zero-duration project")
 
+    export_proj = Project.from_dict(project.to_dict())
+    for track in export_proj.tracks:
+        for clip in track.clips:
+            if clip.cutout.enabled:
+                m_str = clip.cutout.matte_path.strip()
+                if not m_str or not Path(m_str).is_file():
+                    clip.cutout.enabled = False
+
     encoders = (
         ["h264_nvenc", "libx264"]
         if prefer_nvenc and probe_nvenc_available(ffmpeg_exe)
@@ -239,7 +247,7 @@ def export_project(
     for idx, encoder in enumerate(encoders):
         start_wall = time.monotonic()
         cmd = build_export_command(
-            project,
+            export_proj,
             output_file,
             video_encoder=encoder,
             ffmpeg_bin=ffmpeg_exe,

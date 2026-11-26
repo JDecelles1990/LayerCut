@@ -191,6 +191,45 @@ QLabel#pinBadgeLabel {
     padding: 2px 8px;
 }
 
+QFrame#aiCard {
+    background-color: #111827;
+    border: 1px solid #1e3a5f;
+    border-radius: 6px;
+}
+
+QLabel#aiProviderBadge {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: #67e8f9;
+    background-color: #083344;
+    border: 1px solid #155e75;
+    border-radius: 4px;
+    padding: 2px 6px;
+}
+
+QPushButton#aiActionButton {
+    background-color: #0e7490;
+    border: 1px solid #06b6d4;
+    color: #ecfeff;
+    font-weight: 600;
+}
+
+QPushButton#aiActionButton:hover {
+    background-color: #0891b2;
+    border-color: #22d3ee;
+}
+
+QPushButton#aiActionButton:pressed {
+    background-color: #155e75;
+}
+
+QPushButton#aiActionButton:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #242934;
+}
+
 QScrollArea#inspectorScroll, QWidget#inspectorScrollContent {
     background: transparent;
     border: none;

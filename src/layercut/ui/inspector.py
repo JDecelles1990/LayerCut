@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -17,6 +19,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -25,6 +28,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from layercut.ai import (
+    MatteCancelledError,
+    MatteEngine,
+    MatteProgress,
+    RvmOnnxMatteEngine,
+    ensure_rvm_model,
+    matte_cache_path,
+    probe_ai_provider_label,
+)
 from layercut.core.editing import (
     compute_fill_frame_scale,
     find_adjacent_keyframe_time,
@@ -32,7 +44,7 @@ from layercut.core.editing import (
     remove_clip_keyframe_at,
     upsert_clip_keyframe,
 )
-from layercut.core.media_probe import MediaInfo
+from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
 from layercut.core.models import (
     BlendMode,
     CalloutStyle,
@@ -57,11 +69,100 @@ CALLOUT_ACCENT_PRESETS: tuple[tuple[str, str], ...] = (
     ("Cyan", "#06b6d4"),
 )
 
+NEON_OUTLINE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Cyan", "#00f5ff"),
+    ("Magenta", "#ff00aa"),
+    ("Lime", "#a3e635"),
+    ("Amber", "#f59e0b"),
+    ("White", "#ffffff"),
+)
+
+
+class CutoutWorker(QThread):
+    """Background worker ensuring RVM model weights and running AI matte inference."""
+
+    progressChanged = Signal(str, object)
+    matteReady = Signal(str, str, str, str)
+    matteCancelled = Signal(str)
+    matteFailed = Signal(str, str)
+
+    def __init__(
+        self,
+        clip_id: str,
+        source_path: str,
+        output_matte_path: Path,
+        media_info: MediaInfo | None,
+        cancel_event: threading.Event,
+        engine_factory: Callable[[], MatteEngine] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._clip_id = clip_id
+        self._source_path = source_path
+        self._output_matte_path = Path(output_matte_path)
+        self._media_info = media_info
+        self._cancel_event = cancel_event
+        self._engine_factory = engine_factory
+
+    def run(self) -> None:
+        try:
+            if self._engine_factory is not None:
+                engine = self._engine_factory()
+            else:
+                provider_guess = probe_ai_provider_label()
+
+                def _on_dl(downloaded: int, total: int) -> None:
+                    frac = (
+                        min(1.0, downloaded / float(total))
+                        if total > 0
+                        else 0.0
+                    )
+                    self.progressChanged.emit(
+                        self._clip_id,
+                        MatteProgress(
+                            stage="downloading",
+                            frame_index=downloaded,
+                            total_frames=total,
+                            fraction=frac,
+                            fps=0.0,
+                            eta_seconds=None,
+                            provider_label=provider_guess,
+                        ),
+                    )
+
+                model_path = ensure_rvm_model(
+                    on_progress=_on_dl,
+                    cancel_event=self._cancel_event,
+                )
+                engine = RvmOnnxMatteEngine(model_path=model_path)
+
+            out_path = engine.generate_matte(
+                self._source_path,
+                self._output_matte_path,
+                media_info=self._media_info,
+                on_progress=lambda p: self.progressChanged.emit(self._clip_id, p),
+                cancel_event=self._cancel_event,
+            )
+        except MatteCancelledError:
+            self.matteCancelled.emit(self._clip_id)
+            return
+        except Exception as exc:
+            self.matteFailed.emit(self._clip_id, str(exc))
+            return
+
+        self.matteReady.emit(
+            self._clip_id,
+            self._source_path,
+            str(out_path),
+            engine.active_provider_label,
+        )
+
 
 class ClipInspectorWidget(QFrame):
     """Top-right Inspector editing selected Clip or CanvasCallout properties."""
 
     clipEdited = Signal(dict, str, str)
+    cutoutGenerated = Signal(str, str, str, str)
     calloutEdited = Signal(dict, str, str)
     calloutDeleteRequested = Signal(str)
     playheadJumpRequested = Signal(float)
@@ -78,6 +179,10 @@ class ClipInspectorWidget(QFrame):
         self._callout: CanvasCallout | None = None
         self._media_info: MediaInfo | None = None
         self._playhead_sec: float = 0.0
+        self._matte_engine_factory: Callable[[], MatteEngine] | None = None
+        self._cutout_worker: CutoutWorker | None = None
+        self._cutout_cancel_event = threading.Event()
+        self._active_worker_clip_id: str | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -249,6 +354,154 @@ class ClipInspectorWidget(QFrame):
         fit_row.addWidget(self._reset_fit_btn)
         self._reset_transform_btn = self._reset_fit_btn
         body.addLayout(fit_row)
+
+        # AI Effects: Auto-Cutout & Neon Body Outline card inside QScrollArea
+        self._ai_card = QFrame()
+        self._ai_card.setObjectName("aiCard")
+        ai_layout = QVBoxLayout(self._ai_card)
+        ai_layout.setContentsMargins(8, 8, 8, 8)
+        ai_layout.setSpacing(6)
+
+        ai_header = QHBoxLayout()
+        ai_title = QLabel("AI Cutout & Neon Outline")
+        ai_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        ai_header.addWidget(ai_title)
+        ai_header.addStretch(1)
+        self._ai_provider_badge = QLabel(probe_ai_provider_label())
+        self._ai_provider_badge.setObjectName("aiProviderBadge")
+        ai_header.addWidget(self._ai_provider_badge)
+        ai_layout.addLayout(ai_header)
+
+        ai_action_row = QHBoxLayout()
+        ai_action_row.setSpacing(6)
+        self._ai_generate_btn = QPushButton("✨ Generate AI Cutout")
+        self._ai_generate_btn.setObjectName("aiActionButton")
+        self._ai_generate_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ai_generate_btn.clicked.connect(self._on_generate_cutout_clicked)
+        ai_action_row.addWidget(self._ai_generate_btn, 1)
+
+        self._ai_enabled_check = QCheckBox("Enabled")
+        self._ai_enabled_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ai_enabled_check.toggled.connect(self._on_cutout_enabled_toggled)
+        ai_action_row.addWidget(self._ai_enabled_check)
+        ai_layout.addLayout(ai_action_row)
+
+        self._ai_progress_box = QWidget(self._ai_card)
+        ai_prog_layout = QVBoxLayout(self._ai_progress_box)
+        ai_prog_layout.setContentsMargins(0, 0, 0, 0)
+        ai_prog_layout.setSpacing(4)
+        prog_top = QHBoxLayout()
+        prog_top.setSpacing(6)
+        self._ai_progress_bar = QProgressBar()
+        self._ai_progress_bar.setRange(0, 100)
+        self._ai_progress_bar.setValue(0)
+        prog_top.addWidget(self._ai_progress_bar, 1)
+        self._ai_cancel_btn = QPushButton("Cancel")
+        self._ai_cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._ai_cancel_btn.clicked.connect(self._on_cancel_cutout_clicked)
+        prog_top.addWidget(self._ai_cancel_btn)
+        ai_prog_layout.addLayout(prog_top)
+        self._ai_progress_label = QLabel("")
+        self._ai_progress_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        ai_prog_layout.addWidget(self._ai_progress_label)
+        self._ai_progress_box.setVisible(False)
+        ai_layout.addWidget(self._ai_progress_box)
+
+        ai_checks_row = QHBoxLayout()
+        ai_checks_row.setSpacing(8)
+        self._remove_bg_check = QCheckBox("Remove Background")
+        self._remove_bg_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._remove_bg_check.toggled.connect(self._on_remove_bg_toggled)
+        ai_checks_row.addWidget(self._remove_bg_check)
+
+        self._outline_enabled_check = QCheckBox("Neon Outline")
+        self._outline_enabled_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._outline_enabled_check.toggled.connect(self._on_outline_enabled_toggled)
+        ai_checks_row.addWidget(self._outline_enabled_check)
+        ai_layout.addLayout(ai_checks_row)
+
+        ai_form = QFormLayout()
+        ai_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        ai_form.setSpacing(6)
+
+        neon_color_row = QHBoxLayout()
+        neon_color_row.setSpacing(4)
+        self._outline_color_btns: list[QPushButton] = []
+        for cname, chex in NEON_OUTLINE_PRESETS:
+            btn = QPushButton()
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFixedSize(20, 20)
+            btn.setToolTip(f"{cname} ({chex})")
+            btn.setStyleSheet(
+                f"background-color: {chex}; border: 1px solid #475569; border-radius: 4px; padding: 0;"
+            )
+            btn.clicked.connect(lambda _checked=False, hx=chex: self._apply_outline_color(hx))
+            neon_color_row.addWidget(btn)
+            self._outline_color_btns.append(btn)
+        self._outline_color_pick_btn = QPushButton("Pick...")
+        self._outline_color_pick_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._outline_color_pick_btn.clicked.connect(self._on_pick_outline_color)
+        neon_color_row.addWidget(self._outline_color_pick_btn, 1)
+        ai_form.addRow("Neon Color", neon_color_row)
+
+        thick_row = QHBoxLayout()
+        self._outline_thickness_slider = QSlider(Qt.Orientation.Horizontal)
+        self._outline_thickness_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._outline_thickness_slider.setRange(1, 24)
+        self._outline_thickness_spin = QSpinBox()
+        self._outline_thickness_spin.setRange(1, 24)
+        self._outline_thickness_spin.setSuffix(" px")
+        self._outline_thickness_slider.valueChanged.connect(self._on_outline_thickness_slider)
+        self._outline_thickness_spin.valueChanged.connect(self._on_outline_thickness_spin)
+        thick_row.addWidget(self._outline_thickness_slider, 1)
+        thick_row.addWidget(self._outline_thickness_spin)
+        ai_form.addRow("Thickness", thick_row)
+
+        glow_row = QHBoxLayout()
+        self._outline_glow_slider = QSlider(Qt.Orientation.Horizontal)
+        self._outline_glow_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._outline_glow_slider.setRange(0, 32)
+        self._outline_glow_spin = QSpinBox()
+        self._outline_glow_spin.setRange(0, 32)
+        self._outline_glow_spin.setSuffix(" px")
+        self._outline_glow_slider.valueChanged.connect(self._on_outline_glow_slider)
+        self._outline_glow_spin.valueChanged.connect(self._on_outline_glow_spin)
+        glow_row.addWidget(self._outline_glow_slider, 1)
+        glow_row.addWidget(self._outline_glow_spin)
+        ai_form.addRow("Glow", glow_row)
+
+        out_op_row = QHBoxLayout()
+        self._outline_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+        self._outline_opacity_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._outline_opacity_slider.setRange(0, 100)
+        self._outline_opacity_spin = QDoubleSpinBox()
+        self._outline_opacity_spin.setRange(0.0, 100.0)
+        self._outline_opacity_spin.setDecimals(0)
+        self._outline_opacity_spin.setSuffix("%")
+        self._outline_opacity_spin.setSingleStep(5.0)
+        self._outline_opacity_slider.valueChanged.connect(self._on_outline_opacity_slider)
+        self._outline_opacity_spin.valueChanged.connect(self._on_outline_opacity_spin)
+        out_op_row.addWidget(self._outline_opacity_slider, 1)
+        out_op_row.addWidget(self._outline_opacity_spin)
+        ai_form.addRow("Outline Opacity", out_op_row)
+
+        thresh_row = QHBoxLayout()
+        self._matte_threshold_slider = QSlider(Qt.Orientation.Horizontal)
+        self._matte_threshold_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._matte_threshold_slider.setRange(10, 90)
+        self._matte_threshold_spin = QDoubleSpinBox()
+        self._matte_threshold_spin.setRange(10.0, 90.0)
+        self._matte_threshold_spin.setDecimals(0)
+        self._matte_threshold_spin.setSuffix("%")
+        self._matte_threshold_spin.setSingleStep(5.0)
+        self._matte_threshold_slider.valueChanged.connect(self._on_matte_threshold_slider)
+        self._matte_threshold_spin.valueChanged.connect(self._on_matte_threshold_spin)
+        thresh_row.addWidget(self._matte_threshold_slider, 1)
+        thresh_row.addWidget(self._matte_threshold_spin)
+        ai_form.addRow("Edge Tightness", thresh_row)
+
+        ai_layout.addLayout(ai_form)
+        body.addWidget(self._ai_card)
 
         audio_form = QFormLayout()
         audio_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
@@ -565,6 +818,7 @@ class ClipInspectorWidget(QFrame):
         self._volume_slider.setEnabled(bool(has_audio_controls))
         self._volume_spin.setEnabled(bool(has_audio_controls))
         self._mute_check.setEnabled(bool(has_clip))
+        self._sync_ai_controls(is_video=bool(is_video))
 
         if not has_clip or clip is None or track is None:
             self._track_badge.setText("No Selection")
@@ -613,6 +867,346 @@ class ClipInspectorWidget(QFrame):
         self._mute_check.setChecked(clip.muted)
         _ = blockers
         self._refresh_motion_pins_ui()
+        self._sync_ai_controls(is_video=bool(is_video))
+
+    def set_matte_engine_factory(
+        self,
+        factory: Callable[[], MatteEngine] | None,
+    ) -> None:
+        """Inject a custom/mock MatteEngine factory (used in automated UI tests)."""
+        self._matte_engine_factory = factory
+
+    def shutdown(self) -> None:
+        """Cancel and join any running AI cutout worker thread cleanly."""
+        if self._cutout_worker is not None and self._cutout_worker.isRunning():
+            self._cutout_cancel_event.set()
+            self._cutout_worker.wait(5000)
+        self._cutout_worker = None
+        self._active_worker_clip_id = None
+
+    def _has_valid_matte(self, clip: Clip | None) -> bool:
+        if clip is None:
+            return False
+        m_str = clip.cutout.matte_path.strip()
+        return bool(m_str and Path(m_str).is_file())
+
+    def _sync_ai_controls(self, *, is_video: bool) -> None:
+        worker_running = self._cutout_worker is not None and self._cutout_worker.isRunning()
+        clip = self._clip if is_video else None
+        has_matte = self._has_valid_matte(clip)
+
+        self._ai_generate_btn.setEnabled(bool(is_video) and not worker_running)
+        self._ai_enabled_check.setEnabled(bool(is_video and has_matte))
+
+        for w in (
+            self._remove_bg_check,
+            self._outline_enabled_check,
+            self._outline_color_pick_btn,
+            self._outline_thickness_slider,
+            self._outline_thickness_spin,
+            self._outline_glow_slider,
+            self._outline_glow_spin,
+            self._outline_opacity_slider,
+            self._outline_opacity_spin,
+            self._matte_threshold_slider,
+            self._matte_threshold_spin,
+            *self._outline_color_btns,
+        ):
+            w.setEnabled(bool(is_video))
+
+        if clip is None:
+            self._ai_provider_badge.setText(probe_ai_provider_label())
+            self._ai_generate_btn.setText("✨ Generate AI Cutout")
+            return
+
+        if has_matte:
+            self._ai_provider_badge.setText("Cached")
+            self._ai_generate_btn.setText("✨ Re-run Cutout" if clip.cutout.enabled else "✨ Apply AI Cutout")
+        else:
+            self._ai_provider_badge.setText(probe_ai_provider_label())
+            self._ai_generate_btn.setText("✨ Generate AI Cutout")
+
+        cut = clip.cutout
+        blockers = [
+            QSignalBlocker(self._ai_enabled_check),
+            QSignalBlocker(self._remove_bg_check),
+            QSignalBlocker(self._outline_enabled_check),
+            QSignalBlocker(self._outline_thickness_slider),
+            QSignalBlocker(self._outline_thickness_spin),
+            QSignalBlocker(self._outline_glow_slider),
+            QSignalBlocker(self._outline_glow_spin),
+            QSignalBlocker(self._outline_opacity_slider),
+            QSignalBlocker(self._outline_opacity_spin),
+            QSignalBlocker(self._matte_threshold_slider),
+            QSignalBlocker(self._matte_threshold_spin),
+        ]
+        self._ai_enabled_check.setChecked(bool(cut.enabled and has_matte))
+        self._remove_bg_check.setChecked(cut.remove_background)
+        self._outline_enabled_check.setChecked(cut.outline_enabled)
+        self._outline_thickness_slider.setValue(int(cut.outline_thickness))
+        self._outline_thickness_spin.setValue(int(cut.outline_thickness))
+        self._outline_glow_slider.setValue(int(cut.outline_glow))
+        self._outline_glow_spin.setValue(int(cut.outline_glow))
+        out_op_pct = cut.outline_opacity * 100.0
+        self._outline_opacity_slider.setValue(int(round(out_op_pct)))
+        self._outline_opacity_spin.setValue(out_op_pct)
+        thresh_pct = cut.matte_threshold * 100.0
+        self._matte_threshold_slider.setValue(int(round(thresh_pct)))
+        self._matte_threshold_spin.setValue(thresh_pct)
+        _ = blockers
+
+    def _on_generate_cutout_clicked(self) -> None:
+        if self._project is None or self._clip is None or self._track is None:
+            return
+        if self._track.kind is not TrackKind.VIDEO:
+            return
+        if self._cutout_worker is not None and self._cutout_worker.isRunning():
+            return
+
+        clip = self._clip
+        src_path = Path(clip.source_path)
+        if not src_path.is_file():
+            self.statusMessage.emit(f"Source file missing: {src_path}")
+            return
+
+        is_image = (
+            bool(self._media_info.is_image)
+            if self._media_info is not None
+            else (src_path.suffix.lower() in IMAGE_EXTENSIONS)
+        )
+        rotation = self._media_info.rotation if self._media_info is not None else 0
+        target_cache = matte_cache_path(
+            src_path,
+            rotation=rotation,
+            is_image=is_image,
+        )
+
+        # Instant disk-cache reuse when clip doesn't already have this cached matte active.
+        if (
+            target_cache.is_file()
+            and target_cache.stat().st_size > 0
+            and (not clip.cutout.enabled or clip.cutout.matte_path != str(target_cache))
+        ):
+            before = self._snapshot()
+            if before is not None:
+                clip.cutout.matte_path = str(target_cache)
+                clip.cutout.enabled = True
+                self._sync_ai_controls(is_video=True)
+                self._emit_edit(before, "", "Apply cached AI cutout")
+                self.statusMessage.emit(f"Applied cached AI cutout: {src_path.name}")
+            return
+
+        self._cutout_cancel_event.clear()
+        self._active_worker_clip_id = clip.id
+        self._ai_progress_bar.setValue(0)
+        self._ai_progress_label.setText("Preparing AI matte engine...")
+        self._ai_progress_box.setVisible(True)
+        self._ai_generate_btn.setEnabled(False)
+
+        worker = CutoutWorker(
+            clip_id=clip.id,
+            source_path=str(src_path),
+            output_matte_path=target_cache,
+            media_info=self._media_info,
+            cancel_event=self._cutout_cancel_event,
+            engine_factory=self._matte_engine_factory,
+            parent=self,
+        )
+        worker.progressChanged.connect(self._on_cutout_progress)
+        worker.matteReady.connect(self._on_cutout_ready)
+        worker.matteCancelled.connect(self._on_cutout_cancelled)
+        worker.matteFailed.connect(self._on_cutout_failed)
+        self._cutout_worker = worker
+        worker.start()
+
+    def _on_cancel_cutout_clicked(self) -> None:
+        if self._cutout_worker is not None and self._cutout_worker.isRunning():
+            self._cutout_cancel_event.set()
+            self._ai_cancel_btn.setEnabled(False)
+            self._ai_progress_label.setText("Cancelling AI cutout...")
+
+    def _on_cutout_progress(self, _clip_id: str, progress: object) -> None:
+        if not isinstance(progress, MatteProgress):
+            return
+        pct = min(100, max(0, int(round(progress.fraction * 100.0))))
+        self._ai_progress_bar.setValue(pct)
+        self._ai_provider_badge.setText(progress.provider_label)
+        if progress.stage == "downloading":
+            mb_done = progress.frame_index / (1024.0 * 1024.0)
+            mb_tot = progress.total_frames / (1024.0 * 1024.0) if progress.total_frames > 0 else 0.0
+            msg = f"Downloading RVM model: {mb_done:.1f} / {mb_tot:.1f} MB" if mb_tot > 0 else f"Downloading RVM model: {mb_done:.1f} MB"
+        else:
+            eta_str = f" • ETA {progress.eta_seconds:.1f}s" if progress.eta_seconds is not None else ""
+            msg = (
+                f"Frame {progress.frame_index}/{progress.total_frames} "
+                f"({progress.fps:.1f} fps{eta_str})"
+            )
+        self._ai_progress_label.setText(msg)
+
+    def _finish_cutout_worker_ui(self) -> None:
+        self._cutout_worker = None
+        self._active_worker_clip_id = None
+        self._ai_progress_box.setVisible(False)
+        self._ai_cancel_btn.setEnabled(True)
+        is_video = bool(self._clip is not None and self._track is not None and self._track.kind is TrackKind.VIDEO)
+        self._sync_ai_controls(is_video=is_video)
+
+    def _on_cutout_ready(
+        self,
+        clip_id: str,
+        source_path: str,
+        matte_path: str,
+        provider_label: str,
+    ) -> None:
+        self._finish_cutout_worker_ui()
+        self.cutoutGenerated.emit(clip_id, source_path, matte_path, provider_label)
+
+    def _on_cutout_cancelled(self, _clip_id: str) -> None:
+        self._finish_cutout_worker_ui()
+        self.statusMessage.emit("AI cutout cancelled")
+
+    def _on_cutout_failed(self, _clip_id: str, detail: str) -> None:
+        self._finish_cutout_worker_ui()
+        self.statusMessage.emit(f"AI cutout failed: {detail}")
+
+    def _on_cutout_enabled_toggled(self, checked: bool) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        if checked and not self._has_valid_matte(self._clip):
+            return
+        if checked == self._clip.cutout.enabled:
+            return
+        self._clip.cutout.enabled = bool(checked)
+        self._sync_ai_controls(is_video=True)
+        self._emit_edit(before, "cutout_enabled", "Toggle AI cutout")
+
+    def _on_remove_bg_toggled(self, checked: bool) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        if checked == self._clip.cutout.remove_background:
+            return
+        self._clip.cutout.remove_background = bool(checked)
+        self._emit_edit(before, "cutout_remove_bg", "Toggle remove background")
+
+    def _on_outline_enabled_toggled(self, checked: bool) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        if checked == self._clip.cutout.outline_enabled:
+            return
+        self._clip.cutout.outline_enabled = bool(checked)
+        self._emit_edit(before, "outline_enabled", "Toggle neon body outline")
+
+    def _apply_outline_color(self, color_hex: str) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        norm = str(color_hex).strip()
+        if not norm or norm.lower() == self._clip.cutout.outline_color.lower():
+            return
+        self._clip.cutout.outline_color = norm
+        self._emit_edit(before, "outline_color", "Change neon outline color")
+
+    def _on_pick_outline_color(self) -> None:
+        if self._clip is None:
+            return
+        chosen = QColorDialog.getColor(
+            QColor(self._clip.cutout.outline_color),
+            self,
+            "Choose Neon Outline Color",
+        )
+        if chosen.isValid():
+            self._apply_outline_color(chosen.name())
+
+    def _apply_outline_thickness(self, px: int) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        clamped = min(24, max(1, int(px)))
+        if clamped == self._clip.cutout.outline_thickness:
+            return
+        self._clip.cutout.outline_thickness = clamped
+        self._emit_edit(before, "outline_thickness", "Change neon outline thickness")
+
+    def _on_outline_thickness_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._outline_thickness_spin)
+        self._outline_thickness_spin.setValue(int(value))
+        _ = blocker
+        self._apply_outline_thickness(value)
+
+    def _on_outline_thickness_spin(self, value: int) -> None:
+        blocker = QSignalBlocker(self._outline_thickness_slider)
+        self._outline_thickness_slider.setValue(int(value))
+        _ = blocker
+        self._apply_outline_thickness(value)
+
+    def _apply_outline_glow(self, px: int) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        clamped = min(32, max(0, int(px)))
+        if clamped == self._clip.cutout.outline_glow:
+            return
+        self._clip.cutout.outline_glow = clamped
+        self._emit_edit(before, "outline_glow", "Change neon outline glow")
+
+    def _on_outline_glow_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._outline_glow_spin)
+        self._outline_glow_spin.setValue(int(value))
+        _ = blocker
+        self._apply_outline_glow(value)
+
+    def _on_outline_glow_spin(self, value: int) -> None:
+        blocker = QSignalBlocker(self._outline_glow_slider)
+        self._outline_glow_slider.setValue(int(value))
+        _ = blocker
+        self._apply_outline_glow(value)
+
+    def _apply_outline_opacity_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_op = min(1.0, max(0.0, float(pct) / 100.0))
+        if abs(new_op - self._clip.cutout.outline_opacity) < 1e-6:
+            return
+        self._clip.cutout.outline_opacity = new_op
+        self._emit_edit(before, "outline_opacity", "Change neon outline opacity")
+
+    def _on_outline_opacity_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._outline_opacity_spin)
+        self._outline_opacity_spin.setValue(float(value))
+        _ = blocker
+        self._apply_outline_opacity_pct(float(value))
+
+    def _on_outline_opacity_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._outline_opacity_slider)
+        self._outline_opacity_slider.setValue(int(round(value)))
+        _ = blocker
+        self._apply_outline_opacity_pct(value)
+
+    def _apply_matte_threshold_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_th = min(0.9, max(0.1, float(pct) / 100.0))
+        if abs(new_th - self._clip.cutout.matte_threshold) < 1e-6:
+            return
+        self._clip.cutout.matte_threshold = new_th
+        self._emit_edit(before, "matte_threshold", "Change AI edge tightness")
+
+    def _on_matte_threshold_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._matte_threshold_spin)
+        self._matte_threshold_spin.setValue(float(value))
+        _ = blocker
+        self._apply_matte_threshold_pct(float(value))
+
+    def _on_matte_threshold_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._matte_threshold_slider)
+        self._matte_threshold_slider.setValue(int(round(value)))
+        _ = blocker
+        self._apply_matte_threshold_pct(value)
 
     def _snapshot(self) -> dict[str, Any] | None:
         if self._project is None or self._clip is None:

@@ -54,6 +54,22 @@ def proxies_dir(*, ensure_exists: bool = False) -> Path:
     return path
 
 
+def models_dir(*, ensure_exists: bool = False) -> Path:
+    """Return the writable AI models directory (%LOCALAPPDATA%\\LayerCut\\models on Windows)."""
+    path = user_data_dir(ensure_exists=ensure_exists) / "models"
+    if ensure_exists:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def ai_masks_dir(*, ensure_exists: bool = False) -> Path:
+    """Return the writable cached AI mattes directory (%LOCALAPPDATA%\\LayerCut\\cache\\ai_masks)."""
+    path = cache_dir(ensure_exists=ensure_exists) / "ai_masks"
+    if ensure_exists:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def subprocess_creationflags() -> int:
     """Return Windows CREATE_NO_WINDOW flag so background subprocesses never flash consoles."""
     if sys.platform == "win32":

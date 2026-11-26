@@ -10,6 +10,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    CutoutEffect,
     Project,
     ResolutionPreset,
     Track,
@@ -436,3 +437,119 @@ def test_callout_static_attached_dynamic_and_blended_filter_graphs() -> None:
     spec_hidden = build_filter_complex(project, callout_images={"c_attached": "c_attached.png"})
     assert "eval=frame" not in spec_hidden.filter_complex
     assert "x=(W-w)/2+30:y=(H-h)/2-20" in spec_hidden.filter_complex
+
+
+def test_cutout_and_neon_outline_filter_graphs_and_still_matte_loop() -> None:
+    # 1) Cutout-only (remove_background=True, outline_enabled=False)
+    proj_cut = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="person.mp4",
+                        timeline_start=0.5,
+                        duration=2.0,
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=True,
+                            matte_path="matte.mp4",
+                            outline_enabled=False,
+                        ),
+                    )
+                ],
+            )
+        ],
+    )
+    spec_cut = build_filter_complex(proj_cut)
+    assert "scale2ref=flags=bilinear" in spec_cut.filter_complex
+    assert "alphamerge" in spec_cut.filter_complex
+    assert "dilation=" not in spec_cut.filter_complex
+
+    # 2) Neon outline + glow + Screen blend + keyframes + keep_bg=False/True
+    proj_neon = Project(
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path="bg.mp4", timeline_start=0.0, duration=2.5)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="person.mp4",
+                        timeline_start=0.5,
+                        duration=1.5,
+                        blend_mode=BlendMode.SCREEN,
+                        keyframes=[
+                            TransformKeyframe(time_offset=0.0, offset_x=-80.0, scale=0.6, opacity=0.7),
+                            TransformKeyframe(time_offset=1.5, offset_x=80.0, scale=0.8, opacity=1.0),
+                        ],
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=False,
+                            matte_path="matte.mp4",
+                            outline_enabled=True,
+                            outline_color="#00f5ff",
+                            outline_thickness=6,
+                            outline_glow=12,
+                            outline_opacity=0.9,
+                        ),
+                    )
+                ],
+            ),
+        ],
+    )
+    spec_neon = build_filter_complex(proj_neon)
+    fc = spec_neon.filter_complex
+    assert "dilation=coordinates=255" in fc
+    assert "dilation=coordinates=90" in fc
+    assert "gblur=sigma=0.85:steps=2" in fc
+    assert "gblur=sigma=6.0000:steps=2" in fc
+    assert "lut2=c0=" in fc
+    assert "color=c=#00f5ff" in fc
+    assert "blend=all_mode=screen" in fc
+
+    # 3) Still-image source with .png matte (-loop 1) and .mp4 matte (-stream_loop -1)
+    proj_img_png = Project(
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="still.png",
+                        duration=3.0,
+                        cutout=CutoutEffect(enabled=True, matte_path="still_matte.png"),
+                    )
+                ],
+            )
+        ]
+    )
+    spec_img_png = build_filter_complex(proj_img_png)
+    assert spec_img_png.input_args.count("-loop") == 2
+
+    proj_img_mp4 = Project(
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="still.png",
+                        duration=3.0,
+                        cutout=CutoutEffect(enabled=True, matte_path="single_frame_matte.mp4"),
+                    )
+                ],
+            )
+        ]
+    )
+    spec_img_mp4 = build_filter_complex(proj_img_mp4)
+    assert "-stream_loop" in spec_img_mp4.input_args

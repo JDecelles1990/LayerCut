@@ -14,6 +14,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    CutoutEffect,
     Project,
     ResolutionPreset,
     TimelineMarker,
@@ -486,6 +487,7 @@ def split_clip_at_playhead(
         volume=clip.volume,
         muted=clip.muted,
         keyframes=right_kfs,
+        cutout=CutoutEffect.from_dict(clip.cutout.to_dict()),
     )
     track.clips.append(right_clip)
     track.clips.sort(key=lambda c: (c.timeline_start, c.id))
