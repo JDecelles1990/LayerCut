@@ -136,6 +136,66 @@ QPushButton#primaryButton:hover {
     background-color: #3b82f6;
 }
 
+QPushButton#pinActionButton {
+    background-color: #b45309;
+    border: 1px solid #f59e0b;
+    color: #fefce8;
+    font-weight: 600;
+}
+
+QPushButton#pinActionButton:hover {
+    background-color: #d97706;
+    border-color: #fbbf24;
+}
+
+QPushButton#pinActionButton:pressed {
+    background-color: #92400e;
+}
+
+QPushButton#pinActionButton:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #242934;
+}
+
+QPushButton#dangerSubtleButton {
+    background-color: #2a1c22;
+    border: 1px solid #7f1d1d;
+    color: #fca5a5;
+}
+
+QPushButton#dangerSubtleButton:hover {
+    background-color: #3f1d28;
+}
+
+QPushButton#dangerSubtleButton:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #242934;
+}
+
+QFrame#pinsCard {
+    background-color: #131720;
+    border: 1px solid #3b4252;
+    border-radius: 6px;
+}
+
+QLabel#pinBadgeLabel {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: #fde68a;
+    background-color: #451a03;
+    border: 1px solid #92400e;
+    border-radius: 4px;
+    padding: 2px 8px;
+}
+
+QScrollArea#inspectorScroll, QWidget#inspectorScrollContent {
+    background: transparent;
+    border: none;
+}
+
 QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {
     background-color: #111318;
     color: #f1f5f9;

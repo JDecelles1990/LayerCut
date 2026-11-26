@@ -11,19 +11,37 @@ import pytest
 
 from layercut.core.editing import (
     add_clip_to_track,
+    add_marker,
     clamp_clip_move,
     compute_fill_frame_scale,
     create_default_project,
     delete_clip,
+    delete_marker,
     ensure_standard_tracks,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
+    find_adjacent_keyframe_time,
+    find_adjacent_marker,
     is_media_compatible_with_track,
     move_clip,
+    move_marker,
+    remove_clip_keyframe_at,
     split_clip_at_playhead,
     trim_clip_left,
     trim_clip_right,
+    update_marker,
+    upsert_clip_keyframe,
 )
 from layercut.core.media_probe import MediaInfo
-from layercut.core.models import BlendMode, Clip, Project, Track, TrackKind, Transform
+from layercut.core.models import (
+    BlendMode,
+    Clip,
+    Project,
+    Track,
+    TrackKind,
+    Transform,
+    TransformKeyframe,
+)
 from layercut.preview.compositor import compute_layer_placement
 from layercut.ui.timeline_scale import TimelineScale
 
@@ -160,7 +178,7 @@ def test_pure_python_modules_never_import_pyside6() -> None:
         "import layercut.paths, layercut.core, layercut.core.editing, "
         "layercut.render, layercut.ui.timeline_scale, "
         "layercut.preview, layercut.preview.compositor, layercut.preview.proxy_decoder, "
-        "layercut.preview.waveform; "
+        "layercut.preview.viewport_math, layercut.preview.waveform; "
         "assert 'PySide6' not in sys.modules, f'Unexpected PySide6 import: {list(sys.modules)}'"
     )
     proc = subprocess.run(
@@ -179,6 +197,8 @@ def test_timeline_mouse_handlers_use_only_timeline_scale() -> None:
         "mousePressEvent",
         "mouseMoveEvent",
         "mouseReleaseEvent",
+        "mouseDoubleClickEvent",
+        "contextMenuEvent",
         "wheelEvent",
         "dragMoveEvent",
         "dropEvent",
@@ -209,3 +229,88 @@ def test_compute_fill_frame_scale_math() -> None:
     assert compute_fill_frame_scale(1280, 720, 1920, 1080) == pytest.approx(1.0, rel=1e-6)
     # 1:1 square inside 9:16 -> 16/9
     assert compute_fill_frame_scale(1000, 1000, 720, 1280) == pytest.approx(16.0 / 9.0, rel=1e-6)
+
+
+def test_marker_crud_navigation_and_snapping() -> None:
+    project = create_default_project()
+    m_late = add_marker(project, 4.0, label="Outro", color="#3b82f6")
+    m_early = add_marker(project, 1.25, label="Intro")
+    assert [m.id for m in project.markers] == [m_early.id, m_late.id]
+
+    assert update_marker(project, m_early.id, label="Hook", color="#ef4444") is True
+    assert m_early.label == "Hook" and m_early.color == "#ef4444"
+
+    assert move_marker(project, m_early.id, 5.5) is True
+    assert [m.id for m in project.markers] == [m_late.id, m_early.id]
+
+    assert find_adjacent_marker(project.markers, 0.0, 1) == m_late
+    assert find_adjacent_marker(project.markers, 4.0, 1) == m_early
+    assert find_adjacent_marker(project.markers, 5.5, 1) is None
+    assert find_adjacent_marker(project.markers, 5.5, -1) == m_late
+    assert find_adjacent_marker(project.markers, 4.0, -1) is None
+
+    scale = TimelineScale(pixels_per_second=100.0)
+    targets = scale.project_snap_targets(project, playhead_sec=2.0)
+    assert 4.0 in targets and 5.5 in targets
+    assert scale.snap_time(4.04, targets, threshold_px=8.0) == pytest.approx(4.0)
+
+    assert delete_marker(project, m_late.id) is True
+    assert [m.id for m in project.markers] == [m_early.id]
+
+
+def test_keyframe_upsert_clamp_trim_and_split_continuity() -> None:
+    project = create_default_project()
+    v1 = project.tracks[0]
+    clip = Clip(source_path="motion.mp4", timeline_start=1.0, duration=4.0)
+    v1.clips.append(clip)
+
+    # Off-clip playhead clamp safeguard: t=0.0 -> 0.0, t=10.0 -> duration (4.0)
+    upsert_clip_keyframe(
+        clip,
+        0.0,
+        Transform(scale=0.4, offset_x=-200.0, offset_y=-40.0),
+        opacity=0.2,
+    )
+    upsert_clip_keyframe(
+        clip,
+        10.0,
+        Transform(scale=0.8, offset_x=200.0, offset_y=40.0),
+        opacity=1.0,
+    )
+    assert [kf.time_offset for kf in clip.keyframes] == [0.0, 4.0]
+    assert find_adjacent_keyframe_time(clip, 2.5, -1) == pytest.approx(1.0)
+    assert find_adjacent_keyframe_time(clip, 2.5, 1) == pytest.approx(5.0)
+
+    # Split at t=3.0s (midway through [1.0, 5.0]) -> left=[1.0, 3.0], right=[3.0, 5.0]
+    split_res = split_clip_at_playhead(project, clip.id, 3.0, is_image=False)
+    assert split_res is not None
+    left, right = split_res
+    assert evaluate_clip_transform(left, 2.0).offset_x == pytest.approx(-100.0)
+    assert evaluate_clip_transform(left, 3.0).offset_x == pytest.approx(0.0)
+    assert evaluate_clip_opacity(left, 2.0) == pytest.approx(0.4)
+    assert evaluate_clip_opacity(left, 3.0) == pytest.approx(0.6)
+    assert evaluate_clip_transform(right, 3.0).offset_x == pytest.approx(0.0)
+    assert evaluate_clip_transform(right, 4.0).offset_x == pytest.approx(100.0)
+    assert evaluate_clip_transform(right, 4.0).scale == pytest.approx(0.7)
+    assert evaluate_clip_opacity(right, 3.0) == pytest.approx(0.6)
+    assert evaluate_clip_opacity(right, 4.0) == pytest.approx(0.8)
+
+    # Left-trim right clip from 3.0 to 3.5 -> new start interpolates at t=3.5 (offset_x=50, scale=0.65, op=0.7)
+    assert trim_clip_left(project, right.id, 3.5, is_image=True) is True
+    assert evaluate_clip_transform(right, 3.5).offset_x == pytest.approx(50.0)
+    assert evaluate_clip_transform(right, 3.5).scale == pytest.approx(0.65)
+    assert evaluate_clip_opacity(right, 3.5) == pytest.approx(0.7)
+    assert evaluate_clip_transform(right, 5.0).offset_x == pytest.approx(200.0)
+
+    # Right-trim left clip from 3.0 to 2.0 -> new end interpolates at t=2.0 (offset_x=-100, scale=0.5, op=0.4)
+    assert trim_clip_right(project, left.id, 2.0, is_image=True) is True
+    assert evaluate_clip_transform(left, 2.0).offset_x == pytest.approx(-100.0)
+    assert evaluate_clip_transform(left, 2.0).scale == pytest.approx(0.5)
+    assert evaluate_clip_opacity(left, 2.0) == pytest.approx(0.4)
+
+    # Removing last pin preserves evaluated transform and opacity on clip
+    assert remove_clip_keyframe_at(left, 1.0) is True
+    assert remove_clip_keyframe_at(left, 2.0) is True
+    assert left.keyframes == []
+    assert left.transform.offset_x == pytest.approx(-100.0)
+    assert left.opacity == pytest.approx(0.4)

@@ -6,13 +6,14 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -27,6 +28,7 @@ from layercut.preview.gl_preview import (
     PreviewDecodeWorker,
     probe_opengl_33_available,
 )
+from layercut.ui.preview_overlay import PreviewOverlayWidget
 from layercut.ui.theme import format_timecode
 
 PRESET_OPTIONS: tuple[tuple[str, ResolutionPreset, int], ...] = (
@@ -41,11 +43,47 @@ PRESET_OPTIONS: tuple[tuple[str, ResolutionPreset, int], ...] = (
 )
 
 
+class _ViewportContainer(QWidget):
+    """Stacks QStackedWidget beneath a full-rect transparent PreviewOverlayWidget."""
+
+    def __init__(
+        self,
+        stack: QStackedWidget,
+        overlay: PreviewOverlayWidget,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._stack = stack
+        self._overlay = overlay
+        self._stack.setParent(self)
+        self._overlay.setParent(self)
+        self.setMinimumSize(320, 180)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._overlay.raise_()
+
+    def _sync_geometry(self) -> None:
+        rect = self.rect()
+        self._stack.setGeometry(rect)
+        self._overlay.setGeometry(rect)
+        self._overlay.raise_()
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._sync_geometry()
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._sync_geometry()
+
+
 class PreviewPanel(QFrame):
-    """Top-center preview monitor combining GLSL/CPU canvas and Transport Bar."""
+    """Top-center preview monitor combining GLSL/CPU canvas, overlay, and Transport Bar."""
 
     playheadChanged = Signal(float)
     presetChanged = Signal(object, int)
+    clipSelected = Signal(object)
+    liveTransformChanged = Signal()
+    transformDragCommitted = Signal(dict, dict, object, object, str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -90,7 +128,13 @@ class PreviewPanel(QFrame):
         self._stack.addWidget(self._gl_canvas)
         self._stack.addWidget(self._cpu_canvas)
         self._stack.setCurrentIndex(1 if self._use_cpu_fallback else 0)
-        layout.addWidget(self._stack, 1)
+
+        self._overlay = PreviewOverlayWidget(self)
+        self._overlay.clipSelected.connect(self.clipSelected.emit)
+        self._overlay.liveTransformChanged.connect(self.liveTransformChanged.emit)
+        self._overlay.transformDragCommitted.connect(self.transformDragCommitted.emit)
+        self._viewport_container = _ViewportContainer(self._stack, self._overlay, self)
+        layout.addWidget(self._viewport_container, 1)
 
         transport = QHBoxLayout()
         transport.setSpacing(6)
@@ -144,6 +188,13 @@ class PreviewPanel(QFrame):
     def is_using_cpu_fallback(self) -> bool:
         return self._use_cpu_fallback
 
+    @property
+    def overlay(self) -> PreviewOverlayWidget:
+        return self._overlay
+
+    def set_selected_clip(self, clip_id: str | None) -> None:
+        self._overlay.set_selected_clip(clip_id)
+
     def set_project(
         self,
         project: Project,
@@ -153,6 +204,7 @@ class PreviewPanel(QFrame):
         self._project = project
         if media_catalog is not None:
             self._media_catalog = media_catalog
+        self._overlay.set_project(project, self._media_catalog)
         self._sync_preset_combo()
         self._update_timecode_label()
         self.notify_project_edited()
@@ -160,6 +212,7 @@ class PreviewPanel(QFrame):
 
     def set_media_catalog(self, media_catalog: Mapping[str, MediaInfo]) -> None:
         self._media_catalog = media_catalog
+        self._overlay.set_media_catalog(media_catalog)
         self.request_refresh()
 
     def notify_project_edited(self) -> None:
@@ -176,6 +229,7 @@ class PreviewPanel(QFrame):
         """Update playhead position, timecode readout, and schedule async decode."""
         clamped = max(0.0, float(seconds))
         self._playhead_sec = clamped
+        self._overlay.set_playhead(clamped)
         self._update_timecode_label()
         if self._playing and not self._in_tick_advance and self._project is not None:
             snapshot = Project.from_dict(self._project.to_dict())
@@ -287,17 +341,18 @@ class PreviewPanel(QFrame):
         self._use_cpu_fallback = True
         self._backend_badge.setText("CPU")
         self._stack.setCurrentIndex(1)
+        self._overlay.raise_()
         self.request_refresh()
 
     def _sync_preset_combo(self) -> None:
         if self._project is None:
             return
-        self._preset_combo.blockSignals(True)
+        blocker = QSignalBlocker(self._preset_combo)
         for idx, (_label, preset, fps) in enumerate(PRESET_OPTIONS):
             if preset is self._project.resolution and fps == self._project.fps:
                 self._preset_combo.setCurrentIndex(idx)
                 break
-        self._preset_combo.blockSignals(False)
+        _ = blocker
 
     def _on_preset_combo_changed(self, index: int) -> None:
         data = self._preset_combo.itemData(index)

@@ -15,9 +15,13 @@ from layercut.core.models import (
     Clip,
     Project,
     ResolutionPreset,
+    TimelineMarker,
     Track,
     TrackKind,
     Transform,
+    TransformKeyframe,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
 )
 
 
@@ -46,6 +50,22 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
                         has_audio=True,
                         volume=0.9,
                         muted=False,
+                        keyframes=[
+                            TransformKeyframe(
+                                time_offset=0.0,
+                                offset_x=-50.0,
+                                offset_y=0.0,
+                                scale=0.5,
+                                opacity=0.35,
+                            ),
+                            TransformKeyframe(
+                                time_offset=2.5,
+                                offset_x=50.0,
+                                offset_y=20.0,
+                                scale=0.8,
+                                opacity=0.95,
+                            ),
+                        ],
                     )
                 ],
             ),
@@ -66,6 +86,10 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
                     )
                 ],
             ),
+        ],
+        markers=[
+            TimelineMarker(id="m-2", time_sec=2.5, label="Beat", color="#3b82f6"),
+            TimelineMarker(id="m-1", time_sec=0.5, label="Intro", color="#f59e0b"),
         ],
     )
 
@@ -161,8 +185,8 @@ def test_core_and_render_never_import_pyside6() -> None:
         "import sys; "
         "import layercut.paths, layercut.core.models, layercut.core.media_probe, "
         "layercut.core.editing, layercut.render.ffmpeg_builder, layercut.render.exporter, "
-        "layercut.preview.waveform; "
-        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/waveform!'"
+        "layercut.preview.viewport_math, layercut.preview.waveform; "
+        "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/viewport_math/waveform!'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", check_code],
@@ -171,3 +195,55 @@ def test_core_and_render_never_import_pyside6() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_marker_and_keyframe_validation_and_interpolation() -> None:
+    with pytest.raises(ValueError, match="time_sec"):
+        TimelineMarker(time_sec=-0.1)
+    with pytest.raises(ValueError, match="time_offset"):
+        TransformKeyframe(time_offset=-0.1)
+    with pytest.raises(ValueError, match="scale"):
+        TransformKeyframe(time_offset=0.5, scale=0.0)
+    with pytest.raises(ValueError, match="opacity"):
+        TransformKeyframe(time_offset=0.5, opacity=1.2)
+    with pytest.raises(ValueError, match="outside"):
+        Clip(
+            source_path="a.mp4",
+            duration=2.0,
+            keyframes=[TransformKeyframe(time_offset=2.5)],
+        )
+
+    clip = Clip(
+        source_path="a.mp4",
+        timeline_start=1.0,
+        duration=4.0,
+        opacity=0.5,
+        transform=Transform(scale=1.0, offset_x=0.0, offset_y=0.0),
+        keyframes=[
+            TransformKeyframe(time_offset=3.0, offset_x=200.0, offset_y=100.0, scale=0.8, opacity=1.0),
+            TransformKeyframe(time_offset=1.0, offset_x=-100.0, offset_y=-50.0, scale=0.4, opacity=0.2),
+        ],
+    )
+    # Clamps flat before first pin (t <= 2.0) and after last pin (t >= 4.0)
+    assert evaluate_clip_transform(clip, 1.0) == Transform(scale=0.4, offset_x=-100.0, offset_y=-50.0)
+    assert evaluate_clip_transform(clip, 2.0) == Transform(scale=0.4, offset_x=-100.0, offset_y=-50.0)
+    mid = evaluate_clip_transform(clip, 3.0)
+    assert mid.scale == pytest.approx(0.6)
+    assert mid.offset_x == pytest.approx(50.0)
+    assert mid.offset_y == pytest.approx(25.0)
+    assert evaluate_clip_transform(clip, 5.0) == Transform(scale=0.8, offset_x=200.0, offset_y=100.0)
+
+    assert evaluate_clip_opacity(clip, 1.0) == pytest.approx(0.2)
+    assert evaluate_clip_opacity(clip, 3.0) == pytest.approx(0.6)
+    assert evaluate_clip_opacity(clip, 5.0) == pytest.approx(1.0)
+
+    # Backwards-compatible .lcut.json: keyframe lacking "opacity" inherits parent clip.opacity
+    legacy_clip = Clip.from_dict(
+        {
+            "source_path": "legacy.mp4",
+            "duration": 2.0,
+            "opacity": 0.65,
+            "keyframes": [{"time_offset": 0.5, "offset_x": 10.0, "offset_y": -5.0, "scale": 0.8}],
+        }
+    )
+    assert legacy_clip.keyframes[0].opacity == pytest.approx(0.65)

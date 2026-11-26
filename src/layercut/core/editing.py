@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from layercut.core.media_probe import MediaInfo
@@ -11,9 +12,14 @@ from layercut.core.models import (
     Clip,
     Project,
     ResolutionPreset,
+    TimelineMarker,
     Track,
     TrackKind,
     Transform,
+    TransformKeyframe,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
+    is_clip_active_at_time,
 )
 
 EPSILON = 1e-6
@@ -240,8 +246,47 @@ def trim_clip_left(
 
     new_start = min(max(float(desired_start), min_start), max_start)
     delta = new_start - clip.timeline_start
+    new_duration = max(min_duration, old_end - new_start)
+
+    if clip.keyframes:
+        boundary_tf = evaluate_clip_transform(clip, new_start)
+        boundary_op = evaluate_clip_opacity(clip, new_start)
+        orig_kfs = list(clip.keyframes)
+        kept = [
+            TransformKeyframe(
+                time_offset=min(new_duration, max(0.0, kf.time_offset - delta)),
+                offset_x=kf.offset_x,
+                offset_y=kf.offset_y,
+                scale=kf.scale,
+                opacity=kf.opacity,
+            )
+            for kf in orig_kfs
+            if -EPSILON <= (kf.time_offset - delta) <= new_duration + EPSILON
+        ]
+        if (
+            delta > EPSILON
+            and orig_kfs[0].time_offset < delta - EPSILON
+            and orig_kfs[-1].time_offset > delta + EPSILON
+            and not any(kf.time_offset <= EPSILON for kf in kept)
+        ):
+            kept.insert(
+                0,
+                TransformKeyframe(
+                    time_offset=0.0,
+                    offset_x=boundary_tf.offset_x,
+                    offset_y=boundary_tf.offset_y,
+                    scale=boundary_tf.scale,
+                    opacity=boundary_op,
+                ),
+            )
+        if not kept:
+            clip.transform = boundary_tf
+            clip.opacity = boundary_op
+        kept.sort(key=lambda k: k.time_offset)
+        clip.keyframes = kept
+
     clip.timeline_start = new_start
-    clip.duration = max(min_duration, old_end - new_start)
+    clip.duration = new_duration
     clip.source_in = 0.0 if is_image else max(0.0, clip.source_in + delta)
     return True
 
@@ -281,7 +326,44 @@ def trim_clip_right(
         return False
 
     new_end = min(max(float(desired_end), min_end), max_end)
-    clip.duration = max(min_duration, new_end - clip.timeline_start)
+    new_duration = max(min_duration, new_end - clip.timeline_start)
+
+    if clip.keyframes and new_duration < clip.duration - EPSILON:
+        boundary_tf = evaluate_clip_transform(clip, clip.timeline_start + new_duration)
+        boundary_op = evaluate_clip_opacity(clip, clip.timeline_start + new_duration)
+        orig_kfs = list(clip.keyframes)
+        kept = [
+            TransformKeyframe(
+                time_offset=min(new_duration, kf.time_offset),
+                offset_x=kf.offset_x,
+                offset_y=kf.offset_y,
+                scale=kf.scale,
+                opacity=kf.opacity,
+            )
+            for kf in orig_kfs
+            if kf.time_offset <= new_duration + EPSILON
+        ]
+        if (
+            orig_kfs[0].time_offset < new_duration - EPSILON
+            and orig_kfs[-1].time_offset > new_duration + EPSILON
+            and not any(abs(kf.time_offset - new_duration) <= EPSILON for kf in kept)
+        ):
+            kept.append(
+                TransformKeyframe(
+                    time_offset=new_duration,
+                    offset_x=boundary_tf.offset_x,
+                    offset_y=boundary_tf.offset_y,
+                    scale=boundary_tf.scale,
+                    opacity=boundary_op,
+                )
+            )
+        if not kept:
+            clip.transform = boundary_tf
+            clip.opacity = boundary_op
+        kept.sort(key=lambda k: k.time_offset)
+        clip.keyframes = kept
+
+    clip.duration = new_duration
     return True
 
 
@@ -307,22 +389,98 @@ def split_clip_at_playhead(
     right_duration = clip.timeline_end - cut
     right_source_in = 0.0 if is_image else (clip.source_in + left_duration)
 
+    cut_tf = evaluate_clip_transform(clip, cut)
+    cut_op = evaluate_clip_opacity(clip, cut)
+    orig_kfs = list(clip.keyframes)
+    left_kfs: list[TransformKeyframe] = []
+    right_kfs: list[TransformKeyframe] = []
+
+    if orig_kfs:
+        interpolates_across_cut = (
+            orig_kfs[0].time_offset < left_duration - EPSILON
+            and orig_kfs[-1].time_offset > left_duration + EPSILON
+        )
+        left_kfs = [
+            TransformKeyframe(
+                time_offset=min(left_duration, kf.time_offset),
+                offset_x=kf.offset_x,
+                offset_y=kf.offset_y,
+                scale=kf.scale,
+                opacity=kf.opacity,
+            )
+            for kf in orig_kfs
+            if kf.time_offset <= left_duration + EPSILON
+        ]
+        right_kfs = [
+            TransformKeyframe(
+                time_offset=min(right_duration, max(0.0, kf.time_offset - left_duration)),
+                offset_x=kf.offset_x,
+                offset_y=kf.offset_y,
+                scale=kf.scale,
+                opacity=kf.opacity,
+            )
+            for kf in orig_kfs
+            if kf.time_offset >= left_duration - EPSILON
+        ]
+        if interpolates_across_cut:
+            if not any(abs(kf.time_offset - left_duration) <= EPSILON for kf in left_kfs):
+                left_kfs.append(
+                    TransformKeyframe(
+                        time_offset=left_duration,
+                        offset_x=cut_tf.offset_x,
+                        offset_y=cut_tf.offset_y,
+                        scale=cut_tf.scale,
+                        opacity=cut_op,
+                    )
+                )
+            if not any(kf.time_offset <= EPSILON for kf in right_kfs):
+                right_kfs.insert(
+                    0,
+                    TransformKeyframe(
+                        time_offset=0.0,
+                        offset_x=cut_tf.offset_x,
+                        offset_y=cut_tf.offset_y,
+                        scale=cut_tf.scale,
+                        opacity=cut_op,
+                    ),
+                )
+        left_kfs.sort(key=lambda k: k.time_offset)
+        right_kfs.sort(key=lambda k: k.time_offset)
+        if not left_kfs:
+            clip.transform = Transform(
+                scale=cut_tf.scale,
+                offset_x=cut_tf.offset_x,
+                offset_y=cut_tf.offset_y,
+            )
+            clip.opacity = cut_op
+        right_transform = Transform(
+            scale=cut_tf.scale,
+            offset_x=cut_tf.offset_x,
+            offset_y=cut_tf.offset_y,
+        )
+        right_opacity = cut_op
+    else:
+        right_transform = Transform(
+            scale=clip.transform.scale,
+            offset_x=clip.transform.offset_x,
+            offset_y=clip.transform.offset_y,
+        )
+        right_opacity = clip.opacity
+
     clip.duration = left_duration
+    clip.keyframes = left_kfs
     right_clip = Clip(
         source_path=clip.source_path,
         timeline_start=cut,
         duration=right_duration,
         source_in=right_source_in,
-        opacity=clip.opacity,
+        opacity=right_opacity,
         blend_mode=clip.blend_mode,
-        transform=Transform(
-            scale=clip.transform.scale,
-            offset_x=clip.transform.offset_x,
-            offset_y=clip.transform.offset_y,
-        ),
+        transform=right_transform,
         has_audio=clip.has_audio,
         volume=clip.volume,
         muted=clip.muted,
+        keyframes=right_kfs,
     )
     track.clips.append(right_clip)
     track.clips.sort(key=lambda c: (c.timeline_start, c.id))
@@ -337,6 +495,199 @@ def delete_clip(project: Project, clip_id: str) -> bool:
         if len(track.clips) < before:
             return True
     return False
+
+
+def find_marker(project: Project, marker_id: str) -> TimelineMarker | None:
+    """Return the TimelineMarker with marker_id, or None."""
+    for marker in project.markers:
+        if marker.id == marker_id:
+            return marker
+    return None
+
+
+def add_marker(
+    project: Project,
+    time_sec: float,
+    label: str = "",
+    color: str = "#f59e0b",
+) -> TimelineMarker:
+    """Create and insert a TimelineMarker sorted by timestamp."""
+    marker = TimelineMarker(
+        time_sec=max(0.0, float(time_sec)),
+        label=label,
+        color=color,
+    )
+    project.markers.append(marker)
+    project.markers.sort(key=lambda m: (m.time_sec, m.id))
+    return marker
+
+
+def update_marker(
+    project: Project,
+    marker_id: str,
+    *,
+    label: str | None = None,
+    color: str | None = None,
+) -> bool:
+    """Update a marker's label and/or color; return True if found."""
+    marker = find_marker(project, marker_id)
+    if marker is None:
+        return False
+    if label is not None:
+        marker.label = str(label)
+    if color is not None and str(color):
+        marker.color = str(color)
+    return True
+
+
+def move_marker(project: Project, marker_id: str, desired_time_sec: float) -> bool:
+    """Reposition a marker to desired_time_sec >= 0.0 and keep markers sorted."""
+    marker = find_marker(project, marker_id)
+    if marker is None:
+        return False
+    marker.time_sec = max(0.0, float(desired_time_sec))
+    project.markers.sort(key=lambda m: (m.time_sec, m.id))
+    return True
+
+
+def delete_marker(project: Project, marker_id: str) -> bool:
+    """Delete marker_id from project.markers; return True if removed."""
+    before = len(project.markers)
+    project.markers = [m for m in project.markers if m.id != marker_id]
+    return len(project.markers) < before
+
+
+def find_adjacent_marker(
+    markers: Sequence[TimelineMarker],
+    playhead_sec: float,
+    direction: int | str,
+) -> TimelineMarker | None:
+    """Find the nearest marker strictly before (direction < 0) or after (direction > 0) playhead_sec."""
+    if isinstance(direction, str):
+        norm = direction.strip().lower()
+        step = -1 if norm in ("prev", "previous", "left", "-") else 1
+    else:
+        step = -1 if int(direction) < 0 else 1
+
+    t = float(playhead_sec)
+    ordered = sorted(markers, key=lambda m: (m.time_sec, m.id))
+    if step < 0:
+        for marker in reversed(ordered):
+            if marker.time_sec < t - EPSILON:
+                return marker
+        return None
+    for marker in ordered:
+        if marker.time_sec > t + EPSILON:
+            return marker
+    return None
+
+
+def find_clip_keyframe_at(
+    clip: Clip,
+    timeline_time: float,
+    *,
+    tolerance_sec: float = 0.02,
+) -> TransformKeyframe | None:
+    """Return the clip keyframe closest to timeline_time within tolerance_sec, or None."""
+    t = float(timeline_time)
+    if t < clip.timeline_start - tolerance_sec or t > clip.timeline_end + tolerance_sec:
+        return None
+    local_t = t - clip.timeline_start
+    best: TransformKeyframe | None = None
+    best_dist = float("inf")
+    for kf in clip.keyframes:
+        dist = abs(kf.time_offset - local_t)
+        if dist <= tolerance_sec and dist < best_dist:
+            best_dist = dist
+            best = kf
+    return best
+
+
+def upsert_clip_keyframe(
+    clip: Clip,
+    timeline_time: float,
+    transform: Transform | None = None,
+    *,
+    opacity: float | None = None,
+    tolerance_sec: float = 1e-3,
+) -> TransformKeyframe:
+    """Insert or update an animation pin at timeline_time clamped to [0, clip.duration]."""
+    tf = (
+        Transform(scale=transform.scale, offset_x=transform.offset_x, offset_y=transform.offset_y)
+        if transform is not None
+        else evaluate_clip_transform(clip, timeline_time)
+    )
+    op = (
+        min(1.0, max(0.0, float(opacity)))
+        if opacity is not None
+        else evaluate_clip_opacity(clip, timeline_time)
+    )
+    local_t = min(clip.duration, max(0.0, float(timeline_time) - clip.timeline_start))
+    clip.transform = Transform(scale=tf.scale, offset_x=tf.offset_x, offset_y=tf.offset_y)
+    clip.opacity = op
+
+    existing = find_clip_keyframe_at(
+        clip,
+        clip.timeline_start + local_t,
+        tolerance_sec=max(0.0, float(tolerance_sec)),
+    )
+    if existing is not None:
+        existing.scale = tf.scale
+        existing.offset_x = tf.offset_x
+        existing.offset_y = tf.offset_y
+        existing.opacity = op
+        return existing
+
+    created = TransformKeyframe(
+        time_offset=local_t,
+        offset_x=tf.offset_x,
+        offset_y=tf.offset_y,
+        scale=tf.scale,
+        opacity=op,
+    )
+    clip.keyframes.append(created)
+    clip.keyframes.sort(key=lambda k: k.time_offset)
+    return created
+
+
+def remove_clip_keyframe_at(
+    clip: Clip,
+    timeline_time: float,
+    *,
+    tolerance_sec: float = 0.02,
+) -> bool:
+    """Remove the keyframe near timeline_time while preserving evaluated state if emptied."""
+    target = find_clip_keyframe_at(clip, timeline_time, tolerance_sec=tolerance_sec)
+    if target is None:
+        return False
+    current_tf = evaluate_clip_transform(clip, timeline_time)
+    current_op = evaluate_clip_opacity(clip, timeline_time)
+    clip.keyframes = [kf for kf in clip.keyframes if kf is not target]
+    if not clip.keyframes:
+        clip.transform = current_tf
+        clip.opacity = current_op
+    return True
+
+
+def find_adjacent_keyframe_time(
+    clip: Clip,
+    timeline_time: float,
+    direction: int,
+) -> float | None:
+    """Return the timeline timestamp of the adjacent keyframe before or after timeline_time."""
+    if not clip.keyframes:
+        return None
+    t = float(timeline_time)
+    times = [clip.timeline_start + kf.time_offset for kf in clip.keyframes]
+    if direction < 0:
+        for kt in reversed(times):
+            if kt < t - 1e-4:
+                return kt
+        return None
+    for kt in times:
+        if kt > t + 1e-4:
+            return kt
+    return None
 
 
 def compute_fill_frame_scale(

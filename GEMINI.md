@@ -14,3 +14,5 @@
    - Generate tiny synthetic test clips via FFmpeg (`testsrc2` / color sources) inside pytest temp directories—never commit binary media files to the repo.
 6. **PySide6 `QComboBox` `StrEnum` Marshaling:**
    - `QComboBox.itemData()` / `currentData()` marshals bare `StrEnum` values into plain `str`—store `.value` strings (or primitive tuples such as `(preset.value, fps)`) in `addItem()` and explicitly reconstruct the enum (`BlendMode(raw)`, `ResolutionPreset(raw)`) on read.
+7. **`QSignalBlocker` Scope Safety:**
+   - Keep `QSignalBlocker` instances bound to local variables for the full scope of widget updates—never delete blockers before widget setters complete.

@@ -14,7 +14,13 @@ import av
 import numpy as np
 
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo, normalize_rotation_ccw
-from layercut.core.models import Project, TrackKind, Transform
+from layercut.core.models import (
+    Project,
+    TrackKind,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
+    is_clip_active_at_time,
+)
 from layercut.paths import proxies_dir
 from layercut.preview.compositor import LayerFrame
 
@@ -360,9 +366,10 @@ class ProxyDecoder:
             for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id)):
                 if cancel_event is not None and cancel_event.is_set():
                     return layers
-                if not (clip.timeline_start <= t < clip.timeline_end):
+                if not is_clip_active_at_time(clip, t, track.clips):
                     continue
-                if clip.opacity <= 0.0:
+                eval_opacity = evaluate_clip_opacity(clip, t)
+                if eval_opacity <= 0.0:
                     continue
 
                 is_image: bool | None = None
@@ -378,7 +385,11 @@ class ProxyDecoder:
                 if is_image is None:
                     is_image = Path(clip.source_path).suffix.lower() in IMAGE_EXTENSIONS
 
-                src_time = 0.0 if is_image else (clip.source_in + (t - clip.timeline_start))
+                half_frame = 0.5 / float(max(1, project.fps))
+                local_offset = max(0.0, t - clip.timeline_start)
+                if t >= clip.timeline_end - 1e-6:
+                    local_offset = min(local_offset, max(0.0, clip.duration - half_frame))
+                src_time = 0.0 if is_image else (clip.source_in + local_offset)
                 rgba = self.decode_frame(
                     clip.source_path,
                     src_time,
@@ -392,12 +403,8 @@ class ProxyDecoder:
                     LayerFrame(
                         rgba=rgba,
                         blend_mode=clip.blend_mode,
-                        opacity=clip.opacity,
-                        transform=Transform(
-                            scale=clip.transform.scale,
-                            offset_x=clip.transform.offset_x,
-                            offset_y=clip.transform.offset_y,
-                        ),
+                        opacity=eval_opacity,
+                        transform=evaluate_clip_transform(clip, t),
                     )
                 )
         return layers

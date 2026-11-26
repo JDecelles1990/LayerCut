@@ -127,7 +127,7 @@ def build_demo_project(target_dir: Path | None = None) -> tuple[Project, list[Me
             timeline_start=0.0,
             duration=3.0,
             source_in=0.0,
-            opacity=0.75,
+            opacity=1.0,
             blend_mode=BlendMode.SCREEN,
             transform=Transform(scale=0.85, offset_x=0.0, offset_y=0.0),
             has_audio=overlay_info.has_audio,

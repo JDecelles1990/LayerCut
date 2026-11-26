@@ -11,9 +11,15 @@ from typing import Any
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSignalBlocker, Qt, QThreadPool, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMenu,
     QPushButton,
     QScrollBar,
     QSlider,
@@ -23,25 +29,100 @@ from PySide6.QtWidgets import (
 
 from layercut.core.editing import (
     add_clip_to_track,
+    add_marker,
     clamp_clip_move,
     delete_clip,
+    delete_marker,
+    find_adjacent_marker,
     find_clip_and_track,
+    find_marker,
     is_media_compatible_with_track,
     move_clip,
+    move_marker,
+    remove_clip_keyframe_at,
     split_clip_at_playhead,
     trim_clip_left,
     trim_clip_right,
+    update_marker,
+    upsert_clip_keyframe,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
-from layercut.core.models import BlendMode, Clip, Project, Track, TrackKind
+from layercut.core.models import (
+    BlendMode,
+    Clip,
+    Project,
+    TimelineMarker,
+    Track,
+    TrackKind,
+    TransformKeyframe,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
+    is_clip_active_at_time,
+)
 from layercut.preview.waveform import WaveformCache, WaveformPeaks
 from layercut.ui.media_bin import MIME_LAYERCUT_MEDIA
+from layercut.ui.theme import format_timecode
 from layercut.ui.timeline_scale import TimelineScale
 
 RULER_HEIGHT_PX = 28
 TRACK_HEIGHT_PX = 46
 TRACK_GAP_PX = 2
 EDGE_TRIM_HANDLE_PX = 6
+MARKER_COLOR_PRESETS: tuple[tuple[str, str], ...] = (
+    ("Amber", "#f59e0b"),
+    ("Red", "#ef4444"),
+    ("Blue", "#3b82f6"),
+    ("Emerald", "#10b981"),
+    ("Purple", "#a855f7"),
+    ("Cyan", "#06b6d4"),
+)
+
+
+class _MarkerEditDialog(QDialog):
+    """Compact modal dialog for editing or deleting a timeline ruler marker."""
+
+    def __init__(self, marker: TimelineMarker, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Edit Marker @ {marker.time_sec:.2f}s")
+        self.delete_requested = False
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self._label_edit = QLineEdit(marker.label)
+        self._label_edit.setPlaceholderText("Optional marker label")
+        form.addRow("Label", self._label_edit)
+
+        self._color_combo = QComboBox()
+        for name, hex_color in MARKER_COLOR_PRESETS:
+            self._color_combo.addItem(name, hex_color)
+        idx = self._color_combo.findData(marker.color)
+        if idx >= 0:
+            self._color_combo.setCurrentIndex(idx)
+        form.addRow("Color", self._color_combo)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        delete_btn = buttons.addButton("Delete", QDialogButtonBox.ButtonRole.DestructiveRole)
+        delete_btn.clicked.connect(self._on_delete_clicked)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _on_delete_clicked(self) -> None:
+        self.delete_requested = True
+        self.accept()
+
+    @property
+    def label_text(self) -> str:
+        return self._label_edit.text().strip()
+
+    @property
+    def color_hex(self) -> str:
+        raw = self._color_combo.currentData()
+        return str(raw) if isinstance(raw, str) and raw else "#f59e0b"
 
 
 class _WaveformSignals(QObject):
@@ -85,10 +166,18 @@ class _TimelineCanvas(QWidget):
 
         self._drag_mode: str | None = None
         self._drag_clip_id: str | None = None
+        self._drag_marker_id: str | None = None
         self._drag_before_dict: dict[str, Any] | None = None
         self._drag_grab_offset_sec: float = 0.0
+        self._press_pos = QPointF(0.0, 0.0)
+        self._did_exceed_click_slop: bool = False
         self._drop_preview_rect: QRectF | None = None
         self._drop_preview_valid: bool = False
+        self._scroll_y_px: float = 0.0
+
+    def set_scroll_y(self, y_px: float) -> None:
+        self._scroll_y_px = max(0.0, float(y_px))
+        self.update()
 
     def _visual_tracks(self) -> list[Track]:
         project = self._owner.project
@@ -99,13 +188,13 @@ class _TimelineCanvas(QWidget):
         return list(reversed(videos)) + audios
 
     def _track_y_bounds(self, visual_index: int) -> tuple[float, float]:
-        top = float(RULER_HEIGHT_PX + visual_index * (TRACK_HEIGHT_PX + TRACK_GAP_PX))
+        top = float(RULER_HEIGHT_PX + visual_index * (TRACK_HEIGHT_PX + TRACK_GAP_PX)) - self._scroll_y_px
         return top, top + TRACK_HEIGHT_PX
 
     def _track_at_y(self, y_px: float) -> Track | None:
         if y_px < RULER_HEIGHT_PX:
             return None
-        idx = int((y_px - RULER_HEIGHT_PX) // (TRACK_HEIGHT_PX + TRACK_GAP_PX))
+        idx = int((y_px - RULER_HEIGHT_PX + self._scroll_y_px) // (TRACK_HEIGHT_PX + TRACK_GAP_PX))
         tracks = self._visual_tracks()
         if 0 <= idx < len(tracks):
             return tracks[idx]
@@ -138,18 +227,95 @@ class _TimelineCanvas(QWidget):
                     return track, clip, "move"
         return None
 
-    def _snap_targets(self, *, exclude_clip_id: str | None = None) -> list[float]:
-        targets = [0.0, self._owner.playhead_seconds]
+    def _snap_targets(
+        self,
+        *,
+        exclude_clip_id: str | None = None,
+        exclude_marker_id: str | None = None,
+        include_playhead: bool = True,
+    ) -> list[float]:
+        return self._scale.project_snap_targets(
+            self._owner.project,
+            playhead_sec=(self._owner.playhead_seconds if include_playhead else None),
+            exclude_clip_id=exclude_clip_id,
+            exclude_marker_id=exclude_marker_id,
+        )
+
+    def _hit_test_marker(self, x_px: float, y_px: float) -> TimelineMarker | None:
+        if x_px < self._scale.header_width_px or y_px < 0.0 or y_px > RULER_HEIGHT_PX:
+            return None
         project = self._owner.project
         if project is None:
-            return targets
-        for track in project.tracks:
+            return None
+        w = float(self.width())
+        for marker in reversed(project.markers):
+            mx = self._scale.time_to_x(marker.time_sec)
+            dx = x_px - mx
+            if mx + 16.0 > w:
+                if -16.0 <= dx <= 6.0:
+                    return marker
+            elif -6.0 <= dx <= 16.0:
+                return marker
+        return None
+
+    def _diamond_center(
+        self,
+        clip: Clip,
+        rect: QRectF,
+        kf: TransformKeyframe,
+    ) -> tuple[float, float]:
+        raw_x = self._scale.time_to_x(clip.timeline_start + kf.time_offset)
+        if rect.width() >= 16.0:
+            kx = max(rect.left() + 6.5, min(rect.right() - 6.5, raw_x))
+        else:
+            kx = max(rect.left() + 2.0, min(rect.right() - 2.0, raw_x))
+        ky = rect.bottom() - 8.0
+        return kx, ky
+
+    def _hit_test_clip_diamond(
+        self,
+        x_px: float,
+        y_px: float,
+    ) -> tuple[Track, Clip, TransformKeyframe, float] | None:
+        if x_px < self._scale.header_width_px or y_px < RULER_HEIGHT_PX:
+            return None
+        for idx, track in enumerate(self._visual_tracks()):
+            if track.kind is not TrackKind.VIDEO:
+                continue
+            top, bottom = self._track_y_bounds(idx)
+            if not (top <= y_px <= bottom):
+                continue
             for clip in track.clips:
-                if exclude_clip_id is not None and clip.id == exclude_clip_id:
+                if not clip.keyframes:
                     continue
-                targets.append(clip.timeline_start)
-                targets.append(clip.timeline_end)
-        return targets
+                rect = self._clip_rect(clip, top)
+                if not rect.adjusted(-4.0, 0.0, 4.0, 0.0).contains(x_px, y_px):
+                    continue
+                best: tuple[Track, Clip, TransformKeyframe, float] | None = None
+                best_dist = float("inf")
+                for kf in clip.keyframes:
+                    kx, ky = self._diamond_center(clip, rect, kf)
+                    dx = abs(x_px - kx)
+                    dy = abs(y_px - ky)
+                    if dx <= 8.5 and dy <= 9.0:
+                        dist = dx + dy
+                        if dist < best_dist:
+                            best_dist = dist
+                            best = (track, clip, kf, clip.timeline_start + kf.time_offset)
+                if best is not None:
+                    return best
+        return None
+
+    def _hit_test_clip_keyframe(self, clip: Clip, x_px: float) -> float | None:
+        best_t: float | None = None
+        best_dist = float("inf")
+        for kf in clip.keyframes:
+            t_kf = clip.timeline_start + kf.time_offset
+            dist = abs(x_px - self._scale.time_to_x(t_kf))
+            if dist <= 8.0 and dist < best_dist:
+                best_dist = dist
+                best_t = t_kf
+        return best_t
 
     def _media_flags(self, source_path: str) -> tuple[bool, float | None]:
         info = self._owner.lookup_media(source_path)
@@ -189,11 +355,17 @@ class _TimelineCanvas(QWidget):
                 painter.setPen(QColor("#94a3b8"))
                 painter.drawText(int(round(x_px)) + 4, 13, f"{t_sec:.1f}s")
 
-        # Track lanes, headers, and clips
+        # Track lanes, headers, and clips (clipped below the sticky ruler)
+        painter.save()
+        painter.setClipRect(QRectF(0.0, float(RULER_HEIGHT_PX), w, max(0.0, h - float(RULER_HEIGHT_PX))))
         tracks = self._visual_tracks()
         selected_id = self._owner.selected_clip_id
+        project = self._owner.project
+        pin_tol = 0.5 / float(max(1, project.fps if project is not None else 30))
         for idx, track in enumerate(tracks):
             top, bottom = self._track_y_bounds(idx)
+            if bottom < float(RULER_HEIGHT_PX) or top > h:
+                continue
             lane_bg = QColor("#151820") if idx % 2 == 0 else QColor("#13161d")
             painter.fillRect(QRectF(header_w, top, max(0.0, w - header_w), TRACK_HEIGHT_PX), lane_bg)
             painter.setPen(QPen(QColor("#222733"), 1.0))
@@ -221,8 +393,12 @@ class _TimelineCanvas(QWidget):
             painter.drawText(mute_rect, Qt.AlignmentFlag.AlignCenter, "M")
 
             # Clips on this track
+            clip_top = max(float(RULER_HEIGHT_PX), top)
+            clip_h = max(0.0, min(h, bottom) - clip_top)
+            if clip_h <= 0.0:
+                continue
             painter.save()
-            painter.setClipRect(QRectF(header_w, top, max(0.0, w - header_w), TRACK_HEIGHT_PX))
+            painter.setClipRect(QRectF(header_w, clip_top, max(0.0, w - header_w), clip_h))
             for clip in track.clips:
                 rect = self._clip_rect(clip, top)
                 if rect.right() < header_w or rect.left() > w:
@@ -296,6 +472,7 @@ class _TimelineCanvas(QWidget):
                     painter.drawLine(int(rect.left() + 3), int(rect.top() + 8), int(rect.left() + 3), int(rect.bottom() - 8))
                     painter.drawLine(int(rect.right() - 3), int(rect.top() + 8), int(rect.right() - 3), int(rect.bottom() - 8))
 
+                # Clip name label (shifted slightly upward when animation pin diamonds are present)
                 label = Path(clip.source_path).name
                 if track.kind is TrackKind.VIDEO and clip.blend_mode is not BlendMode.NORMAL:
                     label = f"{label} [{clip.blend_mode.value}]"
@@ -303,12 +480,50 @@ class _TimelineCanvas(QWidget):
                     label = f"{label} (Muted)"
                 painter.setFont(QFont("Segoe UI", 8))
                 painter.setPen(QColor("#f1f5f9"))
+                text_rect = (
+                    rect.adjusted(7.0, 2.0, -7.0, -10.0)
+                    if (track.kind is TrackKind.VIDEO and clip.keyframes)
+                    else rect.adjusted(7.0, 0.0, -7.0, 0.0)
+                )
                 painter.drawText(
-                    rect.adjusted(7.0, 0.0, -7.0, 0.0),
+                    text_rect,
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                     label,
                 )
+
+                # Prominent gold animation keyframe diamonds along lower strip of video clips
+                if track.kind is TrackKind.VIDEO and clip.keyframes:
+                    for kf in clip.keyframes:
+                        kx, ky = self._diamond_center(clip, rect, kf)
+                        if kx < header_w - 6.0 or kx > w + 6.0:
+                            continue
+                        on_pin = abs((clip.timeline_start + kf.time_offset) - self._owner.playhead_seconds) <= pin_tol
+                        radius = 6.5 if on_pin else 5.8
+                        painter.setBrush(QColor("#fde047") if on_pin else QColor("#fbbf24"))
+                        painter.setPen(QPen(QColor("#0f172a"), 1.8))
+                        diamond = QPolygonF(
+                            [
+                                QPointF(kx, ky - radius),
+                                QPointF(kx + radius, ky),
+                                QPointF(kx, ky + radius),
+                                QPointF(kx - radius, ky),
+                            ]
+                        )
+                        painter.drawPolygon(diamond)
+                        if on_pin:
+                            painter.setBrush(QColor("#fef9c3"))
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            inner = QPolygonF(
+                                [
+                                    QPointF(kx, ky - 2.3),
+                                    QPointF(kx + 2.3, ky),
+                                    QPointF(kx, ky + 2.3),
+                                    QPointF(kx - 2.3, ky),
+                                ]
+                            )
+                            painter.drawPolygon(inner)
             painter.restore()
+        painter.restore()
 
         if self._drop_preview_rect is not None:
             painter.save()
@@ -318,6 +533,22 @@ class _TimelineCanvas(QWidget):
             painter.setBrush(fill)
             painter.setPen(QPen(color, 1.5, Qt.PenStyle.DashLine))
             painter.drawRoundedRect(self._drop_preview_rect, 4.0, 4.0)
+            painter.restore()
+
+        # Ruler marker vertical guide lines (drawn beneath playhead)
+        if project is not None and project.markers:
+            painter.save()
+            painter.setClipRect(QRectF(header_w, float(RULER_HEIGHT_PX), max(0.0, w - header_w), max(0.0, h - float(RULER_HEIGHT_PX))))
+            for marker in project.markers:
+                mx = self._scale.time_to_x(marker.time_sec)
+                if mx < header_w - 2.0 or mx > w + 2.0:
+                    continue
+                m_color = QColor(marker.color)
+                if not m_color.isValid():
+                    m_color = QColor("#f59e0b")
+                guide_color = QColor(m_color.red(), m_color.green(), m_color.blue(), 110)
+                painter.setPen(QPen(guide_color, 1.0, Qt.PenStyle.DashLine))
+                painter.drawLine(QPointF(mx, float(RULER_HEIGHT_PX)), QPointF(mx, h))
             painter.restore()
 
         # Header separator + playhead vertical line
@@ -338,6 +569,39 @@ class _TimelineCanvas(QWidget):
                 ]
             )
             painter.drawPolygon(head)
+
+        # Ruler marker pennant flags drawn AFTER playhead so markers at t=0 or under playhead stay clearly visible
+        if project is not None and project.markers:
+            painter.save()
+            painter.setClipRect(QRectF(header_w, 0.0, max(0.0, w - header_w), float(RULER_HEIGHT_PX)))
+            painter.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
+            for marker in project.markers:
+                mx = self._scale.time_to_x(marker.time_sec)
+                if mx < header_w - 16.0 or mx > w + 16.0:
+                    continue
+                m_color = QColor(marker.color)
+                if not m_color.isValid():
+                    m_color = QColor("#f59e0b")
+                painter.setPen(QPen(m_color, 2.0))
+                painter.drawLine(QPointF(mx, 2.0), QPointF(mx, float(RULER_HEIGHT_PX)))
+
+                dir_sign = -1.0 if mx + 16.0 > w else 1.0
+                painter.setBrush(m_color)
+                painter.setPen(QPen(QColor("#0f172a"), 1.2))
+                flag = QPolygonF(
+                    [
+                        QPointF(mx, 2.0),
+                        QPointF(mx + 14.0 * dir_sign, 2.0),
+                        QPointF(mx + 11.0 * dir_sign, 8.0),
+                        QPointF(mx + 14.0 * dir_sign, 14.0),
+                        QPointF(mx, 14.0),
+                    ]
+                )
+                painter.drawPolygon(flag)
+                if marker.label and dir_sign > 0.0:
+                    painter.setPen(m_color.lighter(135))
+                    painter.drawText(int(round(mx)) + 17, 25, marker.label[:18])
+            painter.restore()
 
     def mousePressEvent(self, event: Any) -> None:
         if event.button() != Qt.MouseButton.LeftButton or self._owner.project is None:
@@ -362,26 +626,55 @@ class _TimelineCanvas(QWidget):
                     return
             return
 
-        # Ruler scrub
+        # Ruler marker drag or playhead scrub
         if y <= RULER_HEIGHT_PX:
+            marker = self._hit_test_marker(x, y)
+            if marker is not None:
+                self._drag_mode = "move_marker"
+                self._drag_marker_id = marker.id
+                self._drag_before_dict = self._owner.project.to_dict()
+                return
             self._drag_mode = "scrub"
-            self._owner.set_playhead(self._scale.x_to_time(x), emit_signal=True)
+            scrub_t = self._scale.x_to_time(x)
+            if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                scrub_t = self._scale.snap_time(scrub_t, self._snap_targets(include_playhead=False))
+            self._owner.set_playhead(scrub_t, emit_signal=True)
+            return
+
+        # Safeguard 3: Left-clicking an animation pin diamond jumps straight to that pin
+        # without entering clip drag mode, so click jitter never shifts the clip.
+        diamond_hit = self._hit_test_clip_diamond(x, y)
+        if diamond_hit is not None:
+            _track, clip, _kf, kf_time = diamond_hit
+            self._owner.select_clip(clip.id)
+            self._owner.set_playhead(kf_time, emit_signal=True)
+            self._drag_mode = None
+            self._drag_clip_id = None
+            self._drag_marker_id = None
+            self._drag_before_dict = None
+            self._did_exceed_click_slop = False
             return
 
         hit = self._hit_test_clip(x, y)
         if hit is not None:
             _track, clip, mode = hit
             self._owner.select_clip(clip.id)
+            self._press_pos = QPointF(x, y)
+            self._did_exceed_click_slop = False
             self._drag_mode = mode
             self._drag_clip_id = clip.id
             self._drag_before_dict = self._owner.project.to_dict()
             self._drag_grab_offset_sec = self._scale.x_to_time(x) - clip.timeline_start
             return
 
-        # Empty track lane: clear selection & scrub playhead
-        self._owner.select_clip(None)
-        self._drag_mode = "scrub"
-        self._owner.set_playhead(self._scale.x_to_time(x), emit_signal=True)
+        # Empty track lane: scrub immediately, but only deselect on bare click (Safeguard 3).
+        self._press_pos = QPointF(x, y)
+        self._did_exceed_click_slop = False
+        self._drag_mode = "scrub_empty"
+        scrub_t = self._scale.x_to_time(x)
+        if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+            scrub_t = self._scale.snap_time(scrub_t, self._snap_targets(include_playhead=False))
+        self._owner.set_playhead(scrub_t, emit_signal=True)
 
     def mouseMoveEvent(self, event: Any) -> None:
         x = float(event.position().x())
@@ -390,11 +683,30 @@ class _TimelineCanvas(QWidget):
         if project is None:
             return
 
-        if self._drag_mode == "scrub":
-            self._owner.set_playhead(self._scale.x_to_time(x), emit_signal=True)
+        if self._drag_mode is not None and math.hypot(x - self._press_pos.x(), y - self._press_pos.y()) > 3.0:
+            self._did_exceed_click_slop = True
+
+        if self._drag_mode == "move_marker" and self._drag_marker_id is not None:
+            desired = self._scale.x_to_time(x)
+            if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                desired = self._scale.snap_time(
+                    desired,
+                    self._snap_targets(exclude_marker_id=self._drag_marker_id),
+                )
+            if move_marker(project, self._drag_marker_id, desired):
+                self._owner.sync_zoom_and_scroll()
+            return
+
+        if self._drag_mode in ("scrub", "scrub_empty"):
+            scrub_t = self._scale.x_to_time(x)
+            if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                scrub_t = self._scale.snap_time(scrub_t, self._snap_targets(include_playhead=False))
+            self._owner.set_playhead(scrub_t, emit_signal=True)
             return
 
         if self._drag_mode == "move" and self._drag_clip_id is not None:
+            if not self._did_exceed_click_slop:
+                return
             found = find_clip_and_track(project, self._drag_clip_id)
             if found is None:
                 return
@@ -460,6 +772,13 @@ class _TimelineCanvas(QWidget):
             return
 
         # Hover cursor feedback
+        if y <= RULER_HEIGHT_PX and self._hit_test_marker(x, y) is not None:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            return
+        if self._hit_test_clip_diamond(x, y) is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+
         hit = self._hit_test_clip(x, y)
         if hit is not None and hit[2] in ("trim_left", "trim_right"):
             self.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -467,9 +786,28 @@ class _TimelineCanvas(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: Any) -> None:
-        del event
+        x = float(event.position().x())
         if (
-            self._drag_mode in ("move", "trim_left", "trim_right")
+            self._drag_mode == "move"
+            and not self._did_exceed_click_slop
+            and self._drag_clip_id is not None
+            and self._owner.project is not None
+        ):
+            found = find_clip_and_track(self._owner.project, self._drag_clip_id)
+            if found is not None:
+                _track, clip = found
+                kf_t = self._hit_test_clip_keyframe(clip, x)
+                if kf_t is not None:
+                    target_t = kf_t
+                else:
+                    target_t = self._scale.x_to_time(x)
+                    if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                        target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
+                self._owner.set_playhead(target_t, emit_signal=True)
+        elif self._drag_mode == "scrub_empty" and not self._did_exceed_click_slop:
+            self._owner.select_clip(None)
+        elif (
+            self._drag_mode in ("move", "trim_left", "trim_right", "move_marker")
             and self._drag_before_dict is not None
             and self._owner.project is not None
         ):
@@ -479,17 +817,72 @@ class _TimelineCanvas(QWidget):
                     "move": "Move clip",
                     "trim_left": "Trim clip start",
                     "trim_right": "Trim clip end",
+                    "move_marker": "Move marker",
                 }[self._drag_mode]
+                target_sel = (
+                    self._owner.selected_clip_id
+                    if self._drag_mode == "move_marker"
+                    else self._drag_clip_id
+                )
                 self._owner.commit_live_mutation(
                     self._drag_before_dict,
                     after_dict,
-                    self._drag_clip_id,
-                    self._drag_clip_id,
+                    target_sel,
+                    target_sel,
                     desc,
                 )
         self._drag_mode = None
         self._drag_clip_id = None
+        self._drag_marker_id = None
         self._drag_before_dict = None
+        self._did_exceed_click_slop = False
+
+    def mouseDoubleClickEvent(self, event: Any) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            marker = self._hit_test_marker(float(event.position().x()), float(event.position().y()))
+            if marker is not None:
+                self._owner.edit_marker_dialog(marker.id)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event: Any) -> None:
+        x = float(event.position().x())
+        y = float(event.position().y())
+        marker = self._hit_test_marker(x, y)
+        if marker is not None:
+            menu = QMenu(self)
+            edit_act = menu.addAction("Edit Marker...")
+            color_menu = menu.addMenu("Color")
+            color_actions: dict[Any, str] = {}
+            for name, hex_color in MARKER_COLOR_PRESETS:
+                act = color_menu.addAction(name)
+                color_actions[act] = hex_color
+            delete_act = menu.addAction("Delete Marker")
+            chosen = menu.exec(event.globalPos())
+            if chosen is edit_act:
+                self._owner.edit_marker_dialog(marker.id)
+            elif chosen is delete_act:
+                self._owner.delete_marker_by_id(marker.id)
+            elif chosen in color_actions:
+                self._owner.set_marker_color(marker.id, color_actions[chosen])
+            return
+
+        diamond_hit = self._hit_test_clip_diamond(x, y)
+        if diamond_hit is not None:
+            _track, clip, _kf, kf_time = diamond_hit
+            menu = QMenu(self)
+            jump_act = menu.addAction("Jump to Pin")
+            delete_act = menu.addAction("Delete Pin")
+            chosen = menu.exec(event.globalPos())
+            if chosen is jump_act:
+                self._owner.select_clip(clip.id)
+                self._owner.set_playhead(kf_time, emit_signal=True)
+            elif chosen is delete_act:
+                self._owner.delete_clip_keyframe_at_time(clip.id, kf_time)
+            return
+
+        super().contextMenuEvent(event)
 
     def wheelEvent(self, event: Any) -> None:
         delta = event.angleDelta().y()
@@ -500,6 +893,10 @@ class _TimelineCanvas(QWidget):
             factor = 1.15 if delta > 0 else (1.0 / 1.15)
             self._scale.zoom_by(factor, anchor_x_px=float(event.position().x()))
             self._owner.sync_zoom_and_scroll()
+            event.accept()
+            return
+        if self._owner._vscroll.maximum() > 0:
+            self._owner._vscroll.setValue(self._owner._vscroll.value() - int(round(delta / 3.0)))
             event.accept()
             return
         super().wheelEvent(event)
@@ -608,6 +1005,7 @@ class TimelineWidget(QFrame):
     selectionChanged = Signal(object)
     projectMutated = Signal(dict, dict, object, object, str)
     liveRefreshRequested = Signal()
+    statusMessage = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -646,12 +1044,27 @@ class TimelineWidget(QFrame):
         self._delete_btn.clicked.connect(self.delete_selected_clip)
         toolbar.addWidget(self._delete_btn)
 
+        self._add_pin_btn = QPushButton("◆ Add Pin (K)")
+        self._add_pin_btn.setObjectName("pinActionButton")
+        self._add_pin_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._add_pin_btn.setToolTip(
+            "Drop or update an animation pin (Position, Size & Opacity) at playhead (K)"
+        )
+        self._add_pin_btn.clicked.connect(self.add_animation_pin_at_playhead)
+        toolbar.addWidget(self._add_pin_btn)
+
         self._snap_btn = QPushButton("Snap")
         self._snap_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._snap_btn.setCheckable(True)
         self._snap_btn.setChecked(True)
         self._snap_btn.toggled.connect(self._on_snap_toggled)
         toolbar.addWidget(self._snap_btn)
+
+        self._marker_btn = QPushButton("Ruler Marker (M)")
+        self._marker_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._marker_btn.setToolTip("Drop a ruler navigation marker at playhead (M)")
+        self._marker_btn.clicked.connect(lambda: self.add_marker_at_playhead())
+        toolbar.addWidget(self._marker_btn)
 
         toolbar.addStretch(1)
 
@@ -682,13 +1095,21 @@ class TimelineWidget(QFrame):
         layout.addLayout(toolbar)
 
         self._canvas = _TimelineCanvas(self._scale, self)
-        min_h = RULER_HEIGHT_PX + 6 * (TRACK_HEIGHT_PX + TRACK_GAP_PX) + 4
-        self._canvas.setMinimumHeight(min_h)
-        layout.addWidget(self._canvas, 1)
+        self._canvas.setMinimumHeight(180)
+        self._vscroll = QScrollBar(Qt.Orientation.Vertical, self)
+        self._vscroll.valueChanged.connect(self._on_vscroll_changed)
+
+        canvas_row = QHBoxLayout()
+        canvas_row.setContentsMargins(0, 0, 0, 0)
+        canvas_row.setSpacing(2)
+        canvas_row.addWidget(self._canvas, 1)
+        canvas_row.addWidget(self._vscroll)
+        layout.addLayout(canvas_row, 1)
 
         self._hscroll = QScrollBar(Qt.Orientation.Horizontal, self)
         self._hscroll.valueChanged.connect(self._on_scroll_changed)
         layout.addWidget(self._hscroll)
+        self._refresh_pin_button_state()
 
     @property
     def scale(self) -> TimelineScale:
@@ -722,6 +1143,7 @@ class TimelineWidget(QFrame):
             self._selected_clip_id = None
             self.selectionChanged.emit(None)
         self.sync_zoom_and_scroll()
+        self._refresh_pin_button_state()
 
     def set_media_catalog(self, media_catalog: Mapping[str, MediaInfo]) -> None:
         self._media_catalog = media_catalog
@@ -729,6 +1151,7 @@ class TimelineWidget(QFrame):
     def set_playhead(self, seconds: float, *, emit_signal: bool = False) -> None:
         self._playhead_sec = max(0.0, float(seconds))
         self._canvas.update()
+        self._refresh_pin_button_state()
         if emit_signal:
             self.playheadChanged.emit(self._playhead_sec)
 
@@ -737,6 +1160,110 @@ class TimelineWidget(QFrame):
             self._selected_clip_id = clip_id
             self.selectionChanged.emit(clip_id)
         self._canvas.update()
+        self._refresh_pin_button_state()
+
+    def _find_pin_target_clip(self) -> tuple[Track, Clip] | None:
+        """Return the selected active video clip or the topmost visible active video clip."""
+        if self._project is None:
+            return None
+        if self._selected_clip_id is not None:
+            found = find_clip_and_track(self._project, self._selected_clip_id)
+            if found is not None:
+                sel_track, sel_clip = found
+                if (
+                    sel_track.kind is TrackKind.VIDEO
+                    and sel_track.visible
+                    and is_clip_active_at_time(sel_clip, self._playhead_sec, sel_track.clips)
+                ):
+                    return sel_track, sel_clip
+        for track in reversed([t for t in self._project.tracks if t.kind is TrackKind.VIDEO]):
+            if not track.visible:
+                continue
+            for clip in track.clips:
+                if is_clip_active_at_time(clip, self._playhead_sec, track.clips):
+                    return track, clip
+        return None
+
+    def _refresh_pin_button_state(self) -> None:
+        target = self._find_pin_target_clip()
+        self._add_pin_btn.setEnabled(target is not None)
+        if target is None:
+            self._add_pin_btn.setToolTip(
+                "Move playhead over a visible video clip to add an animation pin (K)"
+            )
+        else:
+            track, _clip = target
+            self._add_pin_btn.setToolTip(
+                f"Drop or update an animation pin on {track.name} (Position, Size & Opacity) at playhead (K)"
+            )
+
+    def add_animation_pin_at_playhead(self) -> bool:
+        """Auto-select topmost visible active video clip if needed and pin Pos, Scale, and Opacity."""
+        if self._project is None:
+            return False
+        target = self._find_pin_target_clip()
+        if target is None:
+            self.statusMessage.emit("Move playhead over a visible video clip to add an animation pin")
+            return False
+        track, clip = target
+        before = self._project.to_dict()
+        before_sel = self._selected_clip_id
+        tol = 0.5 / float(max(1, self._project.fps))
+        eval_tf = evaluate_clip_transform(clip, self._playhead_sec)
+        eval_op = evaluate_clip_opacity(clip, self._playhead_sec)
+        upsert_clip_keyframe(
+            clip,
+            self._playhead_sec,
+            eval_tf,
+            opacity=eval_op,
+            tolerance_sec=tol,
+        )
+        after = self._project.to_dict()
+        self.select_clip(clip.id)
+        if after != before:
+            self.commit_live_mutation(
+                before,
+                after,
+                before_sel,
+                clip.id,
+                f"Pin {track.name} animation",
+            )
+        else:
+            self.sync_zoom_and_scroll()
+            self.liveRefreshRequested.emit()
+        tc_str = format_timecode(self._playhead_sec, self._project.fps)
+        self.statusMessage.emit(
+            f"Pinned {track.name} @ {tc_str} — Pos ({int(round(eval_tf.offset_x))}, "
+            f"{int(round(eval_tf.offset_y))}), Scale {eval_tf.scale * 100.0:.0f}%, "
+            f"Opacity {eval_op * 100.0:.0f}%"
+        )
+        return True
+
+    def delete_clip_keyframe_at_time(self, clip_id: str, timeline_time: float) -> bool:
+        """Delete the animation pin near timeline_time on clip_id as an undoable action."""
+        if self._project is None:
+            return False
+        found = find_clip_and_track(self._project, clip_id)
+        if found is None:
+            return False
+        track, clip = found
+        before = self._project.to_dict()
+        before_sel = self._selected_clip_id
+        tol = max(1e-3, 0.5 / float(max(1, self._project.fps)))
+        if not remove_clip_keyframe_at(clip, timeline_time, tolerance_sec=tol):
+            return False
+        after = self._project.to_dict()
+        self.select_clip(clip.id)
+        self.commit_live_mutation(
+            before,
+            after,
+            before_sel,
+            clip.id,
+            f"Delete {track.name} animation pin",
+        )
+        tc_str = format_timecode(timeline_time, self._project.fps)
+        self.statusMessage.emit(f"Deleted pin on {track.name} @ {tc_str}")
+        return True
 
     def lookup_media(self, source_path: str) -> MediaInfo | None:
         info = self._media_catalog.get(source_path)
@@ -825,6 +1352,103 @@ class TimelineWidget(QFrame):
         self.commit_live_mutation(before, after, before_sel, None, "Delete clip")
         return True
 
+    def add_marker_at_playhead(
+        self,
+        label: str = "",
+        color: str = "#f59e0b",
+    ) -> TimelineMarker | None:
+        """Drop a timeline marker pin at the current playhead as an undoable action."""
+        if self._project is None:
+            return None
+        before = self._project.to_dict()
+        marker = add_marker(self._project, self._playhead_sec, label=label, color=color)
+        after = self._project.to_dict()
+        self.commit_live_mutation(
+            before,
+            after,
+            self._selected_clip_id,
+            self._selected_clip_id,
+            "Add marker",
+        )
+        return marker
+
+    def jump_to_adjacent_marker(self, direction: int) -> bool:
+        """Jump playhead to the previous (< 0) or next (> 0) marker pin."""
+        if self._project is None:
+            return False
+        target = find_adjacent_marker(self._project.markers, self._playhead_sec, direction)
+        if target is None:
+            return False
+        self.set_playhead(target.time_sec, emit_signal=True)
+        return True
+
+    def edit_marker_dialog(self, marker_id: str) -> bool:
+        """Open a modal dialog to rename, recolor, or delete a marker pin."""
+        if self._project is None:
+            return False
+        marker = find_marker(self._project, marker_id)
+        if marker is None:
+            return False
+        dlg = _MarkerEditDialog(marker, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        before = self._project.to_dict()
+        if dlg.delete_requested:
+            if not delete_marker(self._project, marker_id):
+                return False
+            desc = "Delete marker"
+        else:
+            if not update_marker(self._project, marker_id, label=dlg.label_text, color=dlg.color_hex):
+                return False
+            desc = "Edit marker"
+        after = self._project.to_dict()
+        if after == before:
+            return False
+        self.commit_live_mutation(
+            before,
+            after,
+            self._selected_clip_id,
+            self._selected_clip_id,
+            desc,
+        )
+        return True
+
+    def set_marker_color(self, marker_id: str, color: str) -> bool:
+        """Update a marker's color as an undoable action."""
+        if self._project is None:
+            return False
+        before = self._project.to_dict()
+        if not update_marker(self._project, marker_id, color=color):
+            return False
+        after = self._project.to_dict()
+        if after == before:
+            return False
+        self.commit_live_mutation(
+            before,
+            after,
+            self._selected_clip_id,
+            self._selected_clip_id,
+            "Recolor marker",
+        )
+        return True
+
+    def delete_marker_by_id(self, marker_id: str) -> bool:
+        """Delete a marker pin by id as an undoable action."""
+        if self._project is None:
+            return False
+        before = self._project.to_dict()
+        if not delete_marker(self._project, marker_id):
+            return False
+        after = self._project.to_dict()
+        self.commit_live_mutation(
+            before,
+            after,
+            self._selected_clip_id,
+            self._selected_clip_id,
+            "Delete marker",
+        )
+        return True
+
     def notify_live_mutation(self) -> None:
         self.sync_zoom_and_scroll()
         self.liveRefreshRequested.emit()
@@ -860,8 +1484,13 @@ class TimelineWidget(QFrame):
             self._zoom_slider.setValue(int(round(self._scale.pixels_per_second)))
 
         duration = self._project.duration if self._project is not None else 0.0
+        max_marker = (
+            max((m.time_sec for m in self._project.markers), default=0.0)
+            if self._project is not None
+            else 0.0
+        )
         vp_w = max(int(self._scale.header_width_px + 100), self._canvas.width())
-        content_w = self._scale.content_width_px(duration, viewport_width_px=vp_w)
+        content_w = self._scale.content_width_px(max(duration, max_marker), viewport_width_px=vp_w)
         track_vp = max(1, int(math.floor(vp_w - self._scale.header_width_px)))
         max_scroll = max(0, content_w - track_vp)
 
@@ -870,6 +1499,21 @@ class TimelineWidget(QFrame):
             self._hscroll.setRange(0, max_scroll)
             self._hscroll.setPageStep(track_vp)
             self._hscroll.setValue(int(round(self._scale.scroll_x_px)))
+
+        num_tracks = max(6, len(self._canvas._visual_tracks()))
+        tracks_content_h = num_tracks * (TRACK_HEIGHT_PX + TRACK_GAP_PX) + 4
+        tracks_vp_h = max(1, self._canvas.height() - RULER_HEIGHT_PX)
+        max_vscroll = max(0, tracks_content_h - tracks_vp_h)
+        clamped_vy = min(self._canvas._scroll_y_px, float(max_vscroll))
+        self._canvas.set_scroll_y(clamped_vy)
+        with QSignalBlocker(self._vscroll):
+            self._vscroll.setRange(0, max_vscroll)
+            self._vscroll.setPageStep(tracks_vp_h)
+            self._vscroll.setSingleStep(24)
+            self._vscroll.setValue(int(round(clamped_vy)))
+            self._vscroll.setVisible(max_vscroll > 0)
+
+        self._refresh_pin_button_state()
         self._canvas.update()
 
     def resizeEvent(self, event: Any) -> None:
@@ -883,6 +1527,9 @@ class TimelineWidget(QFrame):
     def _on_scroll_changed(self, value: int) -> None:
         self._scale.set_scroll_x(float(value))
         self._canvas.update()
+
+    def _on_vscroll_changed(self, value: int) -> None:
+        self._canvas.set_scroll_y(float(value))
 
     def _on_snap_toggled(self, checked: bool) -> None:
         self._snap_enabled = checked

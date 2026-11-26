@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -100,6 +101,93 @@ class Transform:
 
 
 @dataclass
+class TransformKeyframe:
+    """An animation pin for position, scale, and opacity at clip-local time_offset."""
+
+    time_offset: float
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    opacity: float = 1.0
+
+    def __post_init__(self) -> None:
+        self.time_offset = float(self.time_offset)
+        self.offset_x = float(self.offset_x)
+        self.offset_y = float(self.offset_y)
+        self.scale = float(self.scale)
+        self.opacity = float(self.opacity)
+        if self.time_offset < -1e-6:
+            raise ValueError(f"TransformKeyframe.time_offset must be >= 0, got {self.time_offset}")
+        if self.time_offset < 0.0:
+            self.time_offset = 0.0
+        if self.scale <= 0.0:
+            raise ValueError(f"TransformKeyframe.scale must be > 0, got {self.scale}")
+        if self.opacity < -1e-6 or self.opacity > 1.0 + 1e-6:
+            raise ValueError(f"TransformKeyframe.opacity must be in [0.0, 1.0], got {self.opacity}")
+        self.opacity = min(1.0, max(0.0, self.opacity))
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "time_offset": self.time_offset,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+            "scale": self.scale,
+            "opacity": self.opacity,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: dict[str, Any],
+        *,
+        default_opacity: float = 1.0,
+    ) -> TransformKeyframe:
+        raw_opacity = data["opacity"] if "opacity" in data else default_opacity
+        return cls(
+            time_offset=float(data.get("time_offset", 0.0)),
+            offset_x=float(data.get("offset_x", 0.0)),
+            offset_y=float(data.get("offset_y", 0.0)),
+            scale=float(data.get("scale", 1.0)),
+            opacity=float(raw_opacity),
+        )
+
+
+@dataclass
+class TimelineMarker:
+    """A named, colored pin placed on the timeline ruler."""
+
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    time_sec: float = 0.0
+    label: str = ""
+    color: str = "#f59e0b"
+
+    def __post_init__(self) -> None:
+        self.id = str(self.id) if self.id else uuid.uuid4().hex
+        self.time_sec = float(self.time_sec)
+        self.label = str(self.label)
+        self.color = str(self.color) if self.color else "#f59e0b"
+        if self.time_sec < 0.0:
+            raise ValueError(f"TimelineMarker.time_sec must be >= 0, got {self.time_sec}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "time_sec": self.time_sec,
+            "label": self.label,
+            "color": self.color,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TimelineMarker:
+        return cls(
+            id=str(data["id"]) if data.get("id") else uuid.uuid4().hex,
+            time_sec=float(data.get("time_sec", 0.0)),
+            label=str(data.get("label", "")),
+            color=str(data.get("color", "#f59e0b")),
+        )
+
+
+@dataclass
 class Clip:
     """A media clip placed on a timeline track."""
 
@@ -114,6 +202,7 @@ class Clip:
     volume: float = 1.0
     muted: bool = False
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    keyframes: list[TransformKeyframe] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.source_path:
@@ -135,6 +224,17 @@ class Clip:
         if self.volume < 0.0:
             raise ValueError(f"Clip.volume must be >= 0, got {self.volume}")
 
+        for kf in self.keyframes:
+            if kf.time_offset < -1e-6 or kf.time_offset > self.duration + 1e-6:
+                raise ValueError(
+                    f"TransformKeyframe.time_offset {kf.time_offset} outside [0, {self.duration}]"
+                )
+            if kf.time_offset < 0.0:
+                kf.time_offset = 0.0
+            elif kf.time_offset > self.duration:
+                kf.time_offset = self.duration
+        self.keyframes.sort(key=lambda k: k.time_offset)
+
     @property
     def timeline_end(self) -> float:
         return self.timeline_start + self.duration
@@ -152,6 +252,7 @@ class Clip:
             "has_audio": self.has_audio,
             "volume": self.volume,
             "muted": self.muted,
+            "keyframes": [kf.to_dict() for kf in self.keyframes],
         }
 
     @classmethod
@@ -162,19 +263,106 @@ class Clip:
             if isinstance(transform_raw, dict)
             else Transform()
         )
+        clip_opacity = float(data.get("opacity", 1.0))
+        keyframes_raw = data.get("keyframes", [])
         return cls(
             id=str(data["id"]) if "id" in data else uuid.uuid4().hex,
             source_path=str(data["source_path"]),
             timeline_start=float(data.get("timeline_start", 0.0)),
             duration=float(data.get("duration", 1.0)),
             source_in=float(data.get("source_in", 0.0)),
-            opacity=float(data.get("opacity", 1.0)),
+            opacity=clip_opacity,
             blend_mode=BlendMode(data.get("blend_mode", BlendMode.NORMAL.value)),
             transform=transform,
             has_audio=bool(data.get("has_audio", False)),
             volume=float(data.get("volume", 1.0)),
             muted=bool(data.get("muted", False)),
+            keyframes=[
+                TransformKeyframe.from_dict(item, default_opacity=clip_opacity)
+                for item in keyframes_raw
+                if isinstance(item, dict)
+            ],
         )
+
+
+def evaluate_clip_transform(clip: Clip, timeline_time: float) -> Transform:
+    """Evaluate a clip's Transform at timeline_time via piecewise-linear keyframe interpolation."""
+    if not clip.keyframes:
+        return Transform(
+            scale=clip.transform.scale,
+            offset_x=clip.transform.offset_x,
+            offset_y=clip.transform.offset_y,
+        )
+
+    local_t = float(timeline_time) - clip.timeline_start
+    kfs = clip.keyframes
+    if len(kfs) == 1 or local_t <= kfs[0].time_offset:
+        first = kfs[0]
+        return Transform(scale=first.scale, offset_x=first.offset_x, offset_y=first.offset_y)
+    if local_t >= kfs[-1].time_offset:
+        last = kfs[-1]
+        return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
+
+    for idx in range(len(kfs) - 1):
+        k0 = kfs[idx]
+        k1 = kfs[idx + 1]
+        if k0.time_offset <= local_t <= k1.time_offset:
+            dt = k1.time_offset - k0.time_offset
+            if dt <= 1e-9:
+                return Transform(scale=k1.scale, offset_x=k1.offset_x, offset_y=k1.offset_y)
+            alpha = (local_t - k0.time_offset) / dt
+            return Transform(
+                scale=k0.scale + (k1.scale - k0.scale) * alpha,
+                offset_x=k0.offset_x + (k1.offset_x - k0.offset_x) * alpha,
+                offset_y=k0.offset_y + (k1.offset_y - k0.offset_y) * alpha,
+            )
+
+    last = kfs[-1]
+    return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
+
+
+def evaluate_clip_opacity(clip: Clip, timeline_time: float) -> float:
+    """Evaluate a clip's opacity at timeline_time via piecewise-linear keyframe interpolation."""
+    if not clip.keyframes:
+        return float(clip.opacity)
+
+    local_t = float(timeline_time) - clip.timeline_start
+    kfs = clip.keyframes
+    if len(kfs) == 1 or local_t <= kfs[0].time_offset:
+        return min(1.0, max(0.0, float(kfs[0].opacity)))
+    if local_t >= kfs[-1].time_offset:
+        return min(1.0, max(0.0, float(kfs[-1].opacity)))
+
+    for idx in range(len(kfs) - 1):
+        k0 = kfs[idx]
+        k1 = kfs[idx + 1]
+        if k0.time_offset <= local_t <= k1.time_offset:
+            dt = k1.time_offset - k0.time_offset
+            if dt <= 1e-9:
+                return min(1.0, max(0.0, float(k1.opacity)))
+            alpha = (local_t - k0.time_offset) / dt
+            return min(1.0, max(0.0, k0.opacity + (k1.opacity - k0.opacity) * alpha))
+
+    return min(1.0, max(0.0, float(kfs[-1].opacity)))
+
+
+def is_clip_active_at_time(
+    clip: Clip,
+    timeline_time: float,
+    track_clips: Sequence[Clip] | None = None,
+) -> bool:
+    """Return True on [start, end) and at exact end when no contiguous next clip starts there."""
+    t = float(timeline_time)
+    if clip.timeline_start <= t < clip.timeline_end:
+        return True
+    if abs(t - clip.timeline_end) <= 1e-6:
+        if track_clips is not None and any(
+            other.id != clip.id and (other.timeline_start <= t < other.timeline_end)
+            for other in track_clips
+        ):
+            return False
+        return True
+    return False
 
 
 @dataclass
@@ -224,6 +412,7 @@ class Project:
     resolution: ResolutionPreset = ResolutionPreset.HD_720P
     fps: int = 30
     tracks: list[Track] = field(default_factory=list)
+    markers: list[TimelineMarker] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.resolution = ResolutionPreset(self.resolution)
@@ -236,6 +425,7 @@ class Project:
             raise ValueError(f"At most {MAX_VIDEO_TRACKS} video tracks allowed, got {video_count}")
         if audio_count > MAX_AUDIO_TRACKS:
             raise ValueError(f"At most {MAX_AUDIO_TRACKS} audio tracks allowed, got {audio_count}")
+        self.markers.sort(key=lambda m: (m.time_sec, m.id))
 
     @property
     def duration(self) -> float:
@@ -256,6 +446,7 @@ class Project:
             "resolution": self.resolution.value,
             "fps": self.fps,
             "tracks": [track.to_dict() for track in self.tracks],
+            "markers": [marker.to_dict() for marker in self.markers],
         }
 
     @classmethod
@@ -266,11 +457,17 @@ class Project:
                 f"Unsupported project schema_version: {version!r} (expected {SCHEMA_VERSION})"
             )
         tracks_raw = data.get("tracks", [])
+        markers_raw = data.get("markers", [])
         return cls(
             name=str(data.get("name", "Untitled Project")),
             resolution=ResolutionPreset(data.get("resolution", ResolutionPreset.HD_720P.value)),
             fps=int(data.get("fps", 30)),
             tracks=[Track.from_dict(item) for item in tracks_raw],
+            markers=[
+                TimelineMarker.from_dict(item)
+                for item in markers_raw
+                if isinstance(item, dict)
+            ],
         )
 
     def save_json(self, path: str | Path) -> Path:

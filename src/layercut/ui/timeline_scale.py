@@ -5,6 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from layercut.core.models import Project
 
 _RULER_STEPS_SEC = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0)
 
@@ -85,6 +89,32 @@ class TimelineScale:
                 best_dist = dist
                 best_target = candidate
         return best_target if best_target is not None else clamped
+
+    def project_snap_targets(
+        self,
+        project: Project | None,
+        *,
+        playhead_sec: float | None = None,
+        exclude_clip_id: str | None = None,
+        exclude_marker_id: str | None = None,
+    ) -> list[float]:
+        """Collect clip boundaries, marker pins, and optional playhead as snap targets."""
+        targets: list[float] = [0.0]
+        if playhead_sec is not None:
+            targets.append(max(0.0, float(playhead_sec)))
+        if project is None:
+            return targets
+        for track in project.tracks:
+            for clip in track.clips:
+                if exclude_clip_id is not None and clip.id == exclude_clip_id:
+                    continue
+                targets.append(clip.timeline_start)
+                targets.append(clip.timeline_end)
+        for marker in project.markers:
+            if exclude_marker_id is not None and marker.id == exclude_marker_id:
+                continue
+            targets.append(marker.time_sec)
+        return targets
 
     def content_width_px(
         self,

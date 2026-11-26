@@ -19,7 +19,10 @@ from layercut.core.models import (
     Track,
     TrackKind,
     Transform,
+    TransformKeyframe,
 )
+from layercut.preview.compositor import composite_layers_cpu
+from layercut.preview.proxy_decoder import ProxyDecoder
 from layercut.render.exporter import (
     ExportCancelledError,
     ExportProgress,
@@ -331,3 +334,97 @@ def test_export_9x16_vertical_720p_blended_with_pixel_verification(
     # Verify top, center, and bottom regions all match the blended color (zero black bars).
     for y_band in (60, 640, 1220):
         np.testing.assert_allclose(frame_rgb[y_band, 360], expected_rgb, atol=8.0)
+
+
+def test_export_keyframed_move_and_scale_with_screen_blend_matches_preview(
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    base_clip = make_color_clip("kf_base.mp4", "#334466", duration=2.5, width=1280, height=720)
+    top_clip = make_color_clip("kf_top.mp4", "#EE6622", duration=2.0, width=640, height=360)
+
+    # Safeguard 2: non-zero timeline_start=0.5s animating position, scale, AND opacity (0.2 -> 1.0)
+    project = Project(
+        name="Keyframed Screen Blend + Opacity",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(base_clip), timeline_start=0.0, duration=2.5)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(top_clip),
+                        timeline_start=0.5,
+                        duration=2.0,
+                        opacity=0.85,
+                        blend_mode=BlendMode.SCREEN,
+                        keyframes=[
+                            TransformKeyframe(
+                                time_offset=0.0,
+                                offset_x=-240.0,
+                                offset_y=-40.0,
+                                scale=0.25,
+                                opacity=0.2,
+                            ),
+                            TransformKeyframe(
+                                time_offset=2.0,
+                                offset_x=240.0,
+                                offset_y=40.0,
+                                scale=0.55,
+                                opacity=1.0,
+                            ),
+                        ],
+                    )
+                ],
+            ),
+        ],
+    )
+
+    out_mp4 = tmp_path / "export_keyframed_screen.mp4"
+    result = export_project(project, out_mp4, prefer_nvenc=False)
+    assert result.output_path == out_mp4
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+    decoder = ProxyDecoder(max_height=540, use_disk_cache=False)
+    try:
+        # Before V2 starts (t=0.2s), exported frame matches V1 base color only.
+        pre_exp = _decode_midpoint_rgb(out_mp4, 0.2)
+        pre_cpu = composite_layers_cpu(
+            decoder.decode_project_layers(project, 0.2),
+            (1280, 720),
+            render_size=(1280, 720),
+        )[..., :3].astype(np.float32)
+        np.testing.assert_allclose(_center_mean_rgb(pre_exp), _center_mean_rgb(pre_cpu), atol=8.0)
+
+        for t in (0.7, 1.5, 2.3):
+            exp_rgb = _decode_midpoint_rgb(out_mp4, t)
+            layers = decoder.decode_project_layers(project, t)
+            cpu_rgb = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(
+                np.float32
+            )
+
+            # Locate the warmer Screen-blended foreground bounding box in both exported & CPU frames.
+            exp_fg = exp_rgb[..., 0] > (exp_rgb[..., 2] + 10.0) if t > 1.0 else (exp_rgb[..., 0] > exp_rgb[..., 2] - 10.0)
+            cpu_fg = cpu_rgb[..., 0] > (cpu_rgb[..., 2] + 10.0) if t > 1.0 else (cpu_rgb[..., 0] > cpu_rgb[..., 2] - 10.0)
+            assert exp_fg.any() and cpu_fg.any(), f"Missing foreground layer at t={t}"
+
+            ey, ex = np.where(exp_fg)
+            cy, cx = np.where(cpu_fg)
+            assert (ex.min() + ex.max()) * 0.5 == pytest.approx((cx.min() + cx.max()) * 0.5, abs=6.0)
+            assert (ey.min() + ey.max()) * 0.5 == pytest.approx((cy.min() + cy.max()) * 0.5, abs=6.0)
+            assert (ex.max() - ex.min() + 1) == pytest.approx(cx.max() - cx.min() + 1, abs=6.0)
+            assert (ey.max() - ey.min() + 1) == pytest.approx(cy.max() - cy.min() + 1, abs=6.0)
+
+            # Sample inside the foreground box center and background corner to verify blended + opacity parity.
+            mid_y = int(round((cy.min() + cy.max()) * 0.5))
+            mid_x = int(round((cx.min() + cx.max()) * 0.5))
+            np.testing.assert_allclose(exp_rgb[mid_y, mid_x], cpu_rgb[mid_y, mid_x], atol=12.0)
+            np.testing.assert_allclose(exp_rgb[20, 20], cpu_rgb[20, 20], atol=10.0)
+    finally:
+        decoder.close()

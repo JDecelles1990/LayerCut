@@ -13,6 +13,7 @@ from layercut.core.models import (
     Track,
     TrackKind,
     Transform,
+    TransformKeyframe,
 )
 from layercut.render.ffmpeg_builder import FFMPEG_BLEND_MODES, build_export_command, build_filter_complex
 
@@ -206,3 +207,164 @@ def test_9x16_fill_frame_scale_avoids_1px_undershoot() -> None:
     spec = build_filter_complex(project)
     assert "color=c=black:s=1080x1920:r=30:d=2.000000,format=rgba[v_base_0]" in spec.filter_complex
     assert "scale=w=3414:h=6069:force_original_aspect_ratio=decrease" in spec.filter_complex
+
+
+def test_single_keyframe_uses_static_fast_path_with_pin_transform() -> None:
+    project = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="clip.mp4",
+                        timeline_start=0.0,
+                        duration=2.0,
+                        transform=Transform(scale=1.0, offset_x=0.0, offset_y=0.0),
+                        keyframes=[
+                            TransformKeyframe(
+                                time_offset=1.0,
+                                offset_x=120.0,
+                                offset_y=-40.0,
+                                scale=0.5,
+                            )
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    spec = build_filter_complex(project)
+    assert "eval=frame" not in spec.filter_complex
+    assert "scale=w=640:h=360:force_original_aspect_ratio=decrease" in spec.filter_complex
+    assert "x=(W-w)/2+120:y=(H-h)/2-40" in spec.filter_complex
+
+
+def test_multi_keyframe_rgba_first_scale_eval_frame_and_constant_scale_fast_path() -> None:
+    proj_pos_only = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="clip.mp4",
+                        timeline_start=0.0,
+                        duration=2.0,
+                        keyframes=[
+                            TransformKeyframe(time_offset=0.0, offset_x=-200.0, offset_y=0.0, scale=0.5),
+                            TransformKeyframe(time_offset=2.0, offset_x=200.0, offset_y=0.0, scale=0.5),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    spec_pos = build_filter_complex(proj_pos_only)
+    assert "scale=w=640:h=360:force_original_aspect_ratio=decrease" in spec_pos.filter_complex
+    assert "overlay=x='((W-w)/2+(" in spec_pos.filter_complex
+    assert ":eval=frame:format=rgb" in spec_pos.filter_complex
+
+    proj_scale = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="clip.mp4",
+                        timeline_start=0.0,
+                        duration=2.0,
+                        opacity=0.8,
+                        keyframes=[
+                            TransformKeyframe(
+                                time_offset=0.0,
+                                offset_x=-200.0,
+                                offset_y=-50.0,
+                                scale=0.25,
+                                opacity=0.8,
+                            ),
+                            TransformKeyframe(
+                                time_offset=2.0,
+                                offset_x=200.0,
+                                offset_y=50.0,
+                                scale=0.5,
+                                opacity=0.8,
+                            ),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    spec_scale = build_filter_complex(proj_scale)
+    rgba_idx = spec_scale.filter_complex.index("format=rgba,colorchannelmixer=aa=0.800000")
+    scale_idx = spec_scale.filter_complex.index(":eval=frame")
+    assert rgba_idx < scale_idx
+    assert "force_original_aspect_ratio=decrease:eval=frame" in spec_scale.filter_complex
+
+
+def test_dynamic_opacity_2x2_geq_for_normal_and_screen_modes() -> None:
+    proj_norm = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="clip.mp4",
+                        timeline_start=0.5,
+                        duration=2.0,
+                        keyframes=[
+                            TransformKeyframe(time_offset=0.0, scale=0.4, opacity=0.2),
+                            TransformKeyframe(time_offset=2.0, scale=0.6, opacity=1.0),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    fc_norm = build_filter_complex(proj_norm).filter_complex
+    assert "color=c=black:s=2x2:r=30:d=2.000000,setpts=PTS-STARTPTS+0.500000/TB,format=gray,geq=" in fc_norm
+    assert "scale2ref=flags=neighbor" in fc_norm
+    assert "blend=all_mode=multiply" in fc_norm
+
+    proj_screen = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path="base.mp4", timeline_start=0.0, duration=2.5)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path="top.mp4",
+                        timeline_start=0.5,
+                        duration=2.0,
+                        blend_mode=BlendMode.SCREEN,
+                        keyframes=[
+                            TransformKeyframe(time_offset=0.0, scale=0.4, opacity=0.2),
+                            TransformKeyframe(time_offset=2.0, scale=0.6, opacity=1.0),
+                        ],
+                    )
+                ],
+            ),
+        ],
+    )
+    fc_screen = build_filter_complex(proj_screen).filter_complex
+    assert "blend=all_mode=screen" in fc_screen
+    assert "color=c=black:s=2x2:r=30:d=2.500000,setpts=PTS-STARTPTS,format=gray,geq=" in fc_screen
+    assert "scale=w=1280:h=720:flags=neighbor" in fc_screen

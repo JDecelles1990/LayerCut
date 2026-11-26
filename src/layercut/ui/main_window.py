@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QSplitter,
+    QTextEdit,
     QToolButton,
     QWidget,
 )
@@ -105,7 +107,7 @@ class MainWindow(QMainWindow):
         main_splitter.setChildrenCollapsible(False)
         main_splitter.addWidget(top_splitter)
         main_splitter.addWidget(self._timeline)
-        main_splitter.setSizes([500, 330])
+        main_splitter.setSizes([450, 360])
 
         self.setCentralWidget(main_splitter)
         self.statusBar().showMessage("Ready")
@@ -171,6 +173,24 @@ class MainWindow(QMainWindow):
         delete_act.triggered.connect(self._timeline.delete_selected_clip)
         timeline_menu.addAction(delete_act)
 
+        timeline_menu.addSeparator()
+
+        add_anim_pin_act = QAction("Add/Update Animation Pin (K)", self)
+        add_anim_pin_act.triggered.connect(self._timeline.add_animation_pin_at_playhead)
+        timeline_menu.addAction(add_anim_pin_act)
+
+        pin_marker_act = QAction("Add Ruler Marker (M)", self)
+        pin_marker_act.triggered.connect(lambda: self._timeline.add_marker_at_playhead())
+        timeline_menu.addAction(pin_marker_act)
+
+        prev_marker_act = QAction("Previous Ruler Marker ([)", self)
+        prev_marker_act.triggered.connect(lambda: self._timeline.jump_to_adjacent_marker(-1))
+        timeline_menu.addAction(prev_marker_act)
+
+        next_marker_act = QAction("Next Ruler Marker (])", self)
+        next_marker_act.triggered.connect(lambda: self._timeline.jump_to_adjacent_marker(1))
+        timeline_menu.addAction(next_marker_act)
+
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
         for act in (new_act, open_act, save_act):
@@ -191,19 +211,28 @@ class MainWindow(QMainWindow):
 
         self._preview_panel.playheadChanged.connect(self._on_preview_playhead_changed)
         self._preview_panel.presetChanged.connect(self._on_preset_changed)
+        self._preview_panel.clipSelected.connect(self._on_preview_clip_selected)
+        self._preview_panel.liveTransformChanged.connect(self._on_preview_live_transform_changed)
+        self._preview_panel.transformDragCommitted.connect(self._on_timeline_project_mutated)
 
         self._timeline.playheadChanged.connect(self._on_timeline_playhead_changed)
         self._timeline.selectionChanged.connect(self._on_selection_changed)
         self._timeline.projectMutated.connect(self._on_timeline_project_mutated)
         self._timeline.liveRefreshRequested.connect(self._on_live_refresh)
+        self._timeline.statusMessage.connect(self.statusBar().showMessage)
 
         self._inspector.clipEdited.connect(self._on_inspector_clip_edited)
+        self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
+        self._inspector.statusMessage.connect(self.statusBar().showMessage)
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if (
             event.type() == QEvent.Type.KeyPress
             and self.isActiveWindow()
-            and not isinstance(QApplication.focusWidget(), (QAbstractSpinBox, QLineEdit))
+            and not isinstance(
+                QApplication.focusWidget(),
+                (QAbstractSpinBox, QLineEdit, QTextEdit, QPlainTextEdit),
+            )
         ):
             key = event.key()  # type: ignore[attr-defined]
             mods = event.modifiers()  # type: ignore[attr-defined]
@@ -220,6 +249,18 @@ class MainWindow(QMainWindow):
                 if key == Qt.Key.Key_S:
                     self._timeline.split_selected_at_playhead()
                     return True
+                if key == Qt.Key.Key_K:
+                    self._timeline.add_animation_pin_at_playhead()
+                    return True
+                if key == Qt.Key.Key_M:
+                    self._timeline.add_marker_at_playhead()
+                    return True
+                if key == Qt.Key.Key_BracketLeft:
+                    self._timeline.jump_to_adjacent_marker(-1)
+                    return True
+                if key == Qt.Key.Key_BracketRight:
+                    self._timeline.jump_to_adjacent_marker(1)
+                    return True
                 if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
                     self._timeline.delete_selected_clip()
                     return True
@@ -234,6 +275,7 @@ class MainWindow(QMainWindow):
         self._timeline.set_project(self._project, catalog)
         self._timeline.select_clip(select_clip_id)
         self._preview_panel.set_project(self._project, catalog)
+        self._preview_panel.set_selected_clip(self._timeline.selected_clip_id)
         self._refresh_inspector()
         self._update_window_title()
 
@@ -242,17 +284,18 @@ class MainWindow(QMainWindow):
         self._sync_all_views(select_clip_id=selected_clip_id)
 
     def _refresh_inspector(self) -> None:
+        playhead_sec = self._preview_panel.playhead_seconds
         sel = self._timeline.selected_clip_id
         if sel is None:
-            self._inspector.set_clip(self._project, None, None)
+            self._inspector.set_clip(self._project, None, None, playhead_sec=playhead_sec)
             return
         found = find_clip_and_track(self._project, sel)
         if found is None:
-            self._inspector.set_clip(self._project, None, None)
+            self._inspector.set_clip(self._project, None, None, playhead_sec=playhead_sec)
             return
         track, clip = found
         info = self._media_bin.lookup(clip.source_path)
-        self._inspector.set_clip(self._project, track, clip, info)
+        self._inspector.set_clip(self._project, track, clip, info, playhead_sec=playhead_sec)
 
     def _on_media_catalog_updated(self) -> None:
         catalog = self._media_bin.media_catalog
@@ -263,14 +306,34 @@ class MainWindow(QMainWindow):
 
     def _on_preview_playhead_changed(self, seconds: float) -> None:
         self._timeline.set_playhead(seconds, emit_signal=False)
+        self._inspector.set_playhead(seconds)
 
     def _on_timeline_playhead_changed(self, seconds: float) -> None:
         self._preview_panel.pause()
         self._preview_panel.set_playhead(seconds, emit_signal=False)
+        self._inspector.set_playhead(seconds)
+
+    def _on_inspector_playhead_jump(self, seconds: float) -> None:
+        self._preview_panel.pause()
+        self._timeline.set_playhead(seconds, emit_signal=False)
+        self._preview_panel.set_playhead(seconds, emit_signal=False)
+        self._inspector.set_playhead(seconds)
 
     def _on_selection_changed(self, clip_id: object) -> None:
-        del clip_id
+        sel = clip_id if isinstance(clip_id, str) else None
+        self._preview_panel.set_selected_clip(sel)
         self._refresh_inspector()
+
+    def _on_preview_clip_selected(self, clip_id: object) -> None:
+        sel = clip_id if isinstance(clip_id, str) else None
+        self._timeline.select_clip(sel)
+        self._preview_panel.set_selected_clip(self._timeline.selected_clip_id)
+
+    def _on_preview_live_transform_changed(self) -> None:
+        self._refresh_inspector()
+        self._timeline._canvas.update()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
 
     def _on_live_refresh(self) -> None:
         self._refresh_inspector()
@@ -296,6 +359,7 @@ class MainWindow(QMainWindow):
         )
         self._undo_stack.push(cmd)
         self._refresh_inspector()
+        self._timeline._canvas.update()
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
@@ -319,6 +383,7 @@ class MainWindow(QMainWindow):
         )
         self._undo_stack.push(cmd)
         self._timeline.sync_zoom_and_scroll()
+        self._preview_panel.overlay.update()
         self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
@@ -354,6 +419,7 @@ class MainWindow(QMainWindow):
         self._media_bin.clear_media()
         self._preview_panel.set_playhead(0.0, emit_signal=False)
         self._timeline.set_playhead(0.0, emit_signal=False)
+        self._inspector.set_playhead(0.0)
         self._sync_all_views(select_clip_id=None)
         self.statusBar().showMessage("Created new project")
 
@@ -385,6 +451,7 @@ class MainWindow(QMainWindow):
 
         self._preview_panel.set_playhead(0.0, emit_signal=False)
         self._timeline.set_playhead(0.0, emit_signal=False)
+        self._inspector.set_playhead(0.0)
         self._sync_all_views(select_clip_id=None)
         self.statusBar().showMessage(f"Opened {target.name}")
 
@@ -412,6 +479,7 @@ class MainWindow(QMainWindow):
         )
         self._preview_panel.set_playhead(0.0, emit_signal=False)
         self._timeline.set_playhead(0.0, emit_signal=False)
+        self._inspector.set_playhead(0.0)
         self._sync_all_views(select_clip_id=first_top_clip)
         self.statusBar().showMessage("Loaded 2-layer Screen Blend demo project")
 
