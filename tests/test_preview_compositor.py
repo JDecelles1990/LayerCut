@@ -1,0 +1,595 @@
+"""Unit tests for BlendMode/Transform preview compositor, PyAV proxy decode, and GLSL parity."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat
+from PySide6.QtWidgets import QApplication
+
+from layercut.core.media_probe import probe_media
+from layercut.core.models import BlendMode, Clip, Project, ResolutionPreset, Track, TrackKind, Transform
+from layercut.paths import find_ffmpeg, subprocess_creationflags
+from layercut.preview.compositor import (
+    BLEND_MODE_GLSL_IDS,
+    LayerFrame,
+    blend_rgb_numpy,
+    composite_layers_cpu,
+    compute_preview_render_size,
+)
+from layercut.preview.gl_preview import GLCompositorRenderer, opengl_33_surface_format
+from layercut.preview.proxy_decoder import ProxyDecoder, compute_proxy_dimensions
+from layercut.render.exporter import export_project
+
+
+def _solid_rgba(w: int, h: int, rgba: tuple[int, int, int, int]) -> np.ndarray:
+    arr = np.empty((h, w, 4), dtype=np.uint8)
+    arr[..., 0] = rgba[0]
+    arr[..., 1] = rgba[1]
+    arr[..., 2] = rgba[2]
+    arr[..., 3] = rgba[3]
+    return arr
+
+
+def _asymmetric_quadrant_rgba(w: int = 120, h: int = 80) -> np.ndarray:
+    """Create a 4-quadrant asymmetric image: TL=Red, TR=Green, BL=Blue, BR=Yellow."""
+    arr = np.empty((h, w, 4), dtype=np.uint8)
+    hy, hx = h // 2, w // 2
+    arr[:hy, :hx] = [220, 40, 40, 255]
+    arr[:hy, hx:] = [40, 220, 60, 255]
+    arr[hy:, :hx] = [40, 80, 230, 255]
+    arr[hy:, hx:] = [230, 220, 40, 255]
+    return arr
+
+
+def test_blend_mode_glsl_ids_cover_all_enum_members() -> None:
+    assert set(BLEND_MODE_GLSL_IDS.keys()) == set(BlendMode)
+    assert len(set(BLEND_MODE_GLSL_IDS.values())) == len(BlendMode)
+
+
+@pytest.mark.parametrize("mode", list(BlendMode))
+def test_cpu_compositor_matches_all_eight_blend_formulas(mode: BlendMode) -> None:
+    base_rgb = (200, 100, 60)
+    top_rgb = (60, 180, 210)
+    opacity = 0.7
+
+    base = _solid_rgba(32, 32, (*base_rgb, 255))
+    top = _solid_rgba(32, 32, (*top_rgb, 255))
+
+    out = composite_layers_cpu(
+        [
+            LayerFrame(rgba=base, blend_mode=BlendMode.NORMAL, opacity=1.0),
+            LayerFrame(rgba=top, blend_mode=mode, opacity=opacity),
+        ],
+        canvas_size=(1280, 720),
+        render_size=(32, 32),
+    )
+
+    b = np.array(base_rgb, dtype=np.float32) / 255.0
+    t = np.array(top_rgb, dtype=np.float32) / 255.0
+    blended = np.clip(blend_rgb_numpy(b, t, mode), 0.0, 1.0)
+    expected = ((1.0 - opacity) * b + opacity * blended) * 255.0
+    np.testing.assert_allclose(out[16, 16, :3], expected, atol=1.5)
+    assert out[16, 16, 3] == 255
+
+
+def test_cpu_compositor_aspect_fit_and_downward_offset_y() -> None:
+    # 100x200 portrait layer at scale=1.0 on 1280x720 canvas fits height=720 -> width=360.
+    portrait = _solid_rgba(100, 200, (255, 255, 255, 255))
+    out_fit = composite_layers_cpu(
+        [LayerFrame(rgba=portrait, transform=Transform(scale=1.0, offset_x=0.0, offset_y=0.0))],
+        canvas_size=(1280, 720),
+        render_size=(640, 360),
+    )
+    # Center is white, left/right letterbox margins are black.
+    assert out_fit[180, 320, :3].tolist() == [255, 255, 255]
+    assert out_fit[180, 50, :3].tolist() == [0, 0, 0]
+    assert out_fit[180, 590, :3].tolist() == [0, 0, 0]
+
+    # Positive offset_y moves downward (+Y down) and positive offset_x moves right.
+    square = _solid_rgba(100, 100, (0, 200, 255, 255))
+    out_shifted = composite_layers_cpu(
+        [
+            LayerFrame(
+                rgba=square,
+                transform=Transform(scale=0.25, offset_x=150.0, offset_y=120.0),
+            )
+        ],
+        canvas_size=(1280, 720),
+        render_size=(1280, 720),
+    )
+    # Canvas center (x=640, y=360) should be black; shifted center (x=790, y=480) is cyan.
+    assert out_shifted[360, 640, :3].tolist() == [0, 0, 0]
+    assert out_shifted[480, 790, :3].tolist() == [0, 200, 255]
+    # Opposite upward offset (y=240) must remain black.
+    assert out_shifted[240, 790, :3].tolist() == [0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("blend_mode", "opacity"),
+    [
+        (BlendMode.NORMAL, 1.0),
+        (BlendMode.SCREEN, 0.8),
+        (BlendMode.OVERLAY, 0.75),
+    ],
+)
+def test_glsl_330_fbo_matches_cpu_compositor_with_asymmetric_quadrants_and_offset_y(
+    blend_mode: BlendMode,
+    opacity: float,
+) -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        base_layer = LayerFrame(
+            rgba=_solid_rgba(320, 180, (90, 110, 140, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+        )
+        top_layer = LayerFrame(
+            rgba=_asymmetric_quadrant_rgba(160, 120),
+            blend_mode=blend_mode,
+            opacity=opacity,
+            transform=Transform(scale=0.5, offset_x=60.0, offset_y=50.0),
+        )
+        layers = [base_layer, top_layer]
+        canvas_size = (1280, 720)
+        render_size = (960, 540)
+
+        fbo = renderer.render_to_fbo(layers, canvas_size, render_size=render_size)
+        assert fbo is not None
+        gl_rgba = renderer.readback_rgba(fbo)
+        cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=render_size)
+
+        assert gl_rgba.shape == cpu_rgba.shape == (540, 960, 4)
+
+        # In 960x540 (0.75x of 1280x720), top layer (160x120 aspect 4:3, scale=0.5 -> height 270*0.75?
+        # Wait: target_h = 720*0.5 = 360 -> 480x360 on 1280x720 -> center=(640+60, 360+50)=(700, 410).
+        # Scaled to 960x540 (x0.75): center=(525, 307.5), half-size=(180, 135).
+        # Sample safely inside each of the 4 quadrants:
+        quadrant_points = {
+            "TL": (240, 435),
+            "TR": (240, 615),
+            "BL": (375, 435),
+            "BR": (375, 615),
+        }
+        for name, (py, px) in quadrant_points.items():
+            np.testing.assert_allclose(
+                gl_rgba[py, px, :3].astype(np.float32),
+                cpu_rgba[py, px, :3].astype(np.float32),
+                atol=3.0,
+                err_msg=f"Mismatch in quadrant {name} for {blend_mode.value}",
+            )
+
+        # Explicitly verify quadrant color asymmetry (TL red-dominant, TR green-dominant, BL blue-dominant)
+        # and confirm upward mirrored spot above center is purely the base color.
+        assert gl_rgba[240, 435, 0] > gl_rgba[240, 435, 1] and gl_rgba[240, 435, 0] > gl_rgba[240, 435, 2]
+        assert gl_rgba[240, 615, 1] > gl_rgba[240, 615, 0] and gl_rgba[240, 615, 1] > gl_rgba[240, 615, 2]
+        assert gl_rgba[375, 435, 2] > gl_rgba[375, 435, 0] and gl_rgba[375, 435, 2] > gl_rgba[375, 435, 1]
+        np.testing.assert_allclose(gl_rgba[100, 525, :3], [90, 110, 140], atol=2)
+
+        # Confirm overall image parity across all pixels (excluding 1px bilinear boundary rounding).
+        mean_abs_err = float(
+            np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+        )
+        assert mean_abs_err < 1.5
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+def test_glsl_330_all_eight_blend_modes_match_cpu_and_produce_distinct_outputs() -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        base_layer = LayerFrame(
+            rgba=_solid_rgba(64, 64, (180, 90, 60, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+        )
+        canvas_size = (128, 128)
+        render_size = (64, 64)
+        gl_outputs: dict[BlendMode, np.ndarray] = {}
+
+        for mode in BlendMode:
+            top_layer = LayerFrame(
+                rgba=_solid_rgba(64, 64, (60, 160, 210, 255)),
+                blend_mode=mode,
+                opacity=0.8,
+            )
+            fbo = renderer.render_to_fbo(
+                [base_layer, top_layer],
+                canvas_size,
+                render_size=render_size,
+            )
+            assert fbo is not None
+            gl_rgba = renderer.readback_rgba(fbo)
+            cpu_rgba = composite_layers_cpu(
+                [base_layer, top_layer],
+                canvas_size,
+                render_size=render_size,
+            )
+            np.testing.assert_allclose(
+                gl_rgba[32, 32, :3].astype(np.float32),
+                cpu_rgba[32, 32, :3].astype(np.float32),
+                atol=2.0,
+                err_msg=f"GLSL vs CPU mismatch for BlendMode.{mode.name}",
+            )
+            gl_outputs[mode] = gl_rgba[32, 32, :3].astype(np.int32)
+
+        distinct_modes = [
+            BlendMode.NORMAL,
+            BlendMode.MULTIPLY,
+            BlendMode.SCREEN,
+            BlendMode.OVERLAY,
+            BlendMode.ADD,
+            BlendMode.DIFFERENCE,
+        ]
+        for i, mode_a in enumerate(distinct_modes):
+            for mode_b in distinct_modes[i + 1 :]:
+                max_diff = int(np.abs(gl_outputs[mode_a] - gl_outputs[mode_b]).max())
+                assert max_diff >= 10, (
+                    f"Expected distinct GLSL outputs for {mode_a.value} vs {mode_b.value}, "
+                    f"got {gl_outputs[mode_a].tolist()} vs {gl_outputs[mode_b].tolist()}"
+                )
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+def test_proxy_decoder_video_and_still_image_540p_rgba(
+    make_color_clip,
+    make_png_image,
+    tmp_path,
+) -> None:
+    mp4_path = make_color_clip("hd_clip.mp4", "#CC4422", duration=1.5, width=1280, height=720)
+    png_path = make_png_image("still_hd.png", "#22CC88", width=1920, height=1080)
+
+    decoder = ProxyDecoder(max_height=540, use_disk_cache=True, proxy_cache_dir=tmp_path / "proxies")
+    try:
+        vid_rgba = decoder.decode_frame(mp4_path, 0.5, is_image=False)
+        assert vid_rgba is not None
+        assert vid_rgba.shape == (540, 960, 4)
+        assert vid_rgba.dtype == np.uint8
+        assert vid_rgba[270, 480, 0] > 180
+
+        still_rgba = decoder.decode_frame(png_path, 0.0, is_image=True)
+        assert still_rgba is not None
+        assert still_rgba.shape == (540, 960, 4)
+        assert still_rgba[270, 480, 1] > 180
+
+        project = Project(
+            resolution=ResolutionPreset.HD_720P,
+            fps=30,
+            tracks=[
+                Track(
+                    name="V1",
+                    kind=TrackKind.VIDEO,
+                    visible=True,
+                    clips=[Clip(source_path=str(mp4_path), timeline_start=0.0, duration=1.5)],
+                ),
+                Track(
+                    name="V2",
+                    kind=TrackKind.VIDEO,
+                    visible=False,
+                    clips=[Clip(source_path=str(png_path), timeline_start=0.0, duration=1.5)],
+                ),
+            ],
+        )
+        layers = decoder.decode_project_layers(project, 0.5)
+        assert len(layers) == 1
+    finally:
+        decoder.close()
+
+
+def test_dynamic_preview_render_size_and_proxy_portrait_dimensions() -> None:
+    assert compute_preview_render_size((1280, 720)) == (960, 540)
+    assert compute_preview_render_size((1920, 1080)) == (960, 540)
+    assert compute_preview_render_size((720, 1280)) == (540, 960)
+    assert compute_preview_render_size((1080, 1920)) == (540, 960)
+
+    assert compute_proxy_dimensions(1920, 1080, 540) == (960, 540)
+    assert compute_proxy_dimensions(1080, 1920, 540) == (540, 960)
+
+
+@pytest.mark.parametrize(
+    ("blend_mode", "opacity"),
+    [
+        (BlendMode.NORMAL, 1.0),
+        (BlendMode.SCREEN, 0.8),
+        (BlendMode.OVERLAY, 0.75),
+    ],
+)
+def test_glsl_330_9x16_vertical_parity_with_asymmetric_quadrants_and_offset_y(
+    blend_mode: BlendMode,
+    opacity: float,
+) -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        base_layer = LayerFrame(
+            rgba=_solid_rgba(180, 320, (90, 110, 140, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+        )
+        top_layer = LayerFrame(
+            rgba=_asymmetric_quadrant_rgba(160, 120),
+            blend_mode=blend_mode,
+            opacity=opacity,
+            transform=Transform(scale=0.5, offset_x=40.0, offset_y=80.0),
+        )
+        layers = [base_layer, top_layer]
+        canvas_size = (720, 1280)
+        render_size = compute_preview_render_size(canvas_size)
+        assert render_size == (540, 960)
+
+        fbo = renderer.render_to_fbo(layers, canvas_size, render_size=render_size)
+        assert fbo is not None
+        gl_rgba = renderer.readback_rgba(fbo)
+        cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=render_size)
+        assert gl_rgba.shape == cpu_rgba.shape == (960, 540, 4)
+
+        quadrant_points = {
+            "TL": (490, 230),
+            "TR": (490, 370),
+            "BL": (590, 230),
+            "BR": (590, 370),
+        }
+        for name, (py, px) in quadrant_points.items():
+            np.testing.assert_allclose(
+                gl_rgba[py, px, :3].astype(np.float32),
+                cpu_rgba[py, px, :3].astype(np.float32),
+                atol=3.0,
+                err_msg=f"9:16 mismatch in quadrant {name} for {blend_mode.value}",
+            )
+
+        assert gl_rgba[490, 230, 0] > gl_rgba[490, 230, 1] and gl_rgba[490, 230, 0] > gl_rgba[490, 230, 2]
+        assert gl_rgba[490, 370, 1] > gl_rgba[490, 370, 0] and gl_rgba[490, 370, 1] > gl_rgba[490, 370, 2]
+        assert gl_rgba[590, 230, 2] > gl_rgba[590, 230, 0] and gl_rgba[590, 230, 2] > gl_rgba[590, 230, 1]
+        np.testing.assert_allclose(gl_rgba[300, 300, :3], [90, 110, 140], atol=2)
+
+        mean_abs_err = float(
+            np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+        )
+        assert mean_abs_err < 1.5
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+def test_glsl_330_runtime_fbo_resize_between_16x9_and_9x16() -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        layers = [
+            LayerFrame(
+                rgba=_asymmetric_quadrant_rgba(160, 120),
+                blend_mode=BlendMode.NORMAL,
+                opacity=1.0,
+            )
+        ]
+
+        for canvas_size, expected_shape in (
+            ((1280, 720), (540, 960, 4)),
+            ((720, 1280), (960, 540, 4)),
+            ((1280, 720), (540, 960, 4)),
+        ):
+            render_size = compute_preview_render_size(canvas_size)
+            fbo = renderer.render_to_fbo(layers, canvas_size, render_size=render_size)
+            assert fbo is not None
+            gl_rgba = renderer.readback_rgba(fbo)
+            cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=render_size)
+            assert gl_rgba.shape == cpu_rgba.shape == expected_shape
+            mean_abs_err = float(
+                np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+            )
+            assert mean_abs_err < 1.5
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()
+
+
+@pytest.mark.parametrize("display_rot_deg", [-90, 90])
+def test_rotated_phone_clip_displaymatrix_probe_and_proxy_decoder_match_ffmpeg_export(
+    display_rot_deg: int,
+    tmp_path: Path,
+) -> None:
+    ffmpeg = find_ffmpeg()
+    src_mp4 = tmp_path / f"raw_{display_rot_deg}.mp4"
+    rot_mp4 = tmp_path / f"phone_{display_rot_deg}.mp4"
+
+    # Generate an asymmetric 4-quadrant 320x180 video, then tag it with displaymatrix rotation.
+    subprocess.run(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=320x180:r=30:d=0.6,"
+            "drawbox=x=0:y=0:w=160:h=90:color=red@1:t=fill,"
+            "drawbox=x=160:y=0:w=160:h=90:color=green@1:t=fill,"
+            "drawbox=x=0:y=90:w=160:h=90:color=blue@1:t=fill,"
+            "drawbox=x=160:y=90:w=160:h=90:color=yellow@1:t=fill",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        creationflags=subprocess_creationflags(),
+    )
+    subprocess.run(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-display_rotation:v:0",
+            str(display_rot_deg),
+            "-i",
+            str(src_mp4),
+            "-c",
+            "copy",
+            str(rot_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        creationflags=subprocess_creationflags(),
+    )
+
+    info = probe_media(rot_mp4)
+    assert info.width == 180
+    assert info.height == 320
+    assert info.rotation == (display_rot_deg % 360)
+
+    # Export on a 720x1280 9:16 portrait canvas and compare ProxyDecoder + CPU compositor vs export.
+    project = Project(
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(rot_mp4), timeline_start=0.0, duration=0.5)],
+            )
+        ],
+    )
+    exported_mp4 = tmp_path / f"exported_{display_rot_deg}.mp4"
+    export_project(project, exported_mp4, prefer_nvenc=False)
+
+    exp_info = probe_media(exported_mp4)
+    assert (exp_info.width, exp_info.height) == (720, 1280)
+
+    import av
+
+    with av.open(str(exported_mp4)) as container:
+        exp_frame = next(container.decode(container.streams.video[0]))
+        exp_rgb = exp_frame.to_ndarray(format="rgb24").astype(np.float32)
+
+    decoder = ProxyDecoder(max_height=540, use_disk_cache=False)
+    try:
+        # Both standalone decode_frame and catalog-aware decode_project_layers must output upright (H=320, W=180).
+        decoded_rgba = decoder.decode_frame(rot_mp4, 0.25, is_image=False)
+        assert decoded_rgba is not None
+        assert decoded_rgba.shape == (320, 180, 4)
+
+        layers = decoder.decode_project_layers(
+            project,
+            0.25,
+            media_catalog={str(rot_mp4): info},
+        )
+        assert len(layers) == 1
+        assert layers[0].rgba.shape == (320, 180, 4)
+
+        preview_full = composite_layers_cpu(layers, (720, 1280), render_size=(720, 1280))[..., :3].astype(
+            np.float32
+        )
+    finally:
+        decoder.close()
+
+    # Sample the 4 quadrants of the upright 720x1280 frame and ensure preview & FFmpeg export agree.
+    for py, px in ((320, 180), (320, 540), (960, 180), (960, 540)):
+        np.testing.assert_allclose(preview_full[py, px], exp_rgb[py, px], atol=12.0)
+
+    # Specifically confirm -90 vs +90 rotated quadrants are distinct and properly oriented.
+    if display_rot_deg == -90:
+        # Blue top-left, Red top-right, Yellow bottom-left, Green (0,128,0) bottom-right
+        assert preview_full[320, 180, 2] > 180 and preview_full[320, 540, 0] > 180
+        assert preview_full[960, 540, 1] > 100 and preview_full[960, 540, 0] < 30
+    else:
+        # Green (0,128,0) top-left, Yellow top-right, Red bottom-left, Blue bottom-right
+        assert preview_full[320, 180, 1] > 100 and preview_full[320, 180, 0] < 30
+        assert preview_full[960, 180, 0] > 180

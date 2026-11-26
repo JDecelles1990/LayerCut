@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "name": "LayerCut Demo (Screen Blend)",
+  "resolution": "720p",
+  "fps": 30,
+  "tracks": [
+    {
+      "id": "6d9e7630cda74ccba357dfc11c746d16",
+      "name": "V1",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": [
+        {
+          "id": "a31f877245d04d13bf666cac9534c36a",
+          "source_path": "C:\\Users\\Jo\\AppData\\Local\\Temp\\layercut_demo_4fugcpum\\demo_base.mp4",
+          "timeline_start": 0.0,
+          "duration": 3.0,
+          "source_in": 0.0,
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "transform": {
+            "scale": 1.0,
+            "offset_x": 0.0,
+            "offset_y": 0.0
+          },
+          "has_audio": true,
+          "volume": 0.8,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "id": "ce7cbc225d414aa8817c222cc24d9a6c",
+      "name": "V2",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": [
+        {
+          "id": "4b5464e0950344d1980e4602d369212c",
+          "source_path": "C:\\Users\\Jo\\AppData\\Local\\Temp\\layercut_demo_4fugcpum\\demo_overlay.mp4",
+          "timeline_start": 0.0,
+          "duration": 3.0,
+          "source_in": 0.0,
+          "opacity": 0.75,
+          "blend_mode": "screen",
+          "transform": {
+            "scale": 0.85,
+            "offset_x": 0.0,
+            "offset_y": 0.0
+          },
+          "has_audio": true,
+          "volume": 0.5,
+          "muted": false
+        }
+      ]
+    },
+    {
+      "id": "dbe76e42eece4d53aa88c53ede2b37e8",
+      "name": "V3",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "41d3f1d094ae415b94b679ce3eb10756",
+      "name": "V4",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "82c57ba4a24f45b3823ec1ae42e501de",
+      "name": "A1",
+      "kind": "audio",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "e5378cece7b54a20bad63f29ca6cd14f",
+      "name": "A2",
+      "kind": "audio",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    }
+  ]
+}

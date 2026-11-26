@@ -1,0 +1,333 @@
+"""End-to-end integration tests with real FFmpeg synthesis, export, ffprobe, and PyAV frame checks."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+import av
+import numpy as np
+import pytest
+
+from layercut.core.editing import compute_fill_frame_scale
+from layercut.core.media_probe import probe_media
+from layercut.core.models import (
+    BlendMode,
+    Clip,
+    Project,
+    ResolutionPreset,
+    Track,
+    TrackKind,
+    Transform,
+)
+from layercut.render.exporter import (
+    ExportCancelledError,
+    ExportProgress,
+    export_project,
+)
+
+
+def _decode_midpoint_rgb(video_path: Path, target_time_sec: float = 1.0) -> np.ndarray:
+    """Decode the frame closest to target_time_sec as an HxWx3 float32 RGB array."""
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        time_base = float(stream.time_base) if stream.time_base else (1.0 / 30.0)
+        best_frame: np.ndarray | None = None
+        best_diff = float("inf")
+        for frame in container.decode(stream):
+            pts_sec = (frame.pts * time_base) if frame.pts is not None else 0.0
+            diff = abs(pts_sec - target_time_sec)
+            if diff < best_diff:
+                best_diff = diff
+                best_frame = frame.to_ndarray(format="rgb24").astype(np.float32)
+            if pts_sec > target_time_sec + 0.1 and best_frame is not None:
+                break
+    assert best_frame is not None, f"Could not decode any video frame from {video_path}"
+    return best_frame
+
+
+def _center_mean_rgb(rgb_frame: np.ndarray) -> np.ndarray:
+    """Average the central 50% crop to avoid edge artifacts."""
+    h, w, _ = rgb_frame.shape
+    crop = rgb_frame[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
+    return crop.mean(axis=(0, 1))
+
+
+def test_media_probe_video_and_image(make_testsrc_clip, make_png_image) -> None:
+    clip_path = make_testsrc_clip("probe_test.mp4", duration=1.5, width=640, height=360, fps=30)
+    info = probe_media(clip_path)
+    assert info.has_video is True
+    assert info.has_audio is True
+    assert info.is_image is False
+    assert info.width == 640
+    assert info.height == 360
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert info.duration == pytest.approx(1.5, abs=0.15)
+
+    png_path = make_png_image("probe_still.png", width=320, height=180)
+    png_info = probe_media(png_path)
+    assert png_info.has_video is True
+    assert png_info.has_audio is False
+    assert png_info.is_image is True
+    assert png_info.width == 320
+    assert png_info.height == 180
+
+
+def test_export_screen_blend_720p_with_pixel_verification(make_color_clip, tmp_path: Path) -> None:
+    base_clip = make_color_clip("base_orange.mp4", "#CC6633", duration=2.0, freq_hz=440)
+    top_clip = make_color_clip("top_blue.mp4", "#3399CC", duration=2.0, freq_hz=660)
+
+    project = Project(
+        name="Screen Blend Export",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(base_clip),
+                        timeline_start=0.0,
+                        duration=2.0,
+                        has_audio=True,
+                    )
+                ],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(top_clip),
+                        timeline_start=0.0,
+                        duration=2.0,
+                        opacity=0.7,
+                        blend_mode=BlendMode.SCREEN,
+                        has_audio=True,
+                    )
+                ],
+            ),
+        ],
+    )
+
+    progress_events: list[ExportProgress] = []
+    out_mp4 = tmp_path / "export_screen.mp4"
+    result = export_project(
+        project,
+        out_mp4,
+        on_progress=progress_events.append,
+        prefer_nvenc=False,
+    )
+
+    assert result.output_path == out_mp4
+    assert out_mp4.is_file()
+    assert out_mp4.stat().st_size > 0
+    assert progress_events and progress_events[-1].fraction == pytest.approx(1.0)
+
+    info = probe_media(out_mp4)
+    assert info.width == 1280
+    assert info.height == 720
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert info.duration == pytest.approx(2.0, abs=0.15)
+    assert info.has_audio is True
+
+    base_rgb = _center_mean_rgb(_decode_midpoint_rgb(base_clip, 1.0)) / 255.0
+    top_rgb = _center_mean_rgb(_decode_midpoint_rgb(top_clip, 1.0)) / 255.0
+    screen_rgb = 1.0 - (1.0 - base_rgb) * (1.0 - top_rgb)
+    expected_rgb = (0.3 * base_rgb + 0.7 * screen_rgb) * 255.0
+
+    actual_rgb = _center_mean_rgb(_decode_midpoint_rgb(out_mp4, 1.0))
+    np.testing.assert_allclose(actual_rgb, expected_rgb, atol=8.0)
+
+
+def test_export_multiply_blend_720p_with_pixel_verification(make_color_clip, tmp_path: Path) -> None:
+    base_clip = make_color_clip("base_orange.mp4", "#CC6633", duration=2.0, freq_hz=440)
+    top_clip = make_color_clip("top_blue.mp4", "#3399CC", duration=2.0, freq_hz=660)
+
+    project = Project(
+        name="Multiply Blend Export",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(base_clip), timeline_start=0.0, duration=2.0)],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(top_clip),
+                        timeline_start=0.0,
+                        duration=2.0,
+                        opacity=1.0,
+                        blend_mode=BlendMode.MULTIPLY,
+                    )
+                ],
+            ),
+        ],
+    )
+
+    out_mp4 = tmp_path / "export_multiply.mp4"
+    result = export_project(project, out_mp4, prefer_nvenc=False)
+    assert result.encoder_used == "libx264"
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+    info = probe_media(out_mp4)
+    assert info.width == 1280
+    assert info.height == 720
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert info.duration == pytest.approx(2.0, abs=0.15)
+
+    base_rgb = _center_mean_rgb(_decode_midpoint_rgb(base_clip, 1.0)) / 255.0
+    top_rgb = _center_mean_rgb(_decode_midpoint_rgb(top_clip, 1.0)) / 255.0
+    expected_rgb = (base_rgb * top_rgb) * 255.0
+
+    actual_rgb = _center_mean_rgb(_decode_midpoint_rgb(out_mp4, 1.0))
+    np.testing.assert_allclose(actual_rgb, expected_rgb, atol=8.0)
+
+
+def test_export_cancel_terminates_cleanly(make_testsrc_clip, tmp_path: Path) -> None:
+    clip = make_testsrc_clip("long_src.mp4", duration=4.0, width=1280, height=720, fps=30)
+    project = Project(
+        resolution=ResolutionPreset.FHD_1080P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(clip), timeline_start=0.0, duration=4.0, has_audio=True)],
+            )
+        ],
+    )
+
+    cancel_event = threading.Event()
+
+    def _cancel_on_first_progress(_: ExportProgress) -> None:
+        cancel_event.set()
+
+    out_mp4 = tmp_path / "cancelled.mp4"
+    with pytest.raises(ExportCancelledError):
+        export_project(
+            project,
+            out_mp4,
+            on_progress=_cancel_on_first_progress,
+            cancel_event=cancel_event,
+            prefer_nvenc=False,
+        )
+
+    assert not out_mp4.exists()
+
+
+def test_nvenc_failure_falls_back_to_libx264(
+    monkeypatch: pytest.MonkeyPatch,
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    base_clip = make_color_clip("base.mp4", "#808080", duration=1.0)
+    project = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(base_clip), timeline_start=0.0, duration=1.0)],
+            )
+        ],
+    )
+
+    # Simulate probe reporting True while forcing h264_nvenc attempt to fail at runtime.
+    monkeypatch.setattr("layercut.render.exporter.probe_nvenc_available", lambda _bin=None: True)
+    real_run_encode = __import__("layercut.render.exporter", fromlist=["_run_ffmpeg_encode"])._run_ffmpeg_encode
+
+    def _fake_run_encode(*, cmd, output_file, total_duration, encoder, start_wall, on_progress, cancel_event):
+        if encoder == "h264_nvenc":
+            return (1, "Simulated h264_nvenc initialization failure")
+        return real_run_encode(
+            cmd=cmd,
+            output_file=output_file,
+            total_duration=total_duration,
+            encoder=encoder,
+            start_wall=start_wall,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+
+    monkeypatch.setattr("layercut.render.exporter._run_ffmpeg_encode", _fake_run_encode)
+
+    out_mp4 = tmp_path / "fallback.mp4"
+    result = export_project(project, out_mp4, prefer_nvenc=True)
+    assert result.encoder_used == "libx264"
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+
+def test_export_9x16_vertical_720p_blended_with_pixel_verification(
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    # Base 16:9 horizontal clip scaled with Fill Frame to cover 9:16 (720x1280) without black bars.
+    base_wide = make_color_clip("base_wide.mp4", "#CC6633", duration=1.5, width=1280, height=720, freq_hz=440)
+    top_tall = make_color_clip("top_tall.mp4", "#3399CC", duration=1.5, width=720, height=1280, freq_hz=660)
+
+    fill_scale = compute_fill_frame_scale(1280, 720, 720, 1280)
+    project = Project(
+        name="9x16 Vertical Story",
+        resolution=ResolutionPreset.HD_720P_9X16,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(base_wide),
+                        timeline_start=0.0,
+                        duration=1.5,
+                        transform=Transform(scale=fill_scale),
+                        has_audio=True,
+                    )
+                ],
+            ),
+            Track(
+                name="V2",
+                kind=TrackKind.VIDEO,
+                clips=[
+                    Clip(
+                        source_path=str(top_tall),
+                        timeline_start=0.0,
+                        duration=1.5,
+                        opacity=0.7,
+                        blend_mode=BlendMode.SCREEN,
+                        has_audio=True,
+                    )
+                ],
+            ),
+        ],
+    )
+
+    out_mp4 = tmp_path / "export_9x16.mp4"
+    result = export_project(project, out_mp4, prefer_nvenc=False)
+    assert result.output_path == out_mp4
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+    info = probe_media(out_mp4)
+    assert info.width == 720
+    assert info.height == 1280
+    assert info.fps == pytest.approx(30.0, abs=0.1)
+    assert info.duration == pytest.approx(1.5, abs=0.15)
+    assert info.has_audio is True
+
+    base_rgb = _center_mean_rgb(_decode_midpoint_rgb(base_wide, 0.75)) / 255.0
+    top_rgb = _center_mean_rgb(_decode_midpoint_rgb(top_tall, 0.75)) / 255.0
+    screen_rgb = 1.0 - (1.0 - base_rgb) * (1.0 - top_rgb)
+    expected_rgb = (0.3 * base_rgb + 0.7 * screen_rgb) * 255.0
+
+    frame_rgb = _decode_midpoint_rgb(out_mp4, 0.75)
+    assert frame_rgb.shape == (1280, 720, 3)
+    # Verify top, center, and bottom regions all match the blended color (zero black bars).
+    for y_band in (60, 640, 1220):
+        np.testing.assert_allclose(frame_rgb[y_band, 360], expected_rgb, atol=8.0)

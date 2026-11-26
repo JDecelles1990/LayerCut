@@ -1,0 +1,290 @@
+"""Pure-Python timeline project schema, dataclasses, and JSON serialization."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+SUPPORTED_FPS = (30, 60)
+MAX_VIDEO_TRACKS = 4
+MAX_AUDIO_TRACKS = 2
+
+
+class BlendMode(StrEnum):
+    """Supported layer blend modes shared across schema, GLSL preview, and FFmpeg export."""
+
+    NORMAL = "normal"
+    MULTIPLY = "multiply"
+    SCREEN = "screen"
+    OVERLAY = "overlay"
+    ADD = "add"
+    DARKEN = "darken"
+    LIGHTEN = "lighten"
+    DIFFERENCE = "difference"
+
+
+_PRESET_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "720p_9x16": (720, 1280),
+    "1080p_9x16": (1080, 1920),
+}
+
+
+class ResolutionPreset(StrEnum):
+    """Export and canvas resolution presets (16:9 landscape and 9:16 vertical)."""
+
+    HD_720P = "720p"
+    FHD_1080P = "1080p"
+    HD_720P_9X16 = "720p_9x16"
+    FHD_1080P_9X16 = "1080p_9x16"
+
+    @property
+    def dimensions(self) -> tuple[int, int]:
+        return _PRESET_DIMENSIONS[self.value]
+
+    @property
+    def width(self) -> int:
+        return self.dimensions[0]
+
+    @property
+    def height(self) -> int:
+        return self.dimensions[1]
+
+    @property
+    def is_portrait(self) -> bool:
+        return self.height > self.width
+
+
+class TrackKind(StrEnum):
+    """Timeline track media kind."""
+
+    VIDEO = "video"
+    AUDIO = "audio"
+
+
+@dataclass
+class Transform:
+    """Spatial transform relative to canvas center."""
+
+    scale: float = 1.0
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.scale = float(self.scale)
+        self.offset_x = float(self.offset_x)
+        self.offset_y = float(self.offset_y)
+        if self.scale <= 0.0:
+            raise ValueError(f"Transform.scale must be > 0, got {self.scale}")
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "scale": self.scale,
+            "offset_x": self.offset_x,
+            "offset_y": self.offset_y,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Transform:
+        return cls(
+            scale=float(data.get("scale", 1.0)),
+            offset_x=float(data.get("offset_x", 0.0)),
+            offset_y=float(data.get("offset_y", 0.0)),
+        )
+
+
+@dataclass
+class Clip:
+    """A media clip placed on a timeline track."""
+
+    source_path: str
+    timeline_start: float = 0.0
+    duration: float = 1.0
+    source_in: float = 0.0
+    opacity: float = 1.0
+    blend_mode: BlendMode = BlendMode.NORMAL
+    transform: Transform = field(default_factory=Transform)
+    has_audio: bool = False
+    volume: float = 1.0
+    muted: bool = False
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def __post_init__(self) -> None:
+        if not self.source_path:
+            raise ValueError("Clip.source_path must not be empty")
+        self.timeline_start = float(self.timeline_start)
+        self.duration = float(self.duration)
+        self.source_in = float(self.source_in)
+        self.opacity = float(self.opacity)
+        self.volume = float(self.volume)
+        self.blend_mode = BlendMode(self.blend_mode)
+        if self.timeline_start < 0.0:
+            raise ValueError(f"Clip.timeline_start must be >= 0, got {self.timeline_start}")
+        if self.duration <= 0.0:
+            raise ValueError(f"Clip.duration must be > 0, got {self.duration}")
+        if self.source_in < 0.0:
+            raise ValueError(f"Clip.source_in must be >= 0, got {self.source_in}")
+        if not (0.0 <= self.opacity <= 1.0):
+            raise ValueError(f"Clip.opacity must be in [0.0, 1.0], got {self.opacity}")
+        if self.volume < 0.0:
+            raise ValueError(f"Clip.volume must be >= 0, got {self.volume}")
+
+    @property
+    def timeline_end(self) -> float:
+        return self.timeline_start + self.duration
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source_path": self.source_path,
+            "timeline_start": self.timeline_start,
+            "duration": self.duration,
+            "source_in": self.source_in,
+            "opacity": self.opacity,
+            "blend_mode": self.blend_mode.value,
+            "transform": self.transform.to_dict(),
+            "has_audio": self.has_audio,
+            "volume": self.volume,
+            "muted": self.muted,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Clip:
+        transform_raw = data.get("transform")
+        transform = (
+            Transform.from_dict(transform_raw)
+            if isinstance(transform_raw, dict)
+            else Transform()
+        )
+        return cls(
+            id=str(data["id"]) if "id" in data else uuid.uuid4().hex,
+            source_path=str(data["source_path"]),
+            timeline_start=float(data.get("timeline_start", 0.0)),
+            duration=float(data.get("duration", 1.0)),
+            source_in=float(data.get("source_in", 0.0)),
+            opacity=float(data.get("opacity", 1.0)),
+            blend_mode=BlendMode(data.get("blend_mode", BlendMode.NORMAL.value)),
+            transform=transform,
+            has_audio=bool(data.get("has_audio", False)),
+            volume=float(data.get("volume", 1.0)),
+            muted=bool(data.get("muted", False)),
+        )
+
+
+@dataclass
+class Track:
+    """A single video or audio timeline track."""
+
+    name: str
+    kind: TrackKind = TrackKind.VIDEO
+    clips: list[Clip] = field(default_factory=list)
+    muted: bool = False
+    visible: bool = True
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("Track.name must not be empty")
+        self.kind = TrackKind(self.kind)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind.value,
+            "muted": self.muted,
+            "visible": self.visible,
+            "clips": [clip.to_dict() for clip in self.clips],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Track:
+        clips_raw = data.get("clips", [])
+        return cls(
+            id=str(data["id"]) if "id" in data else uuid.uuid4().hex,
+            name=str(data["name"]),
+            kind=TrackKind(data.get("kind", TrackKind.VIDEO.value)),
+            muted=bool(data.get("muted", False)),
+            visible=bool(data.get("visible", True)),
+            clips=[Clip.from_dict(item) for item in clips_raw],
+        )
+
+
+@dataclass
+class Project:
+    """Root timeline document model."""
+
+    name: str = "Untitled Project"
+    resolution: ResolutionPreset = ResolutionPreset.HD_720P
+    fps: int = 30
+    tracks: list[Track] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.resolution = ResolutionPreset(self.resolution)
+        self.fps = int(self.fps)
+        if self.fps not in SUPPORTED_FPS:
+            raise ValueError(f"Project.fps must be one of {SUPPORTED_FPS}, got {self.fps}")
+        video_count = sum(1 for t in self.tracks if t.kind is TrackKind.VIDEO)
+        audio_count = sum(1 for t in self.tracks if t.kind is TrackKind.AUDIO)
+        if video_count > MAX_VIDEO_TRACKS:
+            raise ValueError(f"At most {MAX_VIDEO_TRACKS} video tracks allowed, got {video_count}")
+        if audio_count > MAX_AUDIO_TRACKS:
+            raise ValueError(f"At most {MAX_AUDIO_TRACKS} audio tracks allowed, got {audio_count}")
+
+    @property
+    def duration(self) -> float:
+        """Total timeline duration in seconds across active tracks."""
+        end = 0.0
+        for track in self.tracks:
+            if track.kind is TrackKind.VIDEO and not track.visible:
+                continue
+            for clip in track.clips:
+                if clip.timeline_end > end:
+                    end = clip.timeline_end
+        return end
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "name": self.name,
+            "resolution": self.resolution.value,
+            "fps": self.fps,
+            "tracks": [track.to_dict() for track in self.tracks],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Project:
+        version = data.get("schema_version")
+        if version != SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported project schema_version: {version!r} (expected {SCHEMA_VERSION})"
+            )
+        tracks_raw = data.get("tracks", [])
+        return cls(
+            name=str(data.get("name", "Untitled Project")),
+            resolution=ResolutionPreset(data.get("resolution", ResolutionPreset.HD_720P.value)),
+            fps=int(data.get("fps", 30)),
+            tracks=[Track.from_dict(item) for item in tracks_raw],
+        )
+
+    def save_json(self, path: str | Path) -> Path:
+        """Serialize the project to a human-readable .lcut.json file."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return target
+
+    @classmethod
+    def load_json(cls, path: str | Path) -> Project:
+        """Load and validate a project from a .lcut.json file."""
+        source = Path(path)
+        data = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Project JSON root must be an object")
+        return cls.from_dict(data)

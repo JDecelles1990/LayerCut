@@ -1,0 +1,508 @@
+"""Main desktop window coordinating Media Bin, Preview Monitor, Inspector, Timeline, and Undo."""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QAction, QKeySequence, QUndoStack
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QApplication,
+    QFileDialog,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QSplitter,
+    QToolButton,
+    QWidget,
+)
+
+from layercut.core.editing import (
+    create_default_project,
+    ensure_standard_tracks,
+    find_clip_and_track,
+)
+from layercut.core.media_probe import MediaInfo
+from layercut.core.models import Project, ResolutionPreset
+from layercut.ui.demo_project import DemoSynthesisWorker
+from layercut.ui.export_dialog import ExportDialog
+from layercut.ui.inspector import ClipInspectorWidget
+from layercut.ui.media_bin import MediaBinWidget
+from layercut.ui.preview_panel import PreviewPanel
+from layercut.ui.timeline_widget import TimelineWidget
+from layercut.ui.undo_commands import ProjectSnapshotCommand
+
+
+class MainWindow(QMainWindow):
+    """LayerCut dark-mode main editor window with 4 resizable zones and QUndoStack."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("LayerCut — Multi-Layer Video Editor")
+        self.resize(1380, 860)
+
+        self._project: Project = create_default_project()
+        self._project_path: Path | None = None
+        self._temp_demo_dirs: list[Path] = []
+        self._demo_worker: DemoSynthesisWorker | None = None
+        self._undo_stack = QUndoStack(self)
+
+        self._media_bin = MediaBinWidget(self)
+        self._preview_panel = PreviewPanel(self)
+        self._inspector = ClipInspectorWidget(self)
+        self._timeline = TimelineWidget(self)
+
+        self._build_layout()
+        self._build_menus_and_toolbar()
+        self._connect_signals()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+        self._sync_all_views(select_clip_id=None)
+
+    @property
+    def project(self) -> Project:
+        return self._project
+
+    @property
+    def undo_stack(self) -> QUndoStack:
+        return self._undo_stack
+
+    @property
+    def media_bin(self) -> MediaBinWidget:
+        return self._media_bin
+
+    @property
+    def preview_panel(self) -> PreviewPanel:
+        return self._preview_panel
+
+    @property
+    def inspector(self) -> ClipInspectorWidget:
+        return self._inspector
+
+    @property
+    def timeline(self) -> TimelineWidget:
+        return self._timeline
+
+    def _build_layout(self) -> None:
+        top_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        top_splitter.setChildrenCollapsible(False)
+        self._media_bin.setMinimumWidth(240)
+        self._preview_panel.setMinimumWidth(420)
+        self._inspector.setMinimumWidth(270)
+
+        top_splitter.addWidget(self._media_bin)
+        top_splitter.addWidget(self._preview_panel)
+        top_splitter.addWidget(self._inspector)
+        top_splitter.setSizes([280, 760, 320])
+
+        main_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        main_splitter.setChildrenCollapsible(False)
+        main_splitter.addWidget(top_splitter)
+        main_splitter.addWidget(self._timeline)
+        main_splitter.setSizes([500, 330])
+
+        self.setCentralWidget(main_splitter)
+        self.statusBar().showMessage("Ready")
+
+    def _build_menus_and_toolbar(self) -> None:
+        file_menu = self.menuBar().addMenu("&File")
+        edit_menu = self.menuBar().addMenu("&Edit")
+        timeline_menu = self.menuBar().addMenu("&Timeline")
+
+        new_act = QAction("New Project", self)
+        new_act.setShortcut(QKeySequence.StandardKey.New)
+        new_act.triggered.connect(self.new_project)
+        file_menu.addAction(new_act)
+
+        open_act = QAction("Open Project...", self)
+        open_act.setShortcut(QKeySequence.StandardKey.Open)
+        open_act.triggered.connect(self._on_open_clicked)
+        file_menu.addAction(open_act)
+
+        save_act = QAction("Save", self)
+        save_act.setShortcut(QKeySequence.StandardKey.Save)
+        save_act.triggered.connect(self._on_save_clicked)
+        file_menu.addAction(save_act)
+
+        save_as_act = QAction("Save As...", self)
+        save_as_act.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        save_as_act.triggered.connect(self._on_save_as_clicked)
+        file_menu.addAction(save_as_act)
+
+        file_menu.addSeparator()
+
+        demo_act = QAction("Load Demo Project", self)
+        demo_act.triggered.connect(self.start_demo_load)
+        file_menu.addAction(demo_act)
+
+        file_menu.addSeparator()
+
+        export_act = QAction("Export MP4...", self)
+        export_act.setShortcut(QKeySequence("Ctrl+E"))
+        export_act.triggered.connect(self.open_export_dialog)
+        file_menu.addAction(export_act)
+
+        file_menu.addSeparator()
+
+        exit_act = QAction("Exit", self)
+        exit_act.setShortcut(QKeySequence.StandardKey.Quit)
+        exit_act.triggered.connect(self.close)
+        file_menu.addAction(exit_act)
+
+        undo_act = self._undo_stack.createUndoAction(self, "Undo")
+        undo_act.setShortcut(QKeySequence.StandardKey.Undo)
+        edit_menu.addAction(undo_act)
+
+        redo_act = self._undo_stack.createRedoAction(self, "Redo")
+        redo_act.setShortcut(QKeySequence("Ctrl+Y"))
+        edit_menu.addAction(redo_act)
+
+        split_act = QAction("Split Clip at Playhead", self)
+        split_act.triggered.connect(self._timeline.split_selected_at_playhead)
+        timeline_menu.addAction(split_act)
+
+        delete_act = QAction("Delete Selected Clip", self)
+        delete_act.triggered.connect(self._timeline.delete_selected_clip)
+        timeline_menu.addAction(delete_act)
+
+        toolbar = self.addToolBar("Main")
+        toolbar.setMovable(False)
+        for act in (new_act, open_act, save_act):
+            toolbar.addAction(act)
+        toolbar.addSeparator()
+        toolbar.addAction(undo_act)
+        toolbar.addAction(redo_act)
+        toolbar.addSeparator()
+        toolbar.addAction(demo_act)
+        toolbar.addAction(export_act)
+
+        for btn in toolbar.findChildren(QToolButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def _connect_signals(self) -> None:
+        self._media_bin.statusMessage.connect(self.statusBar().showMessage)
+        self._media_bin.mediaCatalogUpdated.connect(self._on_media_catalog_updated)
+
+        self._preview_panel.playheadChanged.connect(self._on_preview_playhead_changed)
+        self._preview_panel.presetChanged.connect(self._on_preset_changed)
+
+        self._timeline.playheadChanged.connect(self._on_timeline_playhead_changed)
+        self._timeline.selectionChanged.connect(self._on_selection_changed)
+        self._timeline.projectMutated.connect(self._on_timeline_project_mutated)
+        self._timeline.liveRefreshRequested.connect(self._on_live_refresh)
+
+        self._inspector.clipEdited.connect(self._on_inspector_clip_edited)
+
+    def eventFilter(self, watched: object, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.KeyPress
+            and self.isActiveWindow()
+            and not isinstance(QApplication.focusWidget(), (QAbstractSpinBox, QLineEdit))
+        ):
+            key = event.key()  # type: ignore[attr-defined]
+            mods = event.modifiers()  # type: ignore[attr-defined]
+            if mods == Qt.KeyboardModifier.NoModifier:
+                if key == Qt.Key.Key_Space:
+                    self._preview_panel.toggle_play()
+                    return True
+                if key == Qt.Key.Key_Left:
+                    self._preview_panel.step_frames(-1)
+                    return True
+                if key == Qt.Key.Key_Right:
+                    self._preview_panel.step_frames(1)
+                    return True
+                if key == Qt.Key.Key_S:
+                    self._timeline.split_selected_at_playhead()
+                    return True
+                if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                    self._timeline.delete_selected_clip()
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _update_window_title(self) -> None:
+        suffix = f" — {self._project_path.name}" if self._project_path else ""
+        self.setWindowTitle(f"LayerCut — {self._project.name}{suffix}")
+
+    def _sync_all_views(self, *, select_clip_id: str | None) -> None:
+        catalog = self._media_bin.media_catalog
+        self._timeline.set_project(self._project, catalog)
+        self._timeline.select_clip(select_clip_id)
+        self._preview_panel.set_project(self._project, catalog)
+        self._refresh_inspector()
+        self._update_window_title()
+
+    def _apply_snapshot(self, project_dict: dict[str, Any], selected_clip_id: str | None) -> None:
+        self._project = ensure_standard_tracks(Project.from_dict(project_dict))
+        self._sync_all_views(select_clip_id=selected_clip_id)
+
+    def _refresh_inspector(self) -> None:
+        sel = self._timeline.selected_clip_id
+        if sel is None:
+            self._inspector.set_clip(self._project, None, None)
+            return
+        found = find_clip_and_track(self._project, sel)
+        if found is None:
+            self._inspector.set_clip(self._project, None, None)
+            return
+        track, clip = found
+        info = self._media_bin.lookup(clip.source_path)
+        self._inspector.set_clip(self._project, track, clip, info)
+
+    def _on_media_catalog_updated(self) -> None:
+        catalog = self._media_bin.media_catalog
+        self._timeline.set_media_catalog(catalog)
+        self._preview_panel.set_media_catalog(catalog)
+        self._refresh_inspector()
+        self._timeline._canvas.update()
+
+    def _on_preview_playhead_changed(self, seconds: float) -> None:
+        self._timeline.set_playhead(seconds, emit_signal=False)
+
+    def _on_timeline_playhead_changed(self, seconds: float) -> None:
+        self._preview_panel.pause()
+        self._preview_panel.set_playhead(seconds, emit_signal=False)
+
+    def _on_selection_changed(self, clip_id: object) -> None:
+        del clip_id
+        self._refresh_inspector()
+
+    def _on_live_refresh(self) -> None:
+        self._refresh_inspector()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+
+    def _on_timeline_project_mutated(
+        self,
+        before_dict: dict[str, Any],
+        after_dict: dict[str, Any],
+        before_sel: object,
+        after_sel: object,
+        description: str,
+    ) -> None:
+        cmd = ProjectSnapshotCommand(
+            self._apply_snapshot,
+            before_dict,
+            after_dict,
+            before_sel if isinstance(before_sel, str) else None,
+            after_sel if isinstance(after_sel, str) else None,
+            description,
+            already_applied=True,
+        )
+        self._undo_stack.push(cmd)
+        self._refresh_inspector()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+
+    def _on_inspector_clip_edited(
+        self,
+        before_dict: dict[str, Any],
+        merge_key: str,
+        description: str,
+    ) -> None:
+        after_dict = self._project.to_dict()
+        sel = self._timeline.selected_clip_id
+        cmd = ProjectSnapshotCommand(
+            self._apply_snapshot,
+            before_dict,
+            after_dict,
+            sel,
+            sel,
+            description,
+            already_applied=True,
+            merge_key=merge_key if merge_key else None,
+        )
+        self._undo_stack.push(cmd)
+        self._timeline.sync_zoom_and_scroll()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+
+    def _on_preset_changed(self, preset: object, fps: int) -> None:
+        if not isinstance(preset, ResolutionPreset):
+            return
+        if self._project.resolution is preset and self._project.fps == fps:
+            return
+        before = self._project.to_dict()
+        self._project.resolution = preset
+        self._project.fps = int(fps)
+        after = self._project.to_dict()
+        sel = self._timeline.selected_clip_id
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before,
+                after,
+                sel,
+                sel,
+                f"Set canvas {preset.value} {fps}fps",
+                already_applied=True,
+            )
+        )
+        self._preview_panel.set_project(self._project, self._media_bin.media_catalog)
+        self._refresh_inspector()
+
+    def new_project(self) -> None:
+        self._preview_panel.pause()
+        self._project = create_default_project()
+        self._project_path = None
+        self._undo_stack.clear()
+        self._media_bin.clear_media()
+        self._preview_panel.set_playhead(0.0, emit_signal=False)
+        self._timeline.set_playhead(0.0, emit_signal=False)
+        self._sync_all_views(select_clip_id=None)
+        self.statusBar().showMessage("Created new project")
+
+    def load_project_file(self, path: str | Path) -> None:
+        """Open a .lcut.json project and probe referenced media durations off-thread."""
+        target = Path(path)
+        loaded = ensure_standard_tracks(Project.load_json(target))
+        self._preview_panel.pause()
+        self._project = loaded
+        self._project_path = target
+        self._undo_stack.clear()
+        self._media_bin.clear_media()
+
+        referenced: list[Path] = []
+        seen: set[str] = set()
+        for track in self._project.tracks:
+            for clip in track.clips:
+                if clip.source_path not in seen:
+                    seen.add(clip.source_path)
+                    p = Path(clip.source_path)
+                    if not p.is_absolute():
+                        p = (target.parent / p).resolve()
+                        clip.source_path = str(p)
+                    if p.is_file():
+                        referenced.append(p)
+
+        if referenced:
+            self._media_bin.probe_paths_silently(referenced)
+
+        self._preview_panel.set_playhead(0.0, emit_signal=False)
+        self._timeline.set_playhead(0.0, emit_signal=False)
+        self._sync_all_views(select_clip_id=None)
+        self.statusBar().showMessage(f"Opened {target.name}")
+
+    def load_demo_result(
+        self,
+        project: Project,
+        media_items: list[MediaInfo],
+        temp_dir: Path | None = None,
+    ) -> None:
+        """Populate editor state with a synthesized demo project and media items."""
+        if temp_dir is not None:
+            self._temp_demo_dirs.append(temp_dir)
+        self._preview_panel.pause()
+        self._project = ensure_standard_tracks(project)
+        self._project_path = None
+        self._undo_stack.clear()
+        self._media_bin.clear_media()
+        for info in media_items:
+            self._media_bin.add_media_info(info)
+
+        first_top_clip = (
+            self._project.tracks[1].clips[0].id
+            if len(self._project.tracks) > 1 and self._project.tracks[1].clips
+            else None
+        )
+        self._preview_panel.set_playhead(0.0, emit_signal=False)
+        self._timeline.set_playhead(0.0, emit_signal=False)
+        self._sync_all_views(select_clip_id=first_top_clip)
+        self.statusBar().showMessage("Loaded 2-layer Screen Blend demo project")
+
+    def start_demo_load(self) -> None:
+        """Synthesize demo clips off the UI thread and load the demo project."""
+        if self._demo_worker is not None and self._demo_worker.isRunning():
+            return
+        self.statusBar().showMessage("Synthesizing 2-layer demo clips via FFmpeg...")
+        self._demo_worker = DemoSynthesisWorker(self)
+        self._demo_worker.demoReady.connect(self._on_demo_ready)
+        self._demo_worker.demoFailed.connect(self._on_demo_failed)
+        self._demo_worker.start()
+
+    def _on_demo_ready(self, project: Project, media_list: list[MediaInfo], temp_dir: Path) -> None:
+        self._demo_worker = None
+        self.load_demo_result(project, media_list, temp_dir)
+
+    def _on_demo_failed(self, detail: str) -> None:
+        self._demo_worker = None
+        self.statusBar().showMessage("Demo synthesis failed")
+        QMessageBox.critical(self, "Demo Synthesis Failed", detail)
+
+    def _on_open_clicked(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open LayerCut Project",
+            "",
+            "LayerCut Project (*.lcut.json *.json);;All Files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            self.load_project_file(chosen)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Project Failed", str(exc))
+
+    def _on_save_clicked(self) -> None:
+        if self._project_path is None:
+            self._on_save_as_clicked()
+            return
+        self._save_to_path(self._project_path)
+
+    def _on_save_as_clicked(self) -> None:
+        default_name = f"{self._project.name.strip().replace(' ', '_') or 'project'}.lcut.json"
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save LayerCut Project",
+            default_name,
+            "LayerCut Project (*.lcut.json);;JSON Files (*.json)",
+        )
+        if not chosen:
+            return
+        if not chosen.endswith(".lcut.json") and not chosen.endswith(".json"):
+            chosen += ".lcut.json"
+        self._save_to_path(Path(chosen))
+
+    def _save_to_path(self, target: Path) -> None:
+        try:
+            self._project.save_json(target)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Project Failed", str(exc))
+            return
+        self._project_path = target
+        self._update_window_title()
+        self.statusBar().showMessage(f"Saved {target.name}")
+
+    def open_export_dialog(self) -> None:
+        if self._project.duration <= 0.0:
+            QMessageBox.information(
+                self,
+                "Export MP4",
+                "Add at least one clip to the timeline before exporting.",
+            )
+            return
+        self._preview_panel.pause()
+        dlg = ExportDialog(self._project, self)
+        dlg.exec()
+
+    def closeEvent(self, event: Any) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+
+        if self._demo_worker is not None and self._demo_worker.isRunning():
+            self._demo_worker.wait(5000)
+        self._preview_panel.shutdown()
+        self._timeline.shutdown()
+        self._media_bin.shutdown()
+
+        for d in self._temp_demo_dirs:
+            shutil.rmtree(d, ignore_errors=True)
+        self._temp_demo_dirs.clear()
+
+        super().closeEvent(event)

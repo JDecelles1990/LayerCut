@@ -1,0 +1,24 @@
+# Virtual environments
+.venv/
+venv/
+
+# Build / packaging artifacts (keep *.spec tracked in Git)
+build/
+dist/
+*.egg-info/
+
+# Python / tooling caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local dev binaries & exported test media
+bin/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3

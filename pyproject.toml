@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "layercut"
+version = "0.1.0"
+description = "720p / 1080p multi-layer video editor"
+readme = "SPEC.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6",
+    "av>=12.0",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+layercut = "layercut.main:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
