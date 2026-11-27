@@ -24,6 +24,14 @@ from layercut.preview.proxy_decoder import (
     ProxyDecoder,
     compute_proxy_dimensions,
 )
+from layercut.preview.proxy_generator import (
+    PROXY_SCHEMA_TAG,
+    ProxyCancelledError,
+    ProxyGenerationError,
+    generate_proxy,
+    proxy_cache_path,
+    should_generate_proxy,
+)
 from layercut.preview.viewport_math import (
     CornerHandle,
     ViewportRect,
@@ -60,7 +68,10 @@ __all__ = [
     "LayerFrame",
     "LayerPlacement",
     "MAX_PREVIEW_HEIGHT",
+    "PROXY_SCHEMA_TAG",
+    "ProxyCancelledError",
     "ProxyDecoder",
+    "ProxyGenerationError",
     "ViewportRect",
     "WaveformCache",
     "WaveformPeaks",
@@ -81,9 +92,12 @@ __all__ = [
     "compute_proxy_dimensions",
     "detect_audio_beats",
     "extract_waveform_peaks",
+    "generate_proxy",
     "hit_test_callouts",
     "hit_test_corner_handle",
     "hit_test_layers",
+    "proxy_cache_path",
+    "should_generate_proxy",
     "snap_offset_to_center",
     "widget_to_canvas",
 ]

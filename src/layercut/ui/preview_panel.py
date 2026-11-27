@@ -23,6 +23,7 @@ from layercut.core.media_probe import MediaInfo
 from layercut.core.models import Project, ResolutionPreset
 from layercut.preview.audio_player import PreviewAudioPlayer, audio_state_signature
 from layercut.preview.callout_renderer import build_callout_layer_frames
+from layercut.preview.compositor import composite_layers_cpu, compute_preview_render_size
 from layercut.preview.gl_preview import (
     CpuPreviewCanvas,
     GLPreviewWidget,
@@ -102,6 +103,8 @@ class PreviewPanel(QFrame):
         self._last_tick_mono: float = 0.0
         self._generation_id: int = 0
         self._in_tick_advance: bool = False
+        self._playback_snapshot: Project | None = None
+        self._last_presented_key: tuple[int, int] | None = None
         self._last_audio_sig: tuple[Any, ...] = ()
         self._track_pick_armed: bool = False
         self._use_cpu_fallback: bool = not probe_opengl_33_available()
@@ -186,6 +189,7 @@ class PreviewPanel(QFrame):
 
         self._worker = PreviewDecodeWorker(self)
         self._worker.frameReady.connect(self._on_frame_ready)
+        self._worker.prefetchAvailable.connect(self._on_prefetch_available)
         self._worker.start()
 
         self._audio_player = PreviewAudioPlayer(self)
@@ -316,18 +320,32 @@ class PreviewPanel(QFrame):
             self.set_playhead(0.0, emit_signal=True)
         self._playing = True
         self._last_tick_mono = time.monotonic()
+        self._generation_id += 1
         snapshot = Project.from_dict(self._project.to_dict())
+        self._playback_snapshot = snapshot
+        self._last_presented_key = None
         self._last_audio_sig = audio_state_signature(snapshot)
         self._audio_player.play(snapshot, self._playhead_sec)
+        self._worker.start_playback(
+            self._generation_id,
+            snapshot,
+            self._playhead_sec,
+            self._media_catalog,
+            use_cpu_composite=self._use_cpu_fallback,
+        )
         self._play_btn.setText("⏸ Pause")
         self._play_timer.start()
+        self._try_present_playback_frame()
 
     def pause(self) -> None:
         if not self._playing:
             return
         self._playing = False
+        self._playback_snapshot = None
+        self._last_presented_key = None
         self._play_timer.stop()
         self._audio_player.pause()
+        self._worker.stop_playback()
         self._play_btn.setText("▶ Play")
 
     def step_frames(self, delta_frames: int) -> None:
@@ -341,11 +359,22 @@ class PreviewPanel(QFrame):
         self.set_playhead(target, emit_signal=True)
 
     def request_refresh(self) -> None:
-        """Enqueue a coalesced background decode for the current playhead."""
+        """Enqueue a coalesced background decode or update live playback prefetch snapshot."""
         if self._project is None:
             return
         self._generation_id += 1
         snapshot = Project.from_dict(self._project.to_dict())
+        if self._playing:
+            self._playback_snapshot = snapshot
+            self._last_presented_key = None
+            self._worker.start_playback(
+                self._generation_id,
+                snapshot,
+                self._playhead_sec,
+                self._media_catalog,
+                use_cpu_composite=self._use_cpu_fallback,
+            )
+            return
         callout_layers = build_callout_layer_frames(snapshot, self._playhead_sec)
         self._worker.request_render(
             self._generation_id,
@@ -355,6 +384,47 @@ class PreviewPanel(QFrame):
             use_cpu_composite=self._use_cpu_fallback,
             extra_top_layers=callout_layers,
         )
+
+    def register_proxy(self, source_path: str, proxy_path: str) -> None:
+        """Hot-swap a finished upright editing proxy into the preview decoder."""
+        self._worker.register_proxy(source_path, proxy_path)
+
+    def set_use_proxies(self, enabled: bool) -> None:
+        """Toggle fast editing proxy decoding and refresh preview."""
+        self._worker.set_use_proxies(enabled)
+        self.request_refresh()
+
+    def _on_prefetch_available(self, gen_id: int) -> None:
+        if self._playing and gen_id == self._generation_id:
+            self._try_present_playback_frame()
+
+    def _try_present_playback_frame(self) -> None:
+        if not self._playing or self._playback_snapshot is None:
+            return
+        snap = self._playback_snapshot
+        fps = max(1, int(snap.fps))
+        target_idx = max(0, int(round(self._playhead_sec * fps)))
+        gen_id = self._generation_id
+        if self._last_presented_key == (gen_id, target_idx):
+            return
+
+        pf = self._worker.pop_playback_frame(gen_id, target_idx)
+        if pf is None or (gen_id, pf.frame_index) == self._last_presented_key:
+            return
+
+        self._last_presented_key = (gen_id, pf.frame_index)
+        layers = list(pf.layers)
+        cpu_rgba = pf.cpu_rgba
+        if snap.callouts:
+            callout_layers = build_callout_layer_frames(snap, pf.timestamp_sec)
+            if callout_layers:
+                layers.extend(callout_layers)
+                cpu_rgba = None
+        if self._use_cpu_fallback and cpu_rgba is None:
+            render_size = compute_preview_render_size(pf.canvas_size)
+            cpu_rgba = composite_layers_cpu(layers, pf.canvas_size, render_size=render_size)
+
+        self._worker.frameReady.emit(gen_id, layers, pf.canvas_size, cpu_rgba)
 
     def _on_playback_tick(self) -> None:
         if not self._playing or self._project is None:
@@ -369,16 +439,18 @@ class PreviewPanel(QFrame):
             self.pause()
             return
         if next_t >= total:
-            self._in_tick_advance = True
-            try:
-                self.set_playhead(total, emit_signal=True)
-            finally:
-                self._in_tick_advance = False
             self.pause()
+            self.set_playhead(total, emit_signal=True)
             return
+
         self._in_tick_advance = True
         try:
-            self.set_playhead(next_t, emit_signal=True)
+            self._playhead_sec = next_t
+            self._overlay.set_playhead(next_t)
+            self._update_timecode_label()
+            self._worker.advance_playhead(next_t)
+            self._try_present_playback_frame()
+            self.playheadChanged.emit(next_t)
         finally:
             self._in_tick_advance = False
 

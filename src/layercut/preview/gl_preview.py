@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 import threading
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -22,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtOpenGL import (
     QOpenGLFramebufferObject,
+    QOpenGLPixelTransferOptions,
     QOpenGLShader,
     QOpenGLShaderProgram,
     QOpenGLTexture,
@@ -359,6 +363,30 @@ def probe_opengl_33_available() -> bool:
         surface.destroy()
 
 
+MAX_TEXTURE_SLOTS = 16
+PREFETCH_LOOKAHEAD_FRAMES = 10
+
+
+@dataclass
+class _TextureSlot:
+    texture: QOpenGLTexture | None = None
+    width: int = 0
+    height: int = 0
+    tex_format: QOpenGLTexture.TextureFormat | None = None
+
+
+@dataclass(frozen=True)
+class PrefetchedFrame:
+    """A pre-decoded multi-layer timeline frame cached in the lookahead buffer."""
+
+    gen_id: int
+    frame_index: int
+    timestamp_sec: float
+    layers: list[LayerFrame]
+    canvas_size: tuple[int, int]
+    cpu_rgba: np.ndarray | None = None
+
+
 class GLCompositorRenderer:
     """Native PySide6 GLSL 330 Core ping-pong FBO multi-layer compositor."""
 
@@ -382,11 +410,26 @@ class GLCompositorRenderer:
         self._aux_fbo_b: QOpenGLFramebufferObject | None = None
         self._fx_fbo_a: QOpenGLFramebufferObject | None = None
         self._fx_fbo_b: QOpenGLFramebufferObject | None = None
+        self._tex_pool: OrderedDict[tuple[str, int], _TextureSlot] = OrderedDict()
+        self._pixel_transfer = QOpenGLPixelTransferOptions()
+        self._pixel_transfer.setAlignment(1)
         self._initialized = False
 
     @property
     def is_initialized(self) -> bool:
         return self._initialized
+
+    @property
+    def texture_pool_size(self) -> int:
+        return len(self._tex_pool)
+
+    def pooled_texture_ids(self) -> dict[tuple[str, int], int]:
+        """Return currently allocated GPU texture IDs keyed by (kind, slot_idx)."""
+        return {
+            key: int(slot.texture.textureId())
+            for key, slot in self._tex_pool.items()
+            if slot.texture is not None and slot.texture.isCreated()
+        }
 
     @staticmethod
     def _compile_program(frag_src: str) -> QOpenGLShaderProgram | None:
@@ -445,6 +488,64 @@ class GLCompositorRenderer:
         self._vao = vao
         self._initialized = True
         return True
+
+    def _upload_texture_slot(
+        self,
+        key: tuple[str, int],
+        width: int,
+        height: int,
+        tex_format: QOpenGLTexture.TextureFormat,
+        pixel_format: QOpenGLTexture.PixelFormat,
+        data_arr: np.ndarray,
+    ) -> QOpenGLTexture:
+        """Reuse or allocate a persistent OpenGL texture slot and upload contiguous uint8 data."""
+        w = max(1, int(width))
+        h = max(1, int(height))
+        slot = self._tex_pool.get(key)
+        if slot is None:
+            slot = _TextureSlot()
+            self._tex_pool[key] = slot
+        self._tex_pool.move_to_end(key)
+
+        if (
+            slot.texture is None
+            or not slot.texture.isCreated()
+            or slot.width != w
+            or slot.height != h
+            or slot.tex_format != tex_format
+        ):
+            if slot.texture is not None and slot.texture.isCreated():
+                slot.texture.destroy()
+            tex = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
+            tex.setFormat(tex_format)
+            tex.setSize(w, h)
+            tex.setMipLevels(1)
+            tex.setAutoMipMapGenerationEnabled(False)
+            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
+            tex.allocateStorage(pixel_format, QOpenGLTexture.PixelType.UInt8)
+            slot.texture = tex
+            slot.width = w
+            slot.height = h
+            slot.tex_format = tex_format
+
+        assert slot.texture is not None
+        slot.texture.setData(
+            pixel_format,
+            QOpenGLTexture.PixelType.UInt8,
+            data_arr.data,
+            self._pixel_transfer,
+        )
+        return slot.texture
+
+    def _prune_texture_pool(self, keep_keys: set[tuple[str, int]]) -> None:
+        while len(self._tex_pool) > MAX_TEXTURE_SLOTS:
+            evict_key = next((k for k in self._tex_pool if k not in keep_keys), None)
+            if evict_key is None:
+                break
+            old_slot = self._tex_pool.pop(evict_key)
+            if old_slot.texture is not None and old_slot.texture.isCreated():
+                old_slot.texture.destroy()
 
     def _ensure_fbos(self, width: int, height: int) -> None:
         w = max(2, int(width))
@@ -793,22 +894,27 @@ class GLCompositorRenderer:
         gl.glClear(_GL_COLOR_BUFFER_BIT)
         self._fbo_a.release()
 
-        for layer in layers:
+        used_keys: set[tuple[str, int]] = set()
+        for slot_idx, layer in enumerate(layers):
             if layer.opacity <= 0.0 or layer.rgba.size == 0:
                 continue
 
-            rgba = np.ascontiguousarray(layer.rgba, dtype=np.uint8)
+            rgba = (
+                layer.rgba
+                if (layer.rgba.dtype == np.uint8 and layer.rgba.flags.c_contiguous)
+                else np.ascontiguousarray(layer.rgba, dtype=np.uint8)
+            )
             src_h, src_w = rgba.shape[:2]
-            qimg = QImage(
-                rgba.data,
+            layer_key = ("layer", slot_idx)
+            used_keys.add(layer_key)
+            tex = self._upload_texture_slot(
+                layer_key,
                 src_w,
                 src_h,
-                src_w * 4,
-                QImage.Format.Format_RGBA8888,
+                QOpenGLTexture.TextureFormat.RGBA8_UNorm,
+                QOpenGLTexture.PixelFormat.RGBA,
+                rgba,
             )
-            tex = QOpenGLTexture(qimg, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
-            tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
-            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
 
             top_tex_id = self._run_layer_fx_passes(gl, tex.textureId(), src_w, src_h, layer)
 
@@ -839,12 +945,22 @@ class GLCompositorRenderer:
 
             if cutout_active and cutout is not None and layer.matte is not None:
                 m_gray = layer.matte[..., 0] if layer.matte.ndim == 3 else layer.matte
-                m_rgba = np.ascontiguousarray(np.repeat(m_gray[..., None], 4, axis=2), dtype=np.uint8)
-                mh, mw = m_rgba.shape[:2]
-                m_qimg = QImage(m_rgba.data, mw, mh, mw * 4, QImage.Format.Format_RGBA8888)
-                matte_tex = QOpenGLTexture(m_qimg, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
-                matte_tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
-                matte_tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+                m_contig = (
+                    m_gray
+                    if (m_gray.dtype == np.uint8 and m_gray.flags.c_contiguous)
+                    else np.ascontiguousarray(m_gray, dtype=np.uint8)
+                )
+                mh, mw = m_contig.shape[:2]
+                matte_key = ("matte", slot_idx)
+                used_keys.add(matte_key)
+                matte_tex = self._upload_texture_slot(
+                    matte_key,
+                    mw,
+                    mh,
+                    QOpenGLTexture.TextureFormat.R8_UNorm,
+                    QOpenGLTexture.PixelFormat.Red,
+                    m_contig,
+                )
 
                 matte_lo = float(cutout.matte_threshold) - 0.1
                 remove_bg = 1.0 if cutout.remove_background else 0.0
@@ -952,11 +1068,9 @@ class GLCompositorRenderer:
             self._vao.release()
             self._fbo_b.release()
 
-            if matte_tex is not None:
-                matte_tex.destroy()
-            tex.destroy()
             self._fbo_a, self._fbo_b = self._fbo_b, self._fbo_a
 
+        self._prune_texture_pool(used_keys)
         return self._fbo_a
 
     def blit_fbo_to_viewport(
@@ -1016,7 +1130,11 @@ class GLCompositorRenderer:
         return raw.reshape(h, bpl)[:, : w * 4].reshape(h, w, 4).copy()
 
     def cleanup(self) -> None:
-        """Release FBOs, VAO, and GLSL shader programs on the active GL context."""
+        """Release pooled textures, FBOs, VAO, and GLSL shader programs on the active GL context."""
+        for slot in self._tex_pool.values():
+            if slot.texture is not None and slot.texture.isCreated():
+                slot.texture.destroy()
+        self._tex_pool.clear()
         self._fbo_a = None
         self._fbo_b = None
         self._subj_fbo = None
@@ -1060,6 +1178,9 @@ class GLPreviewWidget(QOpenGLWidget):
         self._renderer = GLCompositorRenderer()
         self._layers: list[LayerFrame] = []
         self._canvas_size: tuple[int, int] = (1280, 720)
+        self._frame_dirty = True
+        self._last_fbo: QOpenGLFramebufferObject | None = None
+        self._last_render_size: tuple[int, int] | None = None
         self._cleanup_connected = False
         self._cleaned_up = False
 
@@ -1071,6 +1192,7 @@ class GLPreviewWidget(QOpenGLWidget):
         """Update layers for the next GPU composite pass and schedule repaint."""
         self._layers = list(layers)
         self._canvas_size = canvas_size
+        self._frame_dirty = True
         self.update()
 
     def initializeGL(self) -> None:
@@ -1079,6 +1201,9 @@ class GLPreviewWidget(QOpenGLWidget):
             ctx.aboutToBeDestroyed.connect(self._on_context_about_to_be_destroyed)
             self._cleanup_connected = True
         self._cleaned_up = False
+        self._frame_dirty = True
+        self._last_fbo = None
+        self._last_render_size = None
         if not self._renderer.initialize():
             self.glFailed.emit("OpenGL 3.3 Core shaders unavailable")
 
@@ -1089,14 +1214,18 @@ class GLPreviewWidget(QOpenGLWidget):
         vp_w = max(1, int(round(self.width() * dpr)))
         vp_h = max(1, int(round(self.height() * dpr)))
         render_size = compute_preview_render_size(self._canvas_size)
-        fbo = self._renderer.render_to_fbo(
-            self._layers,
-            self._canvas_size,
-            render_size=render_size,
-        )
-        if fbo is not None:
+        if self._frame_dirty or self._last_fbo is None or self._last_render_size != render_size:
+            fbo = self._renderer.render_to_fbo(
+                self._layers,
+                self._canvas_size,
+                render_size=render_size,
+            )
+            self._last_fbo = fbo
+            self._last_render_size = render_size
+            self._frame_dirty = False
+        if self._last_fbo is not None:
             self._renderer.blit_fbo_to_viewport(
-                fbo,
+                self._last_fbo,
                 self.defaultFramebufferObject(),
                 vp_w,
                 vp_h,
@@ -1108,6 +1237,8 @@ class GLPreviewWidget(QOpenGLWidget):
         if self._cleaned_up:
             return
         self._cleaned_up = True
+        self._last_fbo = None
+        self._last_render_size = None
         ctx = self.context()
         if ctx is not None and ctx.isValid():
             self.makeCurrent()
@@ -1173,9 +1304,10 @@ class CpuPreviewCanvas(QWidget):
 
 
 class PreviewDecodeWorker(QThread):
-    """Single-slot coalescing worker decoding <=540p preview frames off the UI thread."""
+    """Coalescing + bounded lookahead prefetch worker decoding <=540p frames off the UI thread."""
 
     frameReady = Signal(int, object, tuple, object)
+    prefetchAvailable = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1185,6 +1317,45 @@ class PreviewDecodeWorker(QThread):
         self._stop = threading.Event()
         self._cancel_current = threading.Event()
         self._pending: tuple[int, Project, float, dict[str, MediaInfo], bool, tuple[LayerFrame, ...]] | None = None
+
+        self._play_active: bool = False
+        self._play_gen_id: int = 0
+        self._play_project: Project | None = None
+        self._play_catalog: dict[str, MediaInfo] = {}
+        self._play_use_cpu: bool = False
+        self._playhead_frame_idx: int = 0
+        self._max_frame_idx: int = 0
+        self._next_prefetch_idx: int = 0
+        self._prefetch_buffer: OrderedDict[tuple[int, int], PrefetchedFrame] = OrderedDict()
+
+    @property
+    def decoder(self) -> ProxyDecoder:
+        return self._decoder
+
+    @property
+    def prefetch_buffer_len(self) -> int:
+        with self._lock:
+            return len(self._prefetch_buffer)
+
+    def register_proxy(self, source_path: str | Path, proxy_path: str | Path) -> None:
+        """Bind a background upright proxy and flush unpresented future prefetch frames."""
+        if not self._decoder.register_proxy(source_path, proxy_path):
+            return
+        with self._lock:
+            if self._play_active:
+                self._prefetch_buffer.clear()
+                self._next_prefetch_idx = self._playhead_frame_idx
+                self._wake.set()
+
+    def set_use_proxies(self, enabled: bool) -> None:
+        """Toggle fast editing proxies and flush buffered frames cleanly."""
+        self._decoder.set_use_proxies(enabled)
+        with self._lock:
+            self._prefetch_buffer.clear()
+            if self._play_active:
+                self._next_prefetch_idx = self._playhead_frame_idx
+                self._cancel_current.set()
+                self._wake.set()
 
     def request_render(
         self,
@@ -1196,7 +1367,7 @@ class PreviewDecodeWorker(QThread):
         use_cpu_composite: bool = False,
         extra_top_layers: Sequence[LayerFrame] = (),
     ) -> None:
-        """Schedule a frame decode, coalescing any superseded unstarted request."""
+        """Schedule a scrub/edit frame decode, coalescing any superseded unstarted request."""
         with self._lock:
             self._pending = (
                 generation_id,
@@ -1206,51 +1377,218 @@ class PreviewDecodeWorker(QThread):
                 bool(use_cpu_composite),
                 tuple(extra_top_layers),
             )
+            if not self._play_active:
+                self._prefetch_buffer.clear()
+            self._cancel_current.set()
+            self._wake.set()
+
+    def start_playback(
+        self,
+        generation_id: int,
+        project_snapshot: Project,
+        start_sec: float,
+        media_catalog: Mapping[str, MediaInfo],
+        *,
+        use_cpu_composite: bool = False,
+    ) -> None:
+        """Start or update bounded lookahead prefetching from start_sec for generation_id."""
+        fps = max(1, int(project_snapshot.fps))
+        start_idx = max(0, int(round(max(0.0, float(start_sec)) * fps)))
+        max_idx = max(start_idx, int(math.ceil(max(0.0, float(project_snapshot.duration)) * fps)))
+        with self._lock:
+            self._pending = None
+            self._play_active = True
+            self._play_gen_id = int(generation_id)
+            self._play_project = project_snapshot
+            self._play_catalog = dict(media_catalog)
+            self._play_use_cpu = bool(use_cpu_composite)
+            self._playhead_frame_idx = start_idx
+            self._max_frame_idx = max_idx
+            self._next_prefetch_idx = start_idx
+            self._prefetch_buffer.clear()
+            self._cancel_current.set()
+            self._wake.set()
+
+    def advance_playhead(self, playhead_sec: float) -> None:
+        """Advance playback cursor without cancelling active decode; drop stale frames."""
+        with self._lock:
+            if not self._play_active or self._play_project is None:
+                return
+            fps = max(1, int(self._play_project.fps))
+            idx = max(0, int(round(max(0.0, float(playhead_sec)) * fps)))
+            self._playhead_frame_idx = idx
+            stale_keys = [
+                k for k in self._prefetch_buffer.keys() if k[0] != self._play_gen_id or k[1] < idx - 1
+            ]
+            for k in stale_keys:
+                self._prefetch_buffer.pop(k, None)
+            if self._next_prefetch_idx < idx:
+                self._next_prefetch_idx = idx
+            if (
+                len(self._prefetch_buffer) < PREFETCH_LOOKAHEAD_FRAMES
+                and self._next_prefetch_idx <= self._max_frame_idx
+                and (self._next_prefetch_idx - idx) < PREFETCH_LOOKAHEAD_FRAMES
+            ):
+                self._wake.set()
+
+    def pop_playback_frame(
+        self,
+        generation_id: int,
+        target_frame_idx: int,
+    ) -> PrefetchedFrame | None:
+        """Pop the target (or immediate prior) pre-decoded frame bundle from RAM in <1ms."""
+        with self._lock:
+            stale_keys = [
+                k
+                for k in self._prefetch_buffer.keys()
+                if k[0] != generation_id or k[1] < target_frame_idx - 1
+            ]
+            for k in stale_keys:
+                self._prefetch_buffer.pop(k, None)
+
+            pf = self._prefetch_buffer.pop((generation_id, target_frame_idx), None)
+            if pf is None:
+                pf = self._prefetch_buffer.pop((generation_id, target_frame_idx - 1), None)
+            if pf is not None:
+                older_keys = [
+                    k
+                    for k in self._prefetch_buffer.keys()
+                    if k[0] == generation_id and k[1] <= pf.frame_index
+                ]
+                for k in older_keys:
+                    self._prefetch_buffer.pop(k, None)
+            if (
+                self._play_active
+                and len(self._prefetch_buffer) < PREFETCH_LOOKAHEAD_FRAMES
+                and self._next_prefetch_idx <= self._max_frame_idx
+            ):
+                self._wake.set()
+            return pf
+
+    def stop_playback(self) -> None:
+        """Stop lookahead prefetching and flush the prefetch queue immediately."""
+        with self._lock:
+            self._play_active = False
+            self._play_project = None
+            self._prefetch_buffer.clear()
             self._cancel_current.set()
             self._wake.set()
 
     def run(self) -> None:
         while not self._stop.is_set():
-            self._wake.wait(0.25)
-            if self._stop.is_set():
-                break
-
+            scrub_job = None
+            prefetch_job = None
             with self._lock:
-                job = self._pending
-                self._pending = None
-                self._cancel_current.clear()
-                self._wake.clear()
+                if self._pending is not None:
+                    scrub_job = self._pending
+                    self._pending = None
+                    self._cancel_current.clear()
+                elif self._play_active and self._play_project is not None:
+                    stale_keys = [
+                        k
+                        for k in self._prefetch_buffer.keys()
+                        if k[0] != self._play_gen_id or k[1] < self._playhead_frame_idx - 1
+                    ]
+                    for k in stale_keys:
+                        self._prefetch_buffer.pop(k, None)
+                    if self._next_prefetch_idx < self._playhead_frame_idx:
+                        self._next_prefetch_idx = self._playhead_frame_idx
+                    if (
+                        self._next_prefetch_idx <= self._max_frame_idx
+                        and len(self._prefetch_buffer) < PREFETCH_LOOKAHEAD_FRAMES
+                        and (self._next_prefetch_idx - self._playhead_frame_idx) < PREFETCH_LOOKAHEAD_FRAMES
+                    ):
+                        prefetch_job = (
+                            self._play_gen_id,
+                            self._play_project,
+                            self._next_prefetch_idx,
+                            dict(self._play_catalog),
+                            self._play_use_cpu,
+                        )
+                        self._next_prefetch_idx += 1
+                        self._cancel_current.clear()
+                if scrub_job is None and prefetch_job is None:
+                    self._wake.clear()
 
-            if job is None:
+            if scrub_job is None and prefetch_job is None:
+                self._wake.wait(0.05)
                 continue
 
-            gen_id, project_snap, ts, catalog, use_cpu, extra_top_layers = job
+            if scrub_job is not None:
+                gen_id, project_snap, ts, catalog, use_cpu, extra_top_layers = scrub_job
+                layers = self._decoder.decode_project_layers(
+                    project_snap,
+                    ts,
+                    media_catalog=catalog,
+                    cancel_event=self._cancel_current,
+                    is_playing=False,
+                )
+                if self._stop.is_set() or self._cancel_current.is_set():
+                    continue
+
+                if extra_top_layers:
+                    layers.extend(extra_top_layers)
+
+                canvas_size = project_snap.resolution.dimensions
+                render_size = compute_preview_render_size(canvas_size)
+                cpu_rgba = (
+                    composite_layers_cpu(layers, canvas_size, render_size=render_size)
+                    if use_cpu
+                    else None
+                )
+                if not self._stop.is_set() and not self._cancel_current.is_set():
+                    self.frameReady.emit(gen_id, layers, canvas_size, cpu_rgba)
+                continue
+
+            assert prefetch_job is not None
+            gen_id, proj_snap, f_idx, catalog, use_cpu = prefetch_job
+            fps = max(1, int(proj_snap.fps))
+            ts = min(proj_snap.duration, f_idx / float(fps)) if proj_snap.duration > 0.0 else 0.0
             layers = self._decoder.decode_project_layers(
-                project_snap,
+                proj_snap,
                 ts,
                 media_catalog=catalog,
                 cancel_event=self._cancel_current,
+                is_playing=True,
             )
             if self._stop.is_set() or self._cancel_current.is_set():
                 continue
 
-            if extra_top_layers:
-                layers.extend(extra_top_layers)
+            canvas_size = proj_snap.resolution.dimensions
+            cpu_rgba: np.ndarray | None = None
+            if use_cpu and not proj_snap.callouts:
+                render_size = compute_preview_render_size(canvas_size)
+                cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=render_size)
 
-            canvas_size = project_snap.resolution.dimensions
-            render_size = compute_preview_render_size(canvas_size)
-            cpu_rgba = (
-                composite_layers_cpu(layers, canvas_size, render_size=render_size)
-                if use_cpu
-                else None
-            )
-            if not self._stop.is_set() and not self._cancel_current.is_set():
-                self.frameReady.emit(gen_id, layers, canvas_size, cpu_rgba)
+            should_notify = False
+            with self._lock:
+                if (
+                    self._play_active
+                    and self._play_gen_id == gen_id
+                    and f_idx >= self._playhead_frame_idx - 1
+                ):
+                    while len(self._prefetch_buffer) >= PREFETCH_LOOKAHEAD_FRAMES:
+                        self._prefetch_buffer.popitem(last=False)
+                    self._prefetch_buffer[(gen_id, f_idx)] = PrefetchedFrame(
+                        gen_id=gen_id,
+                        frame_index=f_idx,
+                        timestamp_sec=ts,
+                        layers=layers,
+                        canvas_size=canvas_size,
+                        cpu_rgba=cpu_rgba,
+                    )
+                    should_notify = f_idx <= self._playhead_frame_idx + 1
+            if should_notify and not self._stop.is_set():
+                self.prefetchAvailable.emit(gen_id)
 
     def shutdown(self) -> None:
         """Stop the decode loop, wait for exit, and close open PyAV containers."""
         self._stop.set()
         self._cancel_current.set()
+        with self._lock:
+            self._play_active = False
+            self._pending = None
+            self._prefetch_buffer.clear()
         self._wake.set()
         self.wait(3000)
         self._decoder.close()

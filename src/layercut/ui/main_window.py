@@ -135,6 +135,7 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("&File")
         edit_menu = self.menuBar().addMenu("&Edit")
         timeline_menu = self.menuBar().addMenu("&Timeline")
+        playback_menu = self.menuBar().addMenu("&Playback")
 
         new_act = QAction("New Project", self)
         new_act.setShortcut(QKeySequence.StandardKey.New)
@@ -224,6 +225,16 @@ class MainWindow(QMainWindow):
         clear_beats_act.triggered.connect(self._on_clear_beats_requested)
         timeline_menu.addAction(clear_beats_act)
 
+        self._use_proxies_act = QAction("Use Fast Editing Proxies", self)
+        self._use_proxies_act.setCheckable(True)
+        self._use_proxies_act.setChecked(True)
+        self._use_proxies_act.setToolTip(
+            "Automatically generate and decode <=540p upright fastdecode proxies for smooth preview "
+            "(exports always use original files)"
+        )
+        self._use_proxies_act.toggled.connect(self._on_use_proxies_toggled)
+        playback_menu.addAction(self._use_proxies_act)
+
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
         for act in (new_act, open_act, save_act):
@@ -234,6 +245,8 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(demo_act)
         toolbar.addAction(export_act)
+        toolbar.addSeparator()
+        toolbar.addAction(self._use_proxies_act)
 
         for btn in toolbar.findChildren(QToolButton):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -241,6 +254,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self._media_bin.statusMessage.connect(self.statusBar().showMessage)
         self._media_bin.mediaCatalogUpdated.connect(self._on_media_catalog_updated)
+        self._media_bin.proxyReady.connect(self._on_media_proxy_ready)
 
         self._preview_panel.playheadChanged.connect(self._on_preview_playhead_changed)
         self._preview_panel.presetChanged.connect(self._on_preset_changed)
@@ -388,6 +402,19 @@ class MainWindow(QMainWindow):
         self._preview_panel.set_media_catalog(catalog)
         self._refresh_inspector()
         self._timeline._canvas.update()
+
+    def _on_media_proxy_ready(self, source_path: str, proxy_path: str) -> None:
+        self._preview_panel.register_proxy(source_path, proxy_path)
+
+    def _on_use_proxies_toggled(self, checked: bool) -> None:
+        flag = bool(checked)
+        self._media_bin.set_proxies_enabled(flag)
+        self._preview_panel.set_use_proxies(flag)
+        self.statusBar().showMessage(
+            "Fast editing proxies enabled"
+            if flag
+            else "Fast editing proxies disabled (decoding original source media)"
+        )
 
     def _on_preview_playhead_changed(self, seconds: float) -> None:
         self._timeline.set_playhead(seconds, emit_signal=False)

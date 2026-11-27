@@ -679,7 +679,9 @@ def test_glsl_330_cutout_and_neon_outline_matches_cpu_compositor(
         layers = [base_layer, top_layer]
         fbo = renderer.render_to_fbo(layers, canvas_size, render_size=(rw, rh))
         assert fbo is not None
+        assert ctx.functions().glGetError() == 0
         gl_rgba = renderer.readback_rgba(fbo)
+        assert ctx.functions().glGetError() == 0
         cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=(rw, rh))
 
         assert gl_rgba.shape == cpu_rgba.shape == (rh, rw, 4)
