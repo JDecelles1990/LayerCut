@@ -14,10 +14,11 @@ from typing import Any, Protocol, runtime_checkable
 import av
 import numpy as np
 
+from layercut.ai.hand_detector import HandDetection, HandDetector, OnnxHandDetector
 from layercut.ai.matte_engine import _apply_rotation_ccw, _resolve_frame_rotation_ccw
 from layercut.ai.model_manager import AiError, AiRuntimeUnavailableError
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
-from layercut.core.models import Clip, evaluate_clip_transform
+from layercut.core.models import Clip, HandAnchor, HandSide, evaluate_clip_transform
 from layercut.core.tracking import TrackSample
 from layercut.preview.compositor import compute_layer_placement
 from layercut.preview.proxy_decoder import MAX_PREVIEW_HEIGHT, compute_proxy_dimensions
@@ -30,6 +31,14 @@ class TrackingCancelledError(AiError):
 def probe_tracker_available() -> bool:
     """Return True if cv2 is installed without importing cv2 at module load time."""
     return importlib.util.find_spec("cv2") is not None
+
+
+def probe_hand_tracker_available() -> bool:
+    """Return True if onnxruntime and cv2 are installed without importing them."""
+    return (
+        importlib.util.find_spec("onnxruntime") is not None
+        and importlib.util.find_spec("cv2") is not None
+    )
 
 
 def _import_cv2() -> Any:
@@ -53,6 +62,7 @@ class TrackSelection:
     canvas_y: float
     canvas_box_w: float = 0.0
     canvas_box_h: float = 0.0
+    has_pick_point: bool = True
 
 
 @dataclass(frozen=True)
@@ -812,3 +822,309 @@ class OpenCvTrackerEngine:
                 )
             )
         return all_samples
+
+
+def _extract_hand_anchor_xy(det: HandDetection, anchor: HandAnchor) -> tuple[float, float]:
+    lm = det.landmarks_21
+    if anchor is HandAnchor.WRIST:
+        return float(lm[0, 0]), float(lm[0, 1])
+    if anchor is HandAnchor.INDEX_TIP:
+        return float(lm[8, 0]), float(lm[8, 1])
+    if anchor is HandAnchor.PINCH_POINT:
+        return float(0.5 * (lm[4, 0] + lm[8, 0])), float(0.5 * (lm[4, 1] + lm[8, 1]))
+    palm = lm[[0, 5, 9, 13, 17]].mean(axis=0)
+    return float(palm[0]), float(palm[1])
+
+
+def _palm_center_xy(det: HandDetection) -> tuple[float, float]:
+    palm = det.landmarks_21[[0, 5, 9, 13, 17]].mean(axis=0)
+    return float(palm[0]), float(palm[1])
+
+
+class HandLandmarkTrackerEngine:
+    """Local 21-keypoint MediaPipe ONNX hand & fingertip tracker operating on upright frames."""
+
+    def __init__(
+        self,
+        *,
+        hand_detector: HandDetector | None = None,
+        hand_side: HandSide | str = HandSide.AUTO,
+        hand_anchor: HandAnchor | str = HandAnchor.INDEX_TIP,
+        max_proxy_height: int = MAX_PREVIEW_HEIGHT,
+        min_confidence: float = 0.5,
+    ) -> None:
+        self._hand_detector = hand_detector
+        self._hand_side = HandSide(hand_side)
+        self._hand_anchor = HandAnchor(hand_anchor)
+        self._max_proxy_height = max(64, int(max_proxy_height))
+        self._min_confidence = min(1.0, max(0.0, float(min_confidence)))
+
+    def _choose_next_det(
+        self,
+        cand_list: list[HandDetection],
+        tl_t: float,
+        last_palm: tuple[float, float],
+        last_time: float,
+        seed_side: str,
+    ) -> HandDetection:
+        dt_gap = abs(tl_t - last_time)
+
+        def _cost(det: HandDetection) -> float:
+            px, py = _palm_center_xy(det)
+            dist = math.hypot(px - last_palm[0], py - last_palm[1])
+            same_side = (self._hand_side is not HandSide.AUTO) or (det.handedness == seed_side)
+            if dt_gap <= 0.35:
+                side_pen = 0.0 if same_side else 180.0
+                return dist + side_pen - 20.0 * det.score
+            side_pen = 0.0 if same_side else 120.0
+            return 0.25 * dist + side_pen - 40.0 * det.score
+
+        return min(cand_list, key=_cost)
+
+    def track_clip(
+        self,
+        clip: Clip,
+        selection: TrackSelection,
+        canvas_size: tuple[int, int],
+        *,
+        media_info: MediaInfo | None = None,
+        bidirectional: bool = True,
+        sample_fps: float = 15.0,
+        on_progress: Callable[[TrackProgress], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[TrackSample]:
+        """Track a 21-keypoint hand anchor across clip with anchor-outward identity linking."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise TrackingCancelledError("Hand tracking cancelled")
+
+        src_path = Path(clip.source_path)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Reference clip media does not exist: {src_path}")
+
+        canvas_w = max(1, int(canvas_size[0]))
+        canvas_h = max(1, int(canvas_size[1]))
+        is_image = (
+            bool(media_info.is_image)
+            if media_info is not None
+            else (src_path.suffix.lower() in IMAGE_EXTENSIONS)
+        )
+        rotation = media_info.rotation if media_info is not None else None
+
+        eff_fps = max(1.0, float(sample_fps))
+        dt = 1.0 / eff_fps
+        anchor_t = min(clip.timeline_end, max(clip.timeline_start, float(selection.anchor_time)))
+
+        raw_times: list[float] = [anchor_t]
+        if bidirectional:
+            raw_times.append(clip.timeline_start)
+            cur_t = clip.timeline_start + dt
+            while cur_t < clip.timeline_end - 1e-5:
+                raw_times.append(cur_t)
+                cur_t += dt
+            raw_times.append(clip.timeline_end)
+        else:
+            cur_t = anchor_t + dt
+            while cur_t < clip.timeline_end - 1e-5:
+                raw_times.append(cur_t)
+                cur_t += dt
+            if clip.timeline_end > anchor_t + 1e-4:
+                raw_times.append(clip.timeline_end)
+
+        raw_times.sort()
+        times_asc: list[float] = []
+        for t in raw_times:
+            if times_asc and abs(t - times_asc[-1]) <= 1e-4:
+                if abs(t - anchor_t) < abs(times_asc[-1] - anchor_t):
+                    times_asc[-1] = t
+            else:
+                times_asc.append(t)
+
+        total_steps = max(1, len(times_asc))
+        t_wall0 = time.monotonic()
+
+        detector = self._hand_detector if self._hand_detector is not None else OnnxHandDetector()
+        detector.reset()
+
+        frame_detections: list[tuple[float, list[HandDetection]]] = []
+        fw = 1
+        fh = 1
+
+        if is_image:
+            still_bgr = _decode_upright_still_bgr(
+                src_path,
+                max_height=self._max_proxy_height,
+                rotation=rotation,
+            )
+            fh, fw = still_bgr.shape[:2]
+            still_rgb = np.ascontiguousarray(still_bgr[..., ::-1])
+            still_dets = detector.detect(still_rgb)
+            for idx, tl_t in enumerate(times_asc):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TrackingCancelledError("Hand tracking cancelled")
+                frame_detections.append((tl_t, list(still_dets)))
+                if on_progress is not None:
+                    elapsed = max(1e-4, time.monotonic() - t_wall0)
+                    on_progress(
+                        TrackProgress(
+                            stage="tracking",
+                            completed_steps=idx + 1,
+                            total_steps=total_steps,
+                            fraction=min(0.95, (idx + 1) / float(total_steps)),
+                            fps=(idx + 1) / elapsed,
+                            direction="forward",
+                        )
+                    )
+        else:
+            pairs = [
+                (tl_t, OpenCvTrackerEngine._timeline_to_source_time(clip, tl_t, is_image=False))
+                for tl_t in times_asc
+            ]
+            for idx, (tl_t, frame_bgr) in enumerate(
+                _iter_sampled_bgr_frames(
+                    src_path,
+                    pairs,
+                    is_image=False,
+                    rotation=rotation,
+                    max_height=self._max_proxy_height,
+                    cancel_event=cancel_event,
+                )
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TrackingCancelledError("Hand tracking cancelled")
+                fh, fw = frame_bgr.shape[:2]
+                rgb = np.ascontiguousarray(frame_bgr[..., ::-1])
+                dets = detector.detect(rgb)
+                frame_detections.append((tl_t, list(dets)))
+                if on_progress is not None:
+                    elapsed = max(1e-4, time.monotonic() - t_wall0)
+                    on_progress(
+                        TrackProgress(
+                            stage="tracking",
+                            completed_steps=idx + 1,
+                            total_steps=total_steps,
+                            fraction=min(0.95, (idx + 1) / float(total_steps)),
+                            fps=(idx + 1) / elapsed,
+                            direction="forward",
+                        )
+                    )
+
+        filtered: list[list[HandDetection]] = []
+        for _tl_t, dets in frame_detections:
+            cands = [
+                d
+                for d in dets
+                if d.score >= self._min_confidence
+                and (
+                    self._hand_side is HandSide.AUTO
+                    or d.handedness == self._hand_side.value
+                )
+            ]
+            filtered.append(cands)
+
+        non_empty_indices = [i for i, c in enumerate(filtered) if c]
+        if not non_empty_indices:
+            if on_progress is not None:
+                elapsed = max(1e-4, time.monotonic() - t_wall0)
+                on_progress(
+                    TrackProgress(
+                        stage="done",
+                        completed_steps=total_steps,
+                        total_steps=total_steps,
+                        fraction=1.0,
+                        fps=total_steps / elapsed,
+                        direction="done",
+                    )
+                )
+            return []
+
+        anchor_idx = min(
+            range(len(frame_detections)),
+            key=lambda i: abs(frame_detections[i][0] - anchor_t),
+        )
+        if filtered[anchor_idx]:
+            seed_idx = anchor_idx
+        else:
+            seed_idx = min(
+                non_empty_indices,
+                key=lambda i: abs(frame_detections[i][0] - anchor_t),
+            )
+
+        seed_t = frame_detections[seed_idx][0]
+        seed_cands = filtered[seed_idx]
+        if selection.has_pick_point:
+            seed_tf = evaluate_clip_transform(clip, seed_t)
+            seed_pl = compute_layer_placement(
+                fw, fh, canvas_w, canvas_h, seed_tf, fit_to_canvas=True
+            )
+            fx = ((float(selection.canvas_x) / float(canvas_w)) - seed_pl.u0) / max(
+                1e-6, seed_pl.u_size
+            ) * float(fw)
+            fy = ((float(selection.canvas_y) / float(canvas_h)) - seed_pl.v0) / max(
+                1e-6, seed_pl.v_size
+            ) * float(fh)
+
+            def _pick_cost(det: HandDetection) -> float:
+                ax, ay = _extract_hand_anchor_xy(det, self._hand_anchor)
+                px, py = _palm_center_xy(det)
+                return min(math.hypot(ax - fx, ay - fy), math.hypot(px - fx, py - fy)) - 2.0 * det.score
+
+            seed_det = min(seed_cands, key=_pick_cost)
+        else:
+            seed_det = max(seed_cands, key=lambda d: d.score)
+
+        seed_side = seed_det.handedness
+        seed_palm = _palm_center_xy(seed_det)
+        linked: dict[int, HandDetection] = {seed_idx: seed_det}
+
+        # Link forward outward from seed_idx
+        last_palm = seed_palm
+        last_time = seed_t
+        for i in range(seed_idx + 1, len(frame_detections)):
+            cands = filtered[i]
+            if not cands:
+                continue
+            tl_t = frame_detections[i][0]
+            chosen = self._choose_next_det(cands, tl_t, last_palm, last_time, seed_side)
+            linked[i] = chosen
+            last_palm = _palm_center_xy(chosen)
+            last_time = tl_t
+
+        # Link backward outward from seed_idx
+        last_palm = seed_palm
+        last_time = seed_t
+        for i in range(seed_idx - 1, -1, -1):
+            cands = filtered[i]
+            if not cands:
+                continue
+            tl_t = frame_detections[i][0]
+            chosen = self._choose_next_det(cands, tl_t, last_palm, last_time, seed_side)
+            linked[i] = chosen
+            last_palm = _palm_center_xy(chosen)
+            last_time = tl_t
+
+        samples: list[TrackSample] = []
+        for i in sorted(linked):
+            tl_t = frame_detections[i][0]
+            det = linked[i]
+            ax, ay = _extract_hand_anchor_xy(det, self._hand_anchor)
+            palm_len = max(4.0, float(np.linalg.norm(det.landmarks_21[9] - det.landmarks_21[0])))
+            box = (ax - palm_len, ay - palm_len, palm_len * 2.0, palm_len * 2.0)
+            samples.append(
+                OpenCvTrackerEngine._project_box_to_sample(
+                    clip, tl_t, box, fw, fh, canvas_w, canvas_h, det.score
+                )
+            )
+
+        if on_progress is not None:
+            elapsed = max(1e-4, time.monotonic() - t_wall0)
+            on_progress(
+                TrackProgress(
+                    stage="done",
+                    completed_steps=total_steps,
+                    total_steps=total_steps,
+                    fraction=1.0,
+                    fps=max(1, len(samples)) / elapsed,
+                    direction="done",
+                )
+            )
+        return samples

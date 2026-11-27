@@ -17,6 +17,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    ColorGrade,
     CutoutEffect,
     Project,
     ResolutionPreset,
@@ -24,6 +25,7 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    VideoFx,
 )
 from layercut.preview.callout_renderer import build_callout_layer_frames, export_callout_pngs
 from layercut.preview.compositor import composite_layers_cpu
@@ -756,5 +758,47 @@ def test_export_65_keyframe_tracked_callout_with_balanced_tree_and_spill_parity(
         assert exp_ys[0] < exp_ys[1] < exp_ys[2]
         assert exp_xs[2] - exp_xs[0] > 450.0
         assert exp_ys[2] - exp_ys[0] > 180.0
+    finally:
+        decoder.close()
+
+
+def test_export_720p_color_grade_rgb_split_zoom_blur_and_glitch_parity(
+    make_testsrc_clip,
+    tmp_path: Path,
+) -> None:
+    src_mp4 = make_testsrc_clip("fx_src.mp4", duration=1.5, width=1280, height=720, fps=30)
+
+    # Safeguard 2: Non-zero timeline_start=0.4s verifies clip-local Glitch T parity vs ProxyDecoder.
+    fx_clip = Clip(
+        id="fx-test-clip",
+        source_path=str(src_mp4),
+        timeline_start=0.4,
+        duration=1.1,
+        color_grade=ColorGrade(exposure=0.3, contrast=1.25, saturation=1.4, vignette=0.6),
+        video_fx=VideoFx(rgb_split=0.55, glitch=0.7, zoom_blur=0.5),
+    )
+    project = Project(
+        name="M6 Color + FX Export",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[fx_clip])],
+    )
+
+    out_mp4 = tmp_path / "export_m6_fx.mp4"
+    res = export_project(project, out_mp4, prefer_nvenc=False)
+    assert res.output_path == out_mp4 and out_mp4.is_file()
+
+    decoder = ProxyDecoder(max_height=720, use_disk_cache=False)
+    try:
+        # Compare at t=0.6s (local_offset=0.2s) and t=0.9s (local_offset=0.5s).
+        for ts in (0.6, 0.9):
+            exp_rgb = _decode_midpoint_rgb(out_mp4, ts)
+            layers = decoder.decode_project_layers(project, ts)
+            assert len(layers) == 1
+            cpu_rgb = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(
+                np.float32
+            )
+            mae = float(np.abs(exp_rgb - cpu_rgb).mean())
+            assert mae < 10.0, f"Export vs CPU parity mismatch at t={ts}: MAE={mae:.2f}"
     finally:
         decoder.close()

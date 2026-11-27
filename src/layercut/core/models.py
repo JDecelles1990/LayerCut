@@ -14,6 +14,7 @@ SCHEMA_VERSION = 1
 SUPPORTED_FPS = (30, 60)
 MAX_VIDEO_TRACKS = 4
 MAX_AUDIO_TRACKS = 2
+VALID_MARKER_KINDS = ("manual", "beat")
 
 
 class BlendMode(StrEnum):
@@ -75,6 +76,38 @@ class CalloutStyle(StrEnum):
     PIN_BADGE = "pin_badge"
     STORY_PILL = "story_pill"
     POINTER_TAG = "pointer_tag"
+
+
+class CutoutMode(StrEnum):
+    """AI matte segmentation mode."""
+
+    BODY = "body"
+    BODY_PLUS_HANDS = "body_plus_hands"
+    HANDS_ONLY = "hands_only"
+
+
+class HandAnchor(StrEnum):
+    """21-keypoint hand landmark tracking anchor."""
+
+    PALM_CENTER = "palm_center"
+    INDEX_TIP = "index_tip"
+    PINCH_POINT = "pinch_point"
+    WRIST = "wrist"
+
+
+class HandSide(StrEnum):
+    """Target handedness filter for smart hand tracking."""
+
+    AUTO = "auto"
+    LEFT = "left"
+    RIGHT = "right"
+
+
+class TrackerMode(StrEnum):
+    """Smart motion tracker backend mode."""
+
+    OBJECT_CSRT = "object_csrt"
+    HAND_LANDMARK = "hand_landmark"
 
 
 @dataclass
@@ -168,12 +201,18 @@ class TimelineMarker:
     time_sec: float = 0.0
     label: str = ""
     color: str = "#f59e0b"
+    kind: str = "manual"
 
     def __post_init__(self) -> None:
         self.id = str(self.id) if self.id else uuid.uuid4().hex
         self.time_sec = float(self.time_sec)
         self.label = str(self.label)
         self.color = str(self.color) if self.color else "#f59e0b"
+        self.kind = str(self.kind).strip().lower() if self.kind else "manual"
+        if self.kind not in VALID_MARKER_KINDS:
+            raise ValueError(
+                f"TimelineMarker.kind must be one of {VALID_MARKER_KINDS}, got {self.kind!r}"
+            )
         if self.time_sec < 0.0:
             raise ValueError(f"TimelineMarker.time_sec must be >= 0, got {self.time_sec}")
 
@@ -183,15 +222,18 @@ class TimelineMarker:
             "time_sec": self.time_sec,
             "label": self.label,
             "color": self.color,
+            "kind": self.kind,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TimelineMarker:
+        raw_kind = data.get("kind")
         return cls(
             id=str(data["id"]) if data.get("id") else uuid.uuid4().hex,
             time_sec=float(data.get("time_sec", 0.0)),
             label=str(data.get("label", "")),
             color=str(data.get("color", "#f59e0b")),
+            kind=str(raw_kind) if raw_kind else "manual",
         )
 
 
@@ -335,6 +377,7 @@ class CutoutEffect:
     """Per-clip AI auto-cutout and neon body outline parameters."""
 
     enabled: bool = False
+    mode: CutoutMode = CutoutMode.BODY
     remove_background: bool = True
     matte_path: str = ""
     outline_enabled: bool = False
@@ -346,6 +389,7 @@ class CutoutEffect:
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
+        self.mode = CutoutMode(self.mode)
         self.remove_background = bool(self.remove_background)
         self.matte_path = str(self.matte_path) if self.matte_path else ""
         self.outline_enabled = bool(self.outline_enabled)
@@ -379,6 +423,7 @@ class CutoutEffect:
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "mode": self.mode.value,
             "remove_background": self.remove_background,
             "matte_path": self.matte_path,
             "outline_enabled": self.outline_enabled,
@@ -393,6 +438,7 @@ class CutoutEffect:
     def from_dict(cls, data: dict[str, Any]) -> CutoutEffect:
         return cls(
             enabled=bool(data.get("enabled", False)),
+            mode=CutoutMode(data.get("mode", CutoutMode.BODY.value)),
             remove_background=bool(data.get("remove_background", True)),
             matte_path=str(data.get("matte_path", "")),
             outline_enabled=bool(data.get("outline_enabled", False)),
@@ -401,6 +447,121 @@ class CutoutEffect:
             outline_glow=int(data.get("outline_glow", 12)),
             outline_opacity=float(data.get("outline_opacity", 1.0)),
             matte_threshold=float(data.get("matte_threshold", 0.5)),
+        )
+
+
+@dataclass
+class ColorGrade:
+    """Per-clip color grading adjustments shared across preview and FFmpeg export."""
+
+    exposure: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    vignette: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.exposure = float(self.exposure)
+        self.contrast = float(self.contrast)
+        self.saturation = float(self.saturation)
+        self.vignette = float(self.vignette)
+
+        if self.exposure < -1.0 - 1e-6 or self.exposure > 1.0 + 1e-6:
+            raise ValueError(
+                f"ColorGrade.exposure must be in [-1.0, 1.0], got {self.exposure}"
+            )
+        self.exposure = min(1.0, max(-1.0, self.exposure))
+
+        if self.contrast < -1e-6 or self.contrast > 2.0 + 1e-6:
+            raise ValueError(
+                f"ColorGrade.contrast must be in [0.0, 2.0], got {self.contrast}"
+            )
+        self.contrast = min(2.0, max(0.0, self.contrast))
+
+        if self.saturation < -1e-6 or self.saturation > 2.0 + 1e-6:
+            raise ValueError(
+                f"ColorGrade.saturation must be in [0.0, 2.0], got {self.saturation}"
+            )
+        self.saturation = min(2.0, max(0.0, self.saturation))
+
+        if self.vignette < -1e-6 or self.vignette > 1.0 + 1e-6:
+            raise ValueError(
+                f"ColorGrade.vignette must be in [0.0, 1.0], got {self.vignette}"
+            )
+        self.vignette = min(1.0, max(0.0, self.vignette))
+
+    @property
+    def is_identity(self) -> bool:
+        return (
+            abs(self.exposure) <= 1e-6
+            and abs(self.contrast - 1.0) <= 1e-6
+            and abs(self.saturation - 1.0) <= 1e-6
+            and self.vignette <= 1e-6
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "exposure": self.exposure,
+            "contrast": self.contrast,
+            "saturation": self.saturation,
+            "vignette": self.vignette,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ColorGrade:
+        return cls(
+            exposure=float(data.get("exposure", 0.0)),
+            contrast=float(data.get("contrast", 1.0)),
+            saturation=float(data.get("saturation", 1.0)),
+            vignette=float(data.get("vignette", 0.0)),
+        )
+
+
+@dataclass
+class VideoFx:
+    """Per-clip CapCut-style creative effects shared across preview and FFmpeg export."""
+
+    rgb_split: float = 0.0
+    glitch: float = 0.0
+    zoom_blur: float = 0.0
+
+    def __post_init__(self) -> None:
+        self.rgb_split = float(self.rgb_split)
+        self.glitch = float(self.glitch)
+        self.zoom_blur = float(self.zoom_blur)
+
+        for name, val in (
+            ("rgb_split", self.rgb_split),
+            ("glitch", self.glitch),
+            ("zoom_blur", self.zoom_blur),
+        ):
+            if val < -1e-6 or val > 1.0 + 1e-6:
+                raise ValueError(f"VideoFx.{name} must be in [0.0, 1.0], got {val}")
+
+        self.rgb_split = min(1.0, max(0.0, self.rgb_split))
+        self.glitch = min(1.0, max(0.0, self.glitch))
+        self.zoom_blur = min(1.0, max(0.0, self.zoom_blur))
+
+    @property
+    def is_identity(self) -> bool:
+        return (
+            self.rgb_split <= 1e-6
+            and self.glitch <= 1e-6
+            and self.zoom_blur <= 1e-6
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "rgb_split": self.rgb_split,
+            "glitch": self.glitch,
+            "zoom_blur": self.zoom_blur,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> VideoFx:
+        return cls(
+            rgb_split=float(data.get("rgb_split", 0.0)),
+            glitch=float(data.get("glitch", 0.0)),
+            zoom_blur=float(data.get("zoom_blur", 0.0)),
         )
 
 
@@ -421,6 +582,8 @@ class Clip:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     keyframes: list[TransformKeyframe] = field(default_factory=list)
     cutout: CutoutEffect = field(default_factory=CutoutEffect)
+    color_grade: ColorGrade = field(default_factory=ColorGrade)
+    video_fx: VideoFx = field(default_factory=VideoFx)
 
     def __post_init__(self) -> None:
         if not self.source_path:
@@ -433,6 +596,10 @@ class Clip:
         self.blend_mode = BlendMode(self.blend_mode)
         if isinstance(self.cutout, dict):
             self.cutout = CutoutEffect.from_dict(self.cutout)
+        if isinstance(self.color_grade, dict):
+            self.color_grade = ColorGrade.from_dict(self.color_grade)
+        if isinstance(self.video_fx, dict):
+            self.video_fx = VideoFx.from_dict(self.video_fx)
         if self.timeline_start < 0.0:
             raise ValueError(f"Clip.timeline_start must be >= 0, got {self.timeline_start}")
         if self.duration <= 0.0:
@@ -474,6 +641,8 @@ class Clip:
             "muted": self.muted,
             "keyframes": [kf.to_dict() for kf in self.keyframes],
             "cutout": self.cutout.to_dict(),
+            "color_grade": self.color_grade.to_dict(),
+            "video_fx": self.video_fx.to_dict(),
         }
 
     @classmethod
@@ -489,6 +658,18 @@ class Clip:
             CutoutEffect.from_dict(cutout_raw)
             if isinstance(cutout_raw, dict)
             else CutoutEffect()
+        )
+        color_grade_raw = data.get("color_grade")
+        color_grade = (
+            ColorGrade.from_dict(color_grade_raw)
+            if isinstance(color_grade_raw, dict)
+            else ColorGrade()
+        )
+        video_fx_raw = data.get("video_fx")
+        video_fx = (
+            VideoFx.from_dict(video_fx_raw)
+            if isinstance(video_fx_raw, dict)
+            else VideoFx()
         )
         clip_opacity = float(data.get("opacity", 1.0))
         keyframes_raw = data.get("keyframes", [])
@@ -510,6 +691,8 @@ class Clip:
                 if isinstance(item, dict)
             ],
             cutout=cutout,
+            color_grade=color_grade,
+            video_fx=video_fx,
         )
 
 

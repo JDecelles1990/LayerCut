@@ -36,6 +36,7 @@ from layercut.preview.compositor import (
     BLEND_MODE_GLSL_IDS,
     LayerFrame,
     composite_layers_cpu,
+    compute_glitch_bucket,
     compute_layer_placement,
     compute_preview_render_size,
     parse_hex_rgb_norm,
@@ -236,6 +237,97 @@ void main() {
 }
 """
 
+_COLOR_GRADE_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_src_tex;
+uniform vec4 u_color_params;
+
+void main() {
+    vec4 src = texture(u_src_tex, v_uv);
+    vec3 rgb = clamp((src.rgb * u_color_params.x - vec3(0.5)) * u_color_params.y + vec3(0.5), 0.0, 1.0);
+    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(vec3(luma), rgb, u_color_params.z), 0.0, 1.0);
+    if (u_color_params.w > 1e-6) {
+        float rad = length((v_uv - vec2(0.5)) * 2.0);
+        float vig = 1.0 - u_color_params.w * smoothstep(0.35, 1.25, rad);
+        rgb = clamp(rgb * vig, 0.0, 1.0);
+    }
+    fragColor = vec4(rgb, src.a);
+}
+"""
+
+_RGB_SPLIT_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_src_tex;
+uniform vec4 u_split_params;
+
+void main() {
+    float min_x = u_split_params.y;
+    float max_x = u_split_params.z;
+    float r = texture(u_src_tex, vec2(clamp(v_uv.x - u_split_params.x, min_x, max_x), v_uv.y)).r;
+    vec4 ga = texture(u_src_tex, vec2(clamp(v_uv.x, min_x, max_x), v_uv.y));
+    float b = texture(u_src_tex, vec2(clamp(v_uv.x + u_split_params.x, min_x, max_x), v_uv.y)).b;
+    fragColor = vec4(r, ga.g, b, ga.a);
+}
+"""
+
+_ZOOM_BLUR_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_src_tex;
+uniform vec4 u_zoom_params;
+
+void main() {
+    vec2 uv_min = u_zoom_params.yz;
+    vec2 uv_max = vec2(1.0) - uv_min;
+    vec4 acc = vec4(0.0);
+    for (int i = 0; i < 7; ++i) {
+        float s_i = u_zoom_params.x * (float(i) / 6.0);
+        vec2 uv_i = clamp(vec2(0.5) + (v_uv - vec2(0.5)) * (1.0 - s_i), uv_min, uv_max);
+        acc += texture(u_src_tex, uv_i);
+    }
+    fragColor = clamp(acc / 7.0, 0.0, 1.0);
+}
+"""
+
+_GLITCH_FRAGMENT_SRC = """#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform sampler2D u_src_tex;
+uniform vec4 u_glitch_params;
+
+void main() {
+    float g = u_glitch_params.x;
+    float b = u_glitch_params.y;
+    float w = max(1.0, u_glitch_params.z);
+    float band_idx = min(15.0, floor(v_uv.y * 16.0));
+    float h1 = sin(b * 1.73 + band_idx * 2.17);
+    float h2 = sin(b * 2.91 - band_idx * 1.37 + 1.1);
+    float act = step(0.45, abs(h2));
+    float bdx = round(g * 0.045 * w * h1 * act);
+    float cdx = round(g * 0.015 * w * (0.5 + 0.5 * abs(sin(b * 2.31))));
+
+    float sh_r = clamp(bdx - cdx, -127.0, 127.0) / w;
+    float sh_g = clamp(bdx, -127.0, 127.0) / w;
+    float sh_b = clamp(bdx + cdx, -127.0, 127.0) / w;
+
+    float min_x = 0.5 / w;
+    float max_x = 1.0 - min_x;
+    float r = texture(u_src_tex, vec2(clamp(v_uv.x + sh_r, min_x, max_x), v_uv.y)).r;
+    vec4 ga = texture(u_src_tex, vec2(clamp(v_uv.x + sh_g, min_x, max_x), v_uv.y));
+    float bl = texture(u_src_tex, vec2(clamp(v_uv.x + sh_b, min_x, max_x), v_uv.y)).b;
+
+    float scan = 1.0 - (0.15 * g) * (0.5 + 0.5 * sin(v_uv.y * 90.0 * 6.2831853));
+    fragColor = vec4(clamp(vec3(r, ga.g, bl) * scan, 0.0, 1.0), ga.a);
+}
+"""
+
 
 def opengl_33_surface_format() -> QSurfaceFormat:
     """Return the QSurfaceFormat configured for OpenGL 3.3 Core Profile."""
@@ -276,6 +368,10 @@ class GLCompositorRenderer:
         self._matte_place_prog: QOpenGLShaderProgram | None = None
         self._dilate_prog: QOpenGLShaderProgram | None = None
         self._blur_prog: QOpenGLShaderProgram | None = None
+        self._color_grade_prog: QOpenGLShaderProgram | None = None
+        self._rgb_split_prog: QOpenGLShaderProgram | None = None
+        self._zoom_blur_prog: QOpenGLShaderProgram | None = None
+        self._glitch_prog: QOpenGLShaderProgram | None = None
         self._vao: QOpenGLVertexArrayObject | None = None
         self._fbo_a: QOpenGLFramebufferObject | None = None
         self._fbo_b: QOpenGLFramebufferObject | None = None
@@ -284,6 +380,8 @@ class GLCompositorRenderer:
         self._glow_fbo: QOpenGLFramebufferObject | None = None
         self._aux_fbo_a: QOpenGLFramebufferObject | None = None
         self._aux_fbo_b: QOpenGLFramebufferObject | None = None
+        self._fx_fbo_a: QOpenGLFramebufferObject | None = None
+        self._fx_fbo_b: QOpenGLFramebufferObject | None = None
         self._initialized = False
 
     @property
@@ -324,7 +422,11 @@ class GLCompositorRenderer:
         matte_place = self._compile_program(_MATTE_PLACE_FRAGMENT_SRC)
         dilate = self._compile_program(_DILATE_3X3_FRAGMENT_SRC)
         blur = self._compile_program(_BLUR_1D_FRAGMENT_SRC)
-        if not all((comp, blit, matte_place, dilate, blur)):
+        color_grade = self._compile_program(_COLOR_GRADE_FRAGMENT_SRC)
+        rgb_split = self._compile_program(_RGB_SPLIT_FRAGMENT_SRC)
+        zoom_blur = self._compile_program(_ZOOM_BLUR_FRAGMENT_SRC)
+        glitch = self._compile_program(_GLITCH_FRAGMENT_SRC)
+        if not all((comp, blit, matte_place, dilate, blur, color_grade, rgb_split, zoom_blur, glitch)):
             return False
 
         vao = QOpenGLVertexArrayObject()
@@ -336,6 +438,10 @@ class GLCompositorRenderer:
         self._matte_place_prog = matte_place
         self._dilate_prog = dilate
         self._blur_prog = blur
+        self._color_grade_prog = color_grade
+        self._rgb_split_prog = rgb_split
+        self._zoom_blur_prog = zoom_blur
+        self._glitch_prog = glitch
         self._vao = vao
         self._initialized = True
         return True
@@ -361,6 +467,156 @@ class GLCompositorRenderer:
             self._glow_fbo = QOpenGLFramebufferObject(w, h)
             self._aux_fbo_a = QOpenGLFramebufferObject(w, h)
             self._aux_fbo_b = QOpenGLFramebufferObject(w, h)
+            self._fx_fbo_a = None
+            self._fx_fbo_b = None
+
+    def _ensure_fx_fbos(self, width: int, height: int) -> None:
+        w = max(2, int(width))
+        h = max(2, int(height))
+        if (
+            self._fx_fbo_a is None
+            or self._fx_fbo_b is None
+            or self._fx_fbo_a.width() != w
+            or self._fx_fbo_a.height() != h
+        ):
+            self._fx_fbo_a = QOpenGLFramebufferObject(w, h)
+            self._fx_fbo_b = QOpenGLFramebufferObject(w, h)
+
+    def _run_fx_quad(
+        self,
+        gl: Any,
+        prog: QOpenGLShaderProgram,
+        src_tex_id: int,
+        dst_fbo: QOpenGLFramebufferObject,
+        w: int,
+        h: int,
+        uniform_name: str,
+        uniform_vec4: QVector4D,
+    ) -> None:
+        assert self._vao is not None
+        dst_fbo.bind()
+        gl.glViewport(0, 0, w, h)
+        self._vao.bind()
+        prog.bind()
+        self._bind_fbo_tex_clamped(gl, 0, src_tex_id)
+        prog.setUniformValue(prog.uniformLocation("u_src_tex"), 0)
+        prog.setUniformValue(prog.uniformLocation(uniform_name), uniform_vec4)
+        gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
+        gl.glBindTexture(_GL_TEXTURE_2D, 0)
+        prog.release()
+        self._vao.release()
+        dst_fbo.release()
+
+    def _run_layer_fx_passes(
+        self,
+        gl: Any,
+        src_tex_id: int,
+        src_w: int,
+        src_h: int,
+        layer: LayerFrame,
+    ) -> int:
+        """Apply ColorGrade + VideoFx passes in clip texture space; no-op when identity."""
+        cg = layer.color_grade
+        fx = layer.video_fx
+        if cg.is_identity and fx.is_identity:
+            return src_tex_id
+
+        self._ensure_fx_fbos(src_w, src_h)
+        assert (
+            self._fx_fbo_a is not None
+            and self._fx_fbo_b is not None
+            and self._color_grade_prog is not None
+            and self._rgb_split_prog is not None
+            and self._zoom_blur_prog is not None
+            and self._glitch_prog is not None
+        )
+
+        cur_tex_id = src_tex_id
+        dst_fbo = self._fx_fbo_a
+        alt_fbo = self._fx_fbo_b
+
+        def _swap_dst() -> None:
+            nonlocal cur_tex_id, dst_fbo, alt_fbo
+            cur_tex_id = dst_fbo.texture()
+            dst_fbo, alt_fbo = alt_fbo, dst_fbo
+
+        if not cg.is_identity:
+            self._run_fx_quad(
+                gl,
+                self._color_grade_prog,
+                cur_tex_id,
+                dst_fbo,
+                src_w,
+                src_h,
+                "u_color_params",
+                QVector4D(
+                    float(2.0 ** float(cg.exposure)),
+                    float(cg.contrast),
+                    float(cg.saturation),
+                    float(cg.vignette),
+                ),
+            )
+            _swap_dst()
+
+        if fx.rgb_split > 1e-6:
+            dx_px = min(255, max(0, int(round(float(fx.rgb_split) * 0.025 * src_w))))
+            if dx_px > 0:
+                min_x = 0.5 / float(max(1, src_w))
+                self._run_fx_quad(
+                    gl,
+                    self._rgb_split_prog,
+                    cur_tex_id,
+                    dst_fbo,
+                    src_w,
+                    src_h,
+                    "u_split_params",
+                    QVector4D(
+                        dx_px / float(max(1, src_w)),
+                        min_x,
+                        1.0 - min_x,
+                        0.0,
+                    ),
+                )
+                _swap_dst()
+
+        if fx.zoom_blur > 1e-6:
+            self._run_fx_quad(
+                gl,
+                self._zoom_blur_prog,
+                cur_tex_id,
+                dst_fbo,
+                src_w,
+                src_h,
+                "u_zoom_params",
+                QVector4D(
+                    0.22 * float(fx.zoom_blur),
+                    0.5 / float(max(1, src_w)),
+                    0.5 / float(max(1, src_h)),
+                    0.0,
+                ),
+            )
+            _swap_dst()
+
+        if fx.glitch > 1e-6:
+            bucket_f = float(compute_glitch_bucket(layer.clip_time_sec))
+            self._run_fx_quad(
+                gl,
+                self._glitch_prog,
+                cur_tex_id,
+                dst_fbo,
+                src_w,
+                src_h,
+                "u_glitch_params",
+                QVector4D(
+                    float(fx.glitch),
+                    bucket_f,
+                    float(max(1, src_w)),
+                    float(max(1, src_h)),
+                ),
+            )
+            _swap_dst()
+
+        return cur_tex_id
 
     def _run_blur_pass(
         self,
@@ -399,7 +655,7 @@ class GLCompositorRenderer:
     def _prepare_outline_fbos(
         self,
         gl: Any,
-        top_tex: QOpenGLTexture,
+        top_tex_id: int,
         matte_tex: QOpenGLTexture,
         placement: Any,
         render_w: int,
@@ -431,7 +687,7 @@ class GLCompositorRenderer:
         gl.glViewport(0, 0, render_w, render_h)
         self._vao.bind()
         self._matte_place_prog.bind()
-        top_tex.bind(0)
+        self._bind_fbo_tex_clamped(gl, 0, top_tex_id)
         matte_tex.bind(1)
         self._matte_place_prog.setUniformValue(
             self._matte_place_prog.uniformLocation("u_top_tex"), 0
@@ -453,7 +709,8 @@ class GLCompositorRenderer:
         )
         gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         matte_tex.release(1)
-        top_tex.release(0)
+        gl.glActiveTexture(_GL_TEXTURE0)
+        gl.glBindTexture(_GL_TEXTURE_2D, 0)
         self._matte_place_prog.release()
         self._vao.release()
         self._subj_fbo.release()
@@ -553,6 +810,8 @@ class GLCompositorRenderer:
             tex.setMinMagFilters(QOpenGLTexture.Filter.Linear, QOpenGLTexture.Filter.Linear)
             tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
 
+            top_tex_id = self._run_layer_fx_passes(gl, tex.textureId(), src_w, src_h, layer)
+
             placement = compute_layer_placement(
                 src_w,
                 src_h,
@@ -595,7 +854,7 @@ class GLCompositorRenderer:
                     outline_opacity = float(cutout.outline_opacity)
                     has_glow = self._prepare_outline_fbos(
                         gl,
-                        tex,
+                        top_tex_id,
                         matte_tex,
                         placement,
                         render_w,
@@ -615,7 +874,7 @@ class GLCompositorRenderer:
             self._composite_prog.bind()
 
             self._bind_fbo_tex_clamped(gl, 0, self._fbo_a.texture())
-            tex.bind(1)
+            self._bind_fbo_tex_clamped(gl, 1, top_tex_id)
             if cutout_mode == 1 and matte_tex is not None:
                 matte_tex.bind(2)
             elif cutout_mode == 2:
@@ -685,7 +944,8 @@ class GLCompositorRenderer:
                 for unit in (4, 3, 2):
                     gl.glActiveTexture(_GL_TEXTURE0 + unit)
                     gl.glBindTexture(_GL_TEXTURE_2D, 0)
-            tex.release(1)
+            gl.glActiveTexture(_GL_TEXTURE0 + 1)
+            gl.glBindTexture(_GL_TEXTURE_2D, 0)
             gl.glActiveTexture(_GL_TEXTURE0)
             gl.glBindTexture(_GL_TEXTURE_2D, 0)
             self._composite_prog.release()
@@ -764,6 +1024,8 @@ class GLCompositorRenderer:
         self._glow_fbo = None
         self._aux_fbo_a = None
         self._aux_fbo_b = None
+        self._fx_fbo_a = None
+        self._fx_fbo_b = None
         if self._vao is not None:
             if self._vao.isCreated():
                 self._vao.destroy()
@@ -774,6 +1036,10 @@ class GLCompositorRenderer:
             "_matte_place_prog",
             "_dilate_prog",
             "_blur_prog",
+            "_color_grade_prog",
+            "_rgb_split_prog",
+            "_zoom_blur_prog",
+            "_glitch_prog",
         ):
             prog = getattr(self, attr)
             if prog is not None:

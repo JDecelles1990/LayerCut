@@ -293,12 +293,20 @@ class _TimelineCanvas(QWidget):
             return None
         w = float(self.width())
         for marker in reversed(project.markers):
+            if marker.kind == "beat":
+                continue
             mx = self._scale.time_to_x(marker.time_sec)
             dx = x_px - mx
             if mx + 16.0 > w:
                 if -16.0 <= dx <= 6.0:
                     return marker
             elif -6.0 <= dx <= 16.0:
+                return marker
+        for marker in reversed(project.markers):
+            if marker.kind != "beat":
+                continue
+            mx = self._scale.time_to_x(marker.time_sec)
+            if abs(x_px - mx) <= 6.0:
                 return marker
         return None
 
@@ -722,10 +730,12 @@ class _TimelineCanvas(QWidget):
                 mx = self._scale.time_to_x(marker.time_sec)
                 if mx < header_w - 2.0 or mx > w + 2.0:
                     continue
+                default_col = "#ec4899" if marker.kind == "beat" else "#f59e0b"
                 m_color = QColor(marker.color)
                 if not m_color.isValid():
-                    m_color = QColor("#f59e0b")
-                guide_color = QColor(m_color.red(), m_color.green(), m_color.blue(), 110)
+                    m_color = QColor(default_col)
+                alpha = 75 if marker.kind == "beat" else 110
+                guide_color = QColor(m_color.red(), m_color.green(), m_color.blue(), alpha)
                 painter.setPen(QPen(guide_color, 1.0, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(mx, float(RULER_HEIGHT_PX)), QPointF(mx, h))
             painter.restore()
@@ -749,12 +759,37 @@ class _TimelineCanvas(QWidget):
             )
             painter.drawPolygon(head)
 
-        # Ruler marker pennant flags drawn AFTER playhead so markers at t=0 or under playhead stay clearly visible
+        # Ruler marker beat ticks & manual pennant flags drawn AFTER playhead so markers stay clearly visible
         if project is not None and project.markers:
             painter.save()
             painter.setClipRect(QRectF(header_w, 0.0, max(0.0, w - header_w), float(RULER_HEIGHT_PX)))
+            for marker in project.markers:
+                if marker.kind != "beat":
+                    continue
+                mx = self._scale.time_to_x(marker.time_sec)
+                if mx < header_w - 8.0 or mx > w + 8.0:
+                    continue
+                b_color = QColor(marker.color)
+                if not b_color.isValid():
+                    b_color = QColor("#ec4899")
+                painter.setPen(QPen(b_color, 1.6))
+                painter.drawLine(QPointF(mx, 10.0), QPointF(mx, float(RULER_HEIGHT_PX)))
+                painter.setBrush(b_color)
+                painter.setPen(QPen(QColor("#0f172a"), 1.0))
+                beat_cap = QPolygonF(
+                    [
+                        QPointF(mx, 4.0),
+                        QPointF(mx + 4.0, 8.0),
+                        QPointF(mx, 12.0),
+                        QPointF(mx - 4.0, 8.0),
+                    ]
+                )
+                painter.drawPolygon(beat_cap)
+
             painter.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
             for marker in project.markers:
+                if marker.kind == "beat":
+                    continue
                 mx = self._scale.time_to_x(marker.time_sec)
                 if mx < header_w - 16.0 or mx > w + 16.0:
                     continue
@@ -1153,11 +1188,18 @@ class _TimelineCanvas(QWidget):
                 act = color_menu.addAction(name)
                 color_actions[act] = hex_color
             delete_act = menu.addAction("Delete Marker")
+            clear_beats_act = (
+                menu.addAction("Clear All Beat Markers")
+                if marker.kind == "beat"
+                else None
+            )
             chosen = menu.exec(event.globalPos())
             if chosen is edit_act:
                 self._owner.edit_marker_dialog(marker.id)
             elif chosen is delete_act:
                 self._owner.delete_marker_by_id(marker.id)
+            elif clear_beats_act is not None and chosen is clear_beats_act:
+                self._owner.clearBeatsRequested.emit()
             elif chosen in color_actions:
                 self._owner.set_marker_color(marker.id, color_actions[chosen])
             return
@@ -1325,6 +1367,8 @@ class TimelineWidget(QFrame):
     calloutSelectionChanged = Signal(object)
     projectMutated = Signal(dict, dict, object, object, str)
     liveRefreshRequested = Signal()
+    beatSyncRequested = Signal()
+    clearBeatsRequested = Signal()
     statusMessage = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1338,6 +1382,7 @@ class TimelineWidget(QFrame):
         self._selected_clip_id: str | None = None
         self._selected_callout_id: str | None = None
         self._snap_enabled: bool = True
+        self._beat_sync_busy: bool = False
 
         self._waveform_cache = WaveformCache(use_disk_cache=True)
         self._waveform_pool = QThreadPool(self)
@@ -1386,6 +1431,13 @@ class TimelineWidget(QFrame):
         self._marker_btn.setToolTip("Drop a ruler navigation marker at playhead (M)")
         self._marker_btn.clicked.connect(lambda: self.add_marker_at_playhead())
         toolbar.addWidget(self._marker_btn)
+
+        self._beats_btn = QPushButton("🎵 Beats")
+        self._beats_btn.setObjectName("beatActionButton")
+        self._beats_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beats_btn.setToolTip("Auto-detect music beats and drop snap-ready beat markers")
+        self._beats_btn.clicked.connect(self.beatSyncRequested.emit)
+        toolbar.addWidget(self._beats_btn)
 
         toolbar.addStretch(1)
 
@@ -1525,6 +1577,23 @@ class TimelineWidget(QFrame):
                     return track, clip
         return None
 
+    def set_beat_sync_busy(self, busy: bool) -> None:
+        """Disable duplicate beat-detection triggers while background worker runs."""
+        self._beat_sync_busy = bool(busy)
+        self._refresh_pin_button_state()
+
+    def _has_any_audio_clip(self) -> bool:
+        if self._project is None:
+            return False
+        for track in self._project.tracks:
+            if track.kind is TrackKind.AUDIO and track.clips:
+                return True
+            if track.kind is TrackKind.VIDEO:
+                for clip in track.clips:
+                    if clip.has_audio and not self._canvas._media_flags(clip.source_path)[0]:
+                        return True
+        return False
+
     def _refresh_pin_button_state(self) -> None:
         target = self._find_pin_target_clip()
         self._add_pin_btn.setEnabled(target is not None)
@@ -1537,6 +1606,7 @@ class TimelineWidget(QFrame):
             self._add_pin_btn.setToolTip(
                 f"Drop or update an animation pin on {track.name} (Position, Size & Opacity) at playhead (K)"
             )
+        self._beats_btn.setEnabled(bool(not self._beat_sync_busy and self._has_any_audio_clip()))
 
     def add_animation_pin_at_playhead(self) -> bool:
         """Auto-select topmost visible active video clip if needed and pin Pos, Scale, and Opacity."""

@@ -240,13 +240,13 @@ class PreviewPanel(QFrame):
         self._overlay.set_callout_drop_armed(checked)
         self.calloutDropArmedChanged.emit(checked)
 
-    def set_track_pick_armed(self, armed: bool) -> None:
+    def set_track_pick_armed(self, armed: bool, *, prompt: str | None = None) -> None:
         flag = bool(armed)
         if flag and self.is_callout_drop_armed:
             self.set_callout_drop_armed(False)
         changed = self._track_pick_armed != flag
         self._track_pick_armed = flag
-        self._overlay.set_track_pick_armed(flag)
+        self._overlay.set_track_pick_armed(flag, prompt=prompt)
         if changed:
             self.trackPickArmedChanged.emit(flag)
 

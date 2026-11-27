@@ -15,10 +15,12 @@ import numpy as np
 import pytest
 
 from layercut.ai import (
+    AiError,
     MatteCancelledError,
     MatteEngine,
     MatteProgress,
     RvmOnnxMatteEngine,
+    ensure_hand_models,
     ensure_rvm_model,
     matte_cache_path,
     probe_ai_provider_label,
@@ -27,7 +29,7 @@ from layercut.ai import (
     write_grayscale_png,
 )
 from layercut.core.media_probe import probe_media
-from layercut.core.models import Clip, CutoutEffect, Project, ResolutionPreset, Track, TrackKind
+from layercut.core.models import Clip, CutoutEffect, CutoutMode, Project, ResolutionPreset, Track, TrackKind
 from layercut.paths import find_ffmpeg, subprocess_creationflags
 from layercut.preview.proxy_decoder import ProxyDecoder
 
@@ -167,12 +169,22 @@ def test_select_downsample_ratio_and_cache_key_invalidation(
     cache_root = tmp_path / "ai_masks"
 
     c_vid0 = matte_cache_path(vid, rotation=0, is_image=False, cache_root=cache_root)
+    c_vid_body = matte_cache_path(
+        vid, rotation=0, cutout_mode=CutoutMode.BODY, is_image=False, cache_root=cache_root
+    )
+    c_vid_bph = matte_cache_path(
+        vid, rotation=0, cutout_mode=CutoutMode.BODY_PLUS_HANDS, is_image=False, cache_root=cache_root
+    )
+    c_vid_hands = matte_cache_path(
+        vid, rotation=0, cutout_mode=CutoutMode.HANDS_ONLY, is_image=False, cache_root=cache_root
+    )
     c_vid90 = matte_cache_path(vid, rotation=90, is_image=False, cache_root=cache_root)
     c_png = matte_cache_path(png, rotation=0, is_image=True, cache_root=cache_root)
 
     assert c_vid0.suffix == ".mp4"
     assert c_png.suffix == ".png"
-    assert c_vid0 != c_vid90
+    assert c_vid0 == c_vid_body
+    assert len({c_vid0, c_vid_bph, c_vid_hands, c_vid90}) == 4
 
     # Changing mtime_ns invalidates cache key.
     st = vid.stat()
@@ -216,6 +228,60 @@ def test_ensure_rvm_model_atomic_download_and_cancel_cleanup(
     assert dl_path.read_bytes() == payload
     assert not dl_path.with_suffix(".onnx.part").exists()
     assert events and events[-1][0] == len(payload)
+
+
+def test_ensure_hand_models_atomic_download_sha256_verify_and_env_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LAYERCUT_PALM_MODEL_PATH", raising=False)
+    monkeypatch.delenv("LAYERCUT_HANDPOSE_MODEL_PATH", raising=False)
+    monkeypatch.setattr("layercut.ai.model_manager.models_dir", lambda ensure_exists=False: tmp_path / "models")
+    monkeypatch.setattr("layercut.ai.model_manager.assets_dir", lambda: tmp_path / "no_assets")
+
+    palm_bytes = b"PALM" * 4096
+    hp_bytes = b"HANDPOSE" * 2048
+
+    # Safeguard #3: Official SHA-256 verification rejects corrupted payload and cleans .part cleanly.
+    with pytest.raises(AiError, match="SHA-256 mismatch"):
+        ensure_hand_models(
+            opener=lambda u: _FakeChunkedResponse(palm_bytes if "palm" in u else hp_bytes),
+            verify_sha256=True,
+        )
+    assert not (tmp_path / "models" / "palm_detection_mediapipe_2023feb.onnx").exists()
+    assert not (tmp_path / "models" / "palm_detection_mediapipe_2023feb.onnx.part").exists()
+
+    # Cancel cleanup
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    with pytest.raises(MatteCancelledError):
+        ensure_hand_models(
+            cancel_event=cancel_ev,
+            opener=lambda u: _FakeChunkedResponse(palm_bytes if "palm" in u else hp_bytes),
+        )
+
+    # Synthetic download without SHA verification (simulating custom/test opener)
+    progress: list[tuple[int, int]] = []
+    palm_p, hp_p = ensure_hand_models(
+        on_progress=lambda dl, tot: progress.append((dl, tot)),
+        opener=lambda u: _FakeChunkedResponse(palm_bytes if "palm" in u else hp_bytes, chunk_limit=4096),
+    )
+    assert palm_p.is_file() and palm_p.read_bytes() == palm_bytes
+    assert hp_p.is_file() and hp_p.read_bytes() == hp_bytes
+    assert not palm_p.with_suffix(".onnx.part").exists()
+    assert not hp_p.with_suffix(".onnx.part").exists()
+    assert progress and progress[-1][0] == len(palm_bytes) + len(hp_bytes)
+
+    # Env override resolves custom paths directly
+    custom_palm = tmp_path / "custom_palm.onnx"
+    custom_hp = tmp_path / "custom_hp.onnx"
+    custom_palm.write_bytes(b"p")
+    custom_hp.write_bytes(b"h")
+    monkeypatch.setenv("LAYERCUT_PALM_MODEL_PATH", str(custom_palm))
+    monkeypatch.setenv("LAYERCUT_HANDPOSE_MODEL_PATH", str(custom_hp))
+    p2, h2 = ensure_hand_models()
+    assert p2 == custom_palm
+    assert h2 == custom_hp
 
 
 def test_full_range_matte_parity_and_still_image_duration_safety(

@@ -15,14 +15,20 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    ColorGrade,
     CutoutEffect,
+    CutoutMode,
+    HandAnchor,
+    HandSide,
     Project,
     ResolutionPreset,
     TimelineMarker,
     Track,
     TrackKind,
+    TrackerMode,
     Transform,
     TransformKeyframe,
+    VideoFx,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_callout_state,
@@ -85,6 +91,17 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
                             outline_opacity=0.85,
                             matte_threshold=0.6,
                         ),
+                        color_grade=ColorGrade(
+                            exposure=0.35,
+                            contrast=1.25,
+                            saturation=1.4,
+                            vignette=0.5,
+                        ),
+                        video_fx=VideoFx(
+                            rgb_split=0.4,
+                            glitch=0.6,
+                            zoom_blur=0.3,
+                        ),
                     )
                 ],
             ),
@@ -107,7 +124,7 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
             ),
         ],
         markers=[
-            TimelineMarker(id="m-2", time_sec=2.5, label="Beat", color="#3b82f6"),
+            TimelineMarker(id="m-2", time_sec=2.5, label="Beat", color="#ec4899", kind="beat"),
             TimelineMarker(id="m-1", time_sec=0.5, label="Intro", color="#f59e0b"),
         ],
         callouts=[
@@ -239,8 +256,8 @@ def test_core_and_render_never_import_pyside6() -> None:
         "import sys; "
         "import layercut.paths, layercut.core, layercut.core.models, layercut.core.media_probe, "
         "layercut.core.editing, layercut.core.tracking, layercut.render, layercut.render.ffmpeg_builder, layercut.render.exporter, "
-        "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform, "
-        "layercut.ai, layercut.ai.model_manager, layercut.ai.matte_engine, layercut.ai.tracker_engine; "
+        "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform, layercut.preview.beat_detector, "
+        "layercut.ai, layercut.ai.model_manager, layercut.ai.hand_detector, layercut.ai.matte_engine, layercut.ai.tracker_engine; "
         "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/preview/ai pure modules!'; "
         "assert 'onnxruntime' not in sys.modules, 'onnxruntime eagerly imported at module import time!'; "
         "assert 'cv2' not in sys.modules, 'cv2 eagerly imported at module import time!'"
@@ -262,6 +279,28 @@ def test_cutout_effect_validation_paths_and_backwards_compat() -> None:
     legacy_clip = Clip.from_dict({"source_path": "old.mp4", "duration": 2.0})
     assert legacy_clip.cutout == CutoutEffect()
     assert legacy_clip.cutout.enabled is False
+    assert legacy_clip.cutout.mode is CutoutMode.BODY
+
+    # Milestone 7 enums + CutoutMode serialization round-trip & legacy default compat
+    assert CutoutMode("body") is CutoutMode.BODY
+    assert CutoutMode("body_plus_hands") is CutoutMode.BODY_PLUS_HANDS
+    assert CutoutMode("hands_only") is CutoutMode.HANDS_ONLY
+    assert [a.value for a in HandAnchor] == ["palm_center", "index_tip", "pinch_point", "wrist"]
+    assert [s.value for s in HandSide] == ["auto", "left", "right"]
+    assert [m.value for m in TrackerMode] == ["object_csrt", "hand_landmark"]
+
+    for cm in (CutoutMode.BODY_PLUS_HANDS, CutoutMode.HANDS_ONLY):
+        ce = CutoutEffect(enabled=True, mode=cm, outline_enabled=True)
+        d = ce.to_dict()
+        assert d["mode"] == cm.value
+        assert CutoutEffect.from_dict(d).mode is cm
+
+    legacy_cutout_no_mode = CutoutEffect.from_dict(
+        {"enabled": True, "remove_background": True, "matte_path": "m.mp4"}
+    )
+    assert legacy_cutout_no_mode.mode is CutoutMode.BODY
+    with pytest.raises(ValueError):
+        CutoutEffect(mode="invalid_mode")  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="outline_thickness"):
         CutoutEffect(outline_thickness=0)
@@ -429,3 +468,36 @@ def test_callout_validation_and_evaluate_callout_state() -> None:
     assert local_tf.offset_x == pytest.approx(0.0)
     assert local_tf.offset_y == pytest.approx(0.0)
     assert evaluate_callout_local_opacity(kf_callout, 2.0) == pytest.approx(0.7)
+
+
+def test_color_grade_video_fx_and_marker_kind_validation_and_compat() -> None:
+    cg_id = ColorGrade()
+    fx_id = VideoFx()
+    assert cg_id.is_identity is True
+    assert fx_id.is_identity is True
+
+    assert ColorGrade(exposure=0.2).is_identity is False
+    assert ColorGrade(contrast=1.2).is_identity is False
+    assert ColorGrade(saturation=0.5).is_identity is False
+    assert ColorGrade(vignette=0.3).is_identity is False
+    assert VideoFx(rgb_split=0.1).is_identity is False
+    assert VideoFx(glitch=0.1).is_identity is False
+    assert VideoFx(zoom_blur=0.1).is_identity is False
+
+    for kwargs in ({"exposure": -1.2}, {"exposure": 1.2}, {"contrast": 2.5}, {"saturation": -0.1}, {"vignette": 1.1}):
+        with pytest.raises(ValueError):
+            ColorGrade(**kwargs)
+
+    for kwargs in ({"rgb_split": -0.1}, {"glitch": 1.1}, {"zoom_blur": 1.5}):
+        with pytest.raises(ValueError):
+            VideoFx(**kwargs)
+
+    with pytest.raises(ValueError, match="kind"):
+        TimelineMarker(time_sec=1.0, kind="invalid")
+
+    # Legacy JSON without color_grade, video_fx, or marker.kind loads cleanly with defaults
+    legacy_clip = Clip.from_dict({"source_path": "old.mp4", "duration": 2.0})
+    assert legacy_clip.color_grade.is_identity is True
+    assert legacy_clip.video_fx.is_identity is True
+    legacy_marker = TimelineMarker.from_dict({"time_sec": 1.5, "label": "Old"})
+    assert legacy_marker.kind == "manual"

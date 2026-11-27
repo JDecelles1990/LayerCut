@@ -11,7 +11,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from layercut.core.models import Project
+from layercut.core.media_probe import probe_media
+from layercut.core.models import Project, TrackKind
 from layercut.paths import find_ffmpeg, subprocess_creationflags
 from layercut.render.ffmpeg_builder import build_export_command
 
@@ -262,12 +263,22 @@ def export_project(
         raise ValueError("Cannot export an empty or zero-duration project")
 
     export_proj = Project.from_dict(project.to_dict())
+    clip_source_dims: dict[str, tuple[int, int]] = {}
     for track in export_proj.tracks:
+        if track.kind is not TrackKind.VIDEO or not track.visible:
+            continue
         for clip in track.clips:
             if clip.cutout.enabled:
                 m_str = clip.cutout.matte_path.strip()
                 if not m_str or not Path(m_str).is_file():
                     clip.cutout.enabled = False
+            if not (clip.color_grade.is_identity and clip.video_fx.is_identity):
+                try:
+                    info = probe_media(Path(clip.source_path))
+                    if info.width > 0 and info.height > 0:
+                        clip_source_dims[clip.id] = (info.width, info.height)
+                except Exception:
+                    pass
 
     encoders = (
         ["h264_nvenc", "libx264"]
@@ -285,6 +296,7 @@ def export_project(
             video_encoder=encoder,
             ffmpeg_bin=ffmpeg_exe,
             callout_images=callout_images,
+            clip_source_dims=clip_source_dims or None,
         )
         returncode, stderr_text = _run_ffmpeg_encode(
             cmd=cmd,

@@ -75,6 +75,7 @@ class PreviewOverlayWidget(QWidget):
         self._selected_callout_id: str | None = None
         self._callout_drop_armed: bool = False
         self._track_pick_armed: bool = False
+        self._track_pick_prompt: str = "Click or drag a box around the moving subject — Esc to cancel"
         self._track_pick_dragging: bool = False
         self._track_pick_start_wpt: tuple[float, float] = (0.0, 0.0)
         self._track_pick_curr_wpt: tuple[float, float] = (0.0, 0.0)
@@ -136,8 +137,10 @@ class PreviewOverlayWidget(QWidget):
             )
             self.update()
 
-    def set_track_pick_armed(self, armed: bool) -> None:
+    def set_track_pick_armed(self, armed: bool, *, prompt: str | None = None) -> None:
         flag = bool(armed)
+        if prompt is not None and prompt.strip():
+            self._track_pick_prompt = prompt.strip()
         if self._track_pick_armed != flag or not flag:
             self._track_pick_armed = flag
             if not flag:
@@ -295,7 +298,7 @@ class PreviewOverlayWidget(QWidget):
             painter.drawText(
                 banner_rect,
                 Qt.AlignmentFlag.AlignCenter,
-                "Click or drag a box around the moving subject — Esc to cancel",
+                self._track_pick_prompt,
             )
 
             if self._track_pick_dragging:

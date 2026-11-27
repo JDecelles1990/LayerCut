@@ -15,12 +15,14 @@ from layercut.core.media_probe import probe_media
 from layercut.core.models import (
     BlendMode,
     Clip,
+    ColorGrade,
     CutoutEffect,
     Project,
     ResolutionPreset,
     Track,
     TrackKind,
     Transform,
+    VideoFx,
 )
 from layercut.paths import find_ffmpeg, subprocess_creationflags
 from layercut.preview.compositor import (
@@ -786,3 +788,148 @@ def test_split_clip_preserves_independent_cutout_effect_copy() -> None:
     assert left.cutout is not right.cutout
     right.cutout.outline_color = "#a3e635"
     assert left.cutout.outline_color == "#ff00aa"
+
+
+@pytest.mark.parametrize(
+    "canvas_size",
+    [(1280, 720), (720, 1280)],
+)
+def test_glsl_330_color_grade_and_capcut_fx_parity_asymmetric_with_cutout_and_gl_error_zero(
+    canvas_size: tuple[int, int],
+) -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+
+        gl = ctx.functions()
+        rw, rh = compute_preview_render_size(canvas_size)
+        base_layer = LayerFrame(
+            rgba=_solid_rgba(rw, rh, (24, 34, 56, 255)),
+            blend_mode=BlendMode.NORMAL,
+            opacity=1.0,
+        )
+
+        # Safeguard 3: Asymmetric 4-quadrant RGBA (with transparent alpha border) + ColorGrade + all 3 VideoFx + Cutout.
+        fg = _asymmetric_quadrant_rgba(240, 180)
+        fg[:16, :, 3] = 0
+        fg[-16:, :, 3] = 128
+        matte = _circle_matte(240, 180, 120.0, 90.0, 70.0)
+
+        cases = [
+            (
+                "color_grade",
+                ColorGrade(exposure=0.35, contrast=1.25, saturation=1.45, vignette=0.65),
+                VideoFx(),
+                0.0,
+                None,
+                None,
+            ),
+            (
+                "rgb_split",
+                ColorGrade(),
+                VideoFx(rgb_split=0.75),
+                0.0,
+                None,
+                None,
+            ),
+            (
+                "zoom_blur",
+                ColorGrade(),
+                VideoFx(zoom_blur=0.8),
+                0.0,
+                None,
+                None,
+            ),
+            (
+                "glitch_t0",
+                ColorGrade(),
+                VideoFx(glitch=0.8),
+                0.0,
+                None,
+                None,
+            ),
+            (
+                "glitch_t1",
+                ColorGrade(),
+                VideoFx(glitch=0.8),
+                0.20,
+                None,
+                None,
+            ),
+            (
+                "all_combined_cutout",
+                ColorGrade(exposure=0.25, contrast=1.2, saturation=1.35, vignette=0.5),
+                VideoFx(rgb_split=0.5, glitch=0.6, zoom_blur=0.45),
+                0.15,
+                matte,
+                CutoutEffect(
+                    enabled=True,
+                    remove_background=True,
+                    matte_path="synthetic.mp4",
+                    outline_enabled=True,
+                    outline_color="#00f5ff",
+                    outline_thickness=4,
+                    outline_glow=8,
+                ),
+            ),
+        ]
+
+        glitch_frames: list[np.ndarray] = []
+        for label, cg, fx, t_clip, m_arr, cut_cfg in cases:
+            top_layer = LayerFrame(
+                rgba=fg,
+                blend_mode=BlendMode.NORMAL,
+                opacity=1.0,
+                matte=m_arr,
+                cutout=cut_cfg,
+                color_grade=cg,
+                video_fx=fx,
+                clip_time_sec=t_clip,
+            )
+            fbo = renderer.render_to_fbo([base_layer, top_layer], canvas_size, render_size=(rw, rh))
+            assert fbo is not None
+            assert gl.glGetError() == 0, f"OpenGL error after rendering {label}"
+            gl_rgba = renderer.readback_rgba(fbo)
+            cpu_rgba = composite_layers_cpu([base_layer, top_layer], canvas_size, render_size=(rw, rh))
+            assert gl_rgba.shape == cpu_rgba.shape == (rh, rw, 4)
+
+            mae = float(
+                np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+            )
+            assert mae < 2.2, f"GLSL vs CPU parity failed for {label} on {canvas_size}: MAE={mae:.3f}"
+
+            if label == "color_grade":
+                # Transparent top strip (fg[:16]) must reveal V1 base slate untouched (alpha preserved).
+                cy_top = int(round((rh - rw * 0.75) * 0.5)) if canvas_size[0] < canvas_size[1] else 4
+                np.testing.assert_allclose(gl_rgba[cy_top + 2, rw // 2, :3], [24, 34, 56], atol=3)
+            if label.startswith("glitch_t"):
+                glitch_frames.append(gl_rgba)
+
+        # Two distinct 15 Hz glitch buckets must produce visually distinct shifted bands.
+        assert float(np.abs(glitch_frames[0][..., :3].astype(np.float32) - glitch_frames[1][..., :3].astype(np.float32)).mean()) > 1.0
+
+        # Runtime resize cleanup check on _fx_fbo_a / _fx_fbo_b
+        assert renderer._fx_fbo_a is not None and renderer._fx_fbo_b is not None
+    finally:
+        renderer.cleanup()
+        assert renderer._fx_fbo_a is None and renderer._fx_fbo_b is None
+        ctx.doneCurrent()
+        surface.destroy()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import functools
 import hashlib
 import struct
@@ -19,31 +18,17 @@ from typing import Any, Protocol, runtime_checkable
 import av
 import numpy as np
 
+from layercut.ai.hand_detector import HandDetector, OnnxHandDetector, rasterize_hand_mask
 from layercut.ai.model_manager import (
     AiError,
     AiRuntimeUnavailableError,
     MatteCancelledError,
+    append_ai_cutout_log,
     resolve_rvm_model_path,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo, normalize_rotation_ccw
-from layercut.paths import ai_masks_dir, logs_dir
-
-_AI_CUTOUT_LOG_LOCK = threading.Lock()
-
-
-def append_ai_cutout_log(message: str) -> Path | None:
-    """Append a timestamped diagnostic entry to %LOCALAPPDATA%\\LayerCut\\logs\\ai_cutout.log."""
-    try:
-        log_path = logs_dir(ensure_exists=True) / "ai_cutout.log"
-        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-        text = str(message).rstrip()
-        entry = f"[{stamp}] {text}\n"
-        with _AI_CUTOUT_LOG_LOCK:
-            with open(log_path, "a", encoding="utf-8") as fh:
-                fh.write(entry)
-        return log_path
-    except OSError:
-        return None
+from layercut.core.models import CutoutMode
+from layercut.paths import ai_masks_dir
 
 
 def _import_ort() -> Any:
@@ -89,6 +74,7 @@ def matte_cache_path(
     source_path: str | Path,
     *,
     rotation: int = 0,
+    cutout_mode: CutoutMode | str = CutoutMode.BODY,
     is_image: bool | None = None,
     cache_root: Path | None = None,
 ) -> Path:
@@ -96,11 +82,13 @@ def matte_cache_path(
     p = Path(source_path).resolve()
     st = p.stat()
     rot = normalize_rotation_ccw(rotation)
+    mode = CutoutMode(cutout_mode)
     img_flag = bool(is_image) if is_image is not None else (p.suffix.lower() in IMAGE_EXTENSIONS)
     kind_tag = "img" if img_flag else "vid"
     ext = ".png" if img_flag else ".mp4"
+    mode_tag = "rvm_v1" if mode is CutoutMode.BODY else f"rvm_v1|{mode.value}"
     digest = hashlib.sha256(
-        f"{p}|{st.st_size}|{st.st_mtime_ns}|{rot}|{kind_tag}|rvm_v1".encode("utf-8")
+        f"{p}|{st.st_size}|{st.st_mtime_ns}|{rot}|{kind_tag}|{mode_tag}".encode("utf-8")
     ).hexdigest()[:24]
     root = cache_root if cache_root is not None else ai_masks_dir(ensure_exists=True)
     root.mkdir(parents=True, exist_ok=True)
@@ -275,16 +263,18 @@ class MatteEngine(Protocol):
 
 
 class RvmOnnxMatteEngine:
-    """Robust Video Matting (MobileNetV3 ONNX) sequential engine over DirectML/CPU."""
+    """Robust Video Matting (MobileNetV3 ONNX) + optional Hand Recognition matte engine."""
 
     def __init__(
         self,
         model_path: str | Path | None = None,
         *,
         prefer_directml: bool = True,
+        hand_detector: HandDetector | None = None,
     ) -> None:
         self._model_path = Path(model_path) if model_path is not None else None
         self._prefer_directml = bool(prefer_directml)
+        self._hand_detector = hand_detector
         self._session: Any = None
         self._provider_label: str = probe_ai_provider_label() if prefer_directml else "CPU"
         self._lock = threading.Lock()
@@ -414,13 +404,16 @@ class RvmOnnxMatteEngine:
         output_matte_path: str | Path,
         *,
         media_info: MediaInfo | None = None,
+        cutout_mode: CutoutMode | str = CutoutMode.BODY,
+        hand_detector: HandDetector | None = None,
         on_progress: Callable[[MatteProgress], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Path:
-        """Run sequential RVM inference over source_path and save an upright matte."""
+        """Run sequential RVM and/or 21-keypoint hand matte inference over source_path."""
         if cancel_event is not None and cancel_event.is_set():
             raise MatteCancelledError("AI matte generation cancelled")
 
+        mode = CutoutMode(cutout_mode)
         src_file = Path(source_path)
         if not src_file.is_file():
             raise FileNotFoundError(f"Source media does not exist: {src_file}")
@@ -434,8 +427,24 @@ class RvmOnnxMatteEngine:
         )
         rot_override = media_info.rotation if media_info is not None else None
 
+        active_detector: HandDetector | None = None
+        if mode in (CutoutMode.BODY_PLUS_HANDS, CutoutMode.HANDS_ONLY):
+            active_detector = (
+                hand_detector
+                if hand_detector is not None
+                else (
+                    self._hand_detector
+                    if self._hand_detector is not None
+                    else OnnxHandDetector(prefer_directml=self._prefer_directml)
+                )
+            )
+            active_detector.reset()
+
         # Warm session early so provider badge is known before frame 0 progress.
-        self._ensure_session()
+        if mode in (CutoutMode.BODY, CutoutMode.BODY_PLUS_HANDS):
+            self._ensure_session()
+        elif active_detector is not None:
+            self._provider_label = active_detector.active_provider_label
 
         if is_image:
             with av.open(str(src_file)) as in_container:
@@ -452,14 +461,25 @@ class RvmOnnxMatteEngine:
                 raise MatteCancelledError("AI matte generation cancelled")
 
             h, w = rgb.shape[:2]
-            ratio = select_downsample_ratio(w, h)
-            ds_arr = np.array([ratio], dtype=np.float32)
             t0 = time.monotonic()
-            gray, _ = self._run_step(
-                self._rgb_to_rvm_tensor(rgb),
-                self._initial_recurrent_states(),
-                ds_arr,
-            )
+            if mode is CutoutMode.HANDS_ONLY:
+                assert active_detector is not None
+                dets = active_detector.detect(rgb)
+                gray = rasterize_hand_mask(rgb, dets, refine_with_skin_tone=True)
+                self._provider_label = active_detector.active_provider_label
+            else:
+                ratio = select_downsample_ratio(w, h)
+                ds_arr = np.array([ratio], dtype=np.float32)
+                gray, _ = self._run_step(
+                    self._rgb_to_rvm_tensor(rgb),
+                    self._initial_recurrent_states(),
+                    ds_arr,
+                )
+                if mode is CutoutMode.BODY_PLUS_HANDS and active_detector is not None:
+                    dets = active_detector.detect(rgb)
+                    hand_gray = rasterize_hand_mask(rgb, dets, refine_with_skin_tone=True)
+                    gray = np.maximum(gray, hand_gray)
+
             elapsed = max(1e-4, time.monotonic() - t0)
             if out_file.suffix.lower() == ".mp4":
                 write_grayscale_mp4(out_file, [gray], fps=30.0)
@@ -538,10 +558,20 @@ class RvmOnnxMatteEngine:
                 rgb = _apply_rotation_ccw(frame.to_ndarray(format="rgb24"), rot_ccw)
                 h, w = rgb.shape[:2]
 
-                if ds_arr is None:
-                    ds_arr = np.array([select_downsample_ratio(w, h)], dtype=np.float32)
+                if mode is CutoutMode.HANDS_ONLY:
+                    assert active_detector is not None
+                    dets = active_detector.detect(rgb)
+                    gray = rasterize_hand_mask(rgb, dets, refine_with_skin_tone=True)
+                    self._provider_label = active_detector.active_provider_label
+                else:
+                    if ds_arr is None:
+                        ds_arr = np.array([select_downsample_ratio(w, h)], dtype=np.float32)
+                    gray, states = self._run_step(self._rgb_to_rvm_tensor(rgb), states, ds_arr)
+                    if mode is CutoutMode.BODY_PLUS_HANDS and active_detector is not None:
+                        dets = active_detector.detect(rgb)
+                        hand_gray = rasterize_hand_mask(rgb, dets, refine_with_skin_tone=True)
+                        gray = np.maximum(gray, hand_gray)
 
-                gray, states = self._run_step(self._rgb_to_rvm_tensor(rgb), states, ds_arr)
                 even_gray = _even_pad_gray(gray)
                 eh, ew = even_gray.shape[:2]
 

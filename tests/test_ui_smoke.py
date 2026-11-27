@@ -1303,3 +1303,408 @@ def test_ai_cutout_vfr_failure_banner_log_prematte_gating_and_gl_neon_glow(
     finally:
         win.close()
         app.processEvents()
+
+
+def test_color_grade_capcut_fx_beat_markers_live_gl_no_audio_resync_and_undo(
+    tmp_path: Path,
+    make_color_clip,
+) -> None:
+    import av
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from layercut.core.editing import add_marker, create_default_project
+    from layercut.core.media_probe import probe_media
+    from layercut.core.models import Clip
+
+    app = _get_app()
+
+    # Synthesize a 3.0s 120 BPM drum-pulse WAV + a 2.0s silent video clip without audio.
+    sr = 44100
+    n_samples = sr * 3
+    t_arr = np.arange(n_samples, dtype=np.float32) / float(sr)
+    audio = 0.01 * np.sin(2.0 * np.pi * 220.0 * t_arr)
+    for bt in (0.5, 1.0, 1.5, 2.0, 2.5):
+        dt = t_arr - bt
+        m = (dt >= 0.0) & (dt < 0.14)
+        audio[m] += 0.85 * np.exp(-dt[m] * 28.0) * np.sin(2.0 * np.pi * 85.0 * dt[m])
+    pcm = np.rint(np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+    beat_wav = tmp_path / "beats_120.wav"
+    with av.open(str(beat_wav), mode="w") as container:
+        st = container.add_stream("pcm_s16le", rate=sr)
+        st.layout = "mono"
+        fr = av.AudioFrame.from_ndarray(pcm[None, :], format="s16", layout="mono")
+        fr.sample_rate = sr
+        for pkt in st.encode(fr):
+            container.mux(pkt)
+        for pkt in st.encode(None):
+            container.mux(pkt)
+
+    v1_path = make_color_clip("m6_base.mp4", "#336699", duration=3.0, width=1280, height=720)
+    v1_info = probe_media(v1_path)
+    a1_info = probe_media(beat_wav)
+
+    project = create_default_project(name="M6 UI Test", resolution=ResolutionPreset.HD_720P, fps=30)
+    v1_clip = Clip(source_path=str(v1_path), timeline_start=0.0, duration=3.0, has_audio=True)
+    a1_clip = Clip(source_path=str(beat_wav), timeline_start=0.0, duration=3.0, has_audio=True)
+    project.tracks[0].clips.append(v1_clip)
+    project.tracks[4].clips.append(a1_clip)
+    manual_marker = add_marker(project, 0.25, label="Hook", color="#f59e0b", kind="manual")
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        # Rule #8: Height budget <= 700 and Animation Pins visible without scrolling at 1280x720
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, [v1_info, a1_info])
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+
+        vp = win.inspector._scroll_area.viewport()
+        pin_btn = win.inspector._pin_add_btn
+        assert 0 <= pin_btn.mapTo(vp, pin_btn.rect().topLeft()).y() < pin_btn.mapTo(vp, pin_btn.rect().bottomLeft()).y() <= vp.height()
+
+        # Verify NoFocus on all new Color, FX, Beat, and Timeline Beats buttons/sliders
+        for w in (
+            win.inspector._reset_color_btn,
+            win.inspector._exposure_slider,
+            win.inspector._contrast_slider,
+            win.inspector._saturation_slider,
+            win.inspector._vignette_slider,
+            win.inspector._reset_fx_btn,
+            win.inspector._rgb_split_slider,
+            win.inspector._glitch_slider,
+            win.inspector._zoom_blur_slider,
+            win.inspector._beat_sens_slider,
+            win.inspector._beat_bass_check,
+            win.inspector._beat_detect_btn,
+            win.inspector._beat_clear_btn,
+            win.inspector._beat_cancel_btn,
+            win.timeline._beats_btn,
+        ):
+            assert w.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+        base_rgb = _grab_preview_rgb(win, app)
+
+        # Drag Exposure, RGB Split, Zoom Blur, Glitch -> GLPreviewWidget framebuffer changes & glGetError() == 0
+        win.inspector._exposure_slider.setValue(55)
+        win.inspector._vignette_slider.setValue(60)
+        win.inspector._rgb_split_slider.setValue(60)
+        win.inspector._zoom_blur_slider.setValue(50)
+        win.inspector._glitch_slider.setValue(50)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        fx_rgb = _grab_preview_rgb(win, app)
+        assert float(np.abs(fx_rgb - base_rgb).mean()) > 5.0
+
+        glw = win.preview_panel.findChild(QOpenGLWidget)
+        if glw is not None and not win.preview_panel.is_using_cpu_fallback:
+            glw.makeCurrent()
+            assert glw.context().functions().glGetError() == 0
+            glw.doneCurrent()
+
+        # Adjusting Color/FX sliders during live playback must NOT resync audio!
+        win.preview_panel.play()
+        resyncs = win.preview_panel._audio_player.resync_count
+        win.inspector._exposure_slider.setValue(-40)
+        win.inspector._rgb_split_slider.setValue(25)
+        app.processEvents()
+        assert win.preview_panel._audio_player.resync_count == resyncs
+        win.preview_panel.pause()
+
+        # Reset Color & Reset FX restore identity cleanly and are undoable
+        win.inspector._reset_color_btn.click()
+        win.inspector._reset_fx_btn.click()
+        app.processEvents()
+        assert win.project.tracks[0].clips[0].color_grade.is_identity is True
+        assert win.project.tracks[0].clips[0].video_fx.is_identity is True
+        win.undo_stack.undo()
+        assert win.project.tracks[0].clips[0].video_fx.is_identity is False
+
+        # Trigger Timeline Beats button -> auto-targets A1 clip, drops magenta beat markers, preserves manual marker
+        undo_idx_before_beats = win.undo_stack.index()
+        win.timeline._beats_btn.click()
+        # Duplicate click while running is ignored cleanly (Safeguard #4)
+        win.timeline._beats_btn.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if any(m.kind == "beat" for m in win.project.markers):
+                break
+            time.sleep(0.01)
+
+        beat_markers = [m for m in win.project.markers if m.kind == "beat"]
+        manual_markers = [m for m in win.project.markers if m.kind == "manual"]
+        assert len(beat_markers) >= 4
+        assert all(m.color == "#ec4899" for m in beat_markers)
+        assert len(manual_markers) == 1 and manual_markers[0].id == manual_marker.id
+        assert win.undo_stack.index() == undo_idx_before_beats + 1
+        assert win.undo_stack.undoText() == "Detect audio beats"
+        win.timeline._canvas.repaint()
+
+        # Undo removes beat markers while keeping manual marker; Redo restores them
+        win.undo_stack.undo()
+        assert [m for m in win.project.markers if m.kind == "beat"] == []
+        assert len([m for m in win.project.markers if m.kind == "manual"]) == 1
+        win.undo_stack.redo()
+        assert len([m for m in win.project.markers if m.kind == "beat"]) >= 4
+
+        # Error guarding on corrupt/missing audio clip shows inline _beat_error_label (Safeguard #4)
+        win.timeline.select_clip(a1_clip.id)
+        app.processEvents()
+        corrupt_clip = Clip(source_path=str(tmp_path / "missing_audio.wav"), timeline_start=0.0, duration=1.0, has_audio=True)
+        assert win.inspector.start_beat_detection(corrupt_clip) is False
+        assert win.inspector._beat_error_label.isVisible() is True
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_color_clip,
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    import threading
+    from layercut.ai import HandDetection, MatteProgress, matte_cache_path, write_grayscale_mp4
+    from layercut.core.editing import add_callout, create_default_project
+    from layercut.core.media_probe import probe_media
+    from layercut.core.models import Clip, CutoutMode, HandAnchor, HandSide, TrackerMode
+
+    app = _get_app()
+    bg_path = make_color_clip("m7_bg.mp4", "#101828", duration=2.0, width=640, height=360)
+    fg_path = make_color_clip("m7_fg.mp4", "#224466", duration=2.0, width=640, height=360)
+    bg_info = probe_media(bg_path)
+    fg_info = probe_media(fg_path)
+
+    project = create_default_project(name="M7 UI Test", resolution=ResolutionPreset.HD_720P, fps=30)
+    v1_clip = Clip(source_path=str(bg_path), timeline_start=0.0, duration=2.0, has_audio=True)
+    v2_clip = Clip(source_path=str(fg_path), timeline_start=0.0, duration=2.0, blend_mode=BlendMode.NORMAL)
+    project.tracks[0].clips.append(v1_clip)
+    project.tracks[1].clips.append(v2_clip)
+    callout = add_callout(
+        project,
+        text="Hand Pin",
+        timeline_start=0.0,
+        duration=2.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        style=CalloutStyle.PIN_BADGE,
+        color="#f59e0b",
+    )
+
+    engine_runs = {"count": 0}
+
+    class _MockHandCapableMatteEngine:
+        @property
+        def active_provider_label(self) -> str:
+            return "GPU (DirectML)"
+
+        def generate_matte(
+            self,
+            source_path,
+            output_matte_path,
+            *,
+            media_info=None,
+            cutout_mode=CutoutMode.BODY,
+            hand_detector=None,
+            on_progress=None,
+            cancel_event=None,
+        ):
+            del source_path, media_info, hand_detector, cancel_event
+            engine_runs["count"] += 1
+            gray = np.zeros((360, 640), dtype=np.uint8)
+            if CutoutMode(cutout_mode) is CutoutMode.HANDS_ONLY:
+                gray[120:240, 260:380] = 255
+            else:
+                gray[60:300, 180:460] = 255
+            out = write_grayscale_mp4(output_matte_path, [gray] * 15, fps=30.0)
+            if on_progress is not None:
+                on_progress(MatteProgress("inferring", 15, 15, 1.0, 60.0, 0.0, "GPU (DirectML)"))
+            return out
+
+    hand_mode_state = {"empty": False}
+    worker_started = threading.Event()
+    allow_finish = threading.Event()
+
+    class _MockUiHandDetector:
+        def __init__(self) -> None:
+            self._t_idx = 0
+
+        @property
+        def active_provider_label(self) -> str:
+            return "GPU (DirectML)"
+
+        def reset(self) -> None:
+            self._t_idx = 0
+
+        def detect(self, frame_rgb: np.ndarray) -> list[HandDetection]:
+            del frame_rgb
+            worker_started.set()
+            allow_finish.wait(timeout=4.0)
+            if hand_mode_state["empty"]:
+                return []
+            i = self._t_idx
+            self._t_idx += 1
+            cx = 160.0 + i * 10.0
+            cy = 180.0
+            rel = np.array(
+                [
+                    [0.0, 40.0], [-20.0, 26.0], [-34.0, 10.0], [-46.0, -6.0], [-56.0, -18.0],
+                    [-22.0, -20.0], [-28.0, -46.0], [-32.0, -66.0], [-36.0, -86.0],
+                    [-6.0, -26.0], [-6.0, -54.0], [-6.0, -76.0], [-6.0, -96.0],
+                    [12.0, -22.0], [18.0, -48.0], [22.0, -68.0], [26.0, -86.0],
+                    [28.0, -12.0], [38.0, -32.0], [46.0, -48.0], [52.0, -62.0],
+                ],
+                dtype=np.float32,
+            )
+            lm = rel + np.array([[cx, cy]], dtype=np.float32)
+            return [HandDetection(lm, "right", 0.94, (cx - 60.0, cy - 100.0, cx + 60.0, cy + 50.0))]
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        # Guardrail #8: height budget and Animation Pins visible at 1280x720
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, [bg_info, fg_info])
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        win.timeline.select_clip(v2_clip.id)
+        app.processEvents()
+        vp = win.inspector._scroll_area.viewport()
+        pin_btn = win.inspector._pin_add_btn
+        assert 0 <= pin_btn.mapTo(vp, pin_btn.rect().topLeft()).y() < pin_btn.mapTo(vp, pin_btn.rect().bottomLeft()).y() <= vp.height()
+
+        # Verify NoFocus + StrEnum .value marshaling on new M7 QComboBoxes/buttons
+        for w in (
+            win.inspector._cutout_mode_combo,
+            win.inspector._tracker_kind_combo,
+            win.inspector._hand_side_combo,
+            win.inspector._hand_anchor_combo,
+            win.inspector._hand_pick_btn,
+        ):
+            assert w.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert CutoutMode(str(win.inspector._cutout_mode_combo.currentData())) is CutoutMode.BODY
+        assert TrackerMode(str(win.inspector._tracker_kind_combo.currentData())) is TrackerMode.OBJECT_CSRT
+        assert HandSide(str(win.inspector._hand_side_combo.currentData())) is HandSide.AUTO
+        assert HandAnchor(str(win.inspector._hand_anchor_combo.currentData())) is HandAnchor.INDEX_TIP
+
+        # Clean cache paths
+        bph_cache = matte_cache_path(v2_clip.source_path, rotation=fg_info.rotation, cutout_mode=CutoutMode.BODY_PLUS_HANDS, is_image=False)
+        ho_cache = matte_cache_path(v2_clip.source_path, rotation=fg_info.rotation, cutout_mode=CutoutMode.HANDS_ONLY, is_image=False)
+        bph_cache.unlink(missing_ok=True)
+        ho_cache.unlink(missing_ok=True)
+
+        win.inspector.set_matte_engine_factory(_MockHandCapableMatteEngine)
+        win.inspector.set_hand_detector_factory(_MockUiHandDetector)
+
+        # Generate Body + Hands matte
+        bph_idx = win.inspector._cutout_mode_combo.findData(CutoutMode.BODY_PLUS_HANDS.value)
+        assert bph_idx >= 0
+        win.inspector._cutout_mode_combo.setCurrentIndex(bph_idx)
+        app.processEvents()
+        win.inspector._ai_generate_btn.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if win.project.tracks[1].clips[0].cutout.enabled and win.project.tracks[1].clips[0].cutout.matte_path == str(bph_cache):
+                break
+            time.sleep(0.01)
+        assert win.project.tracks[1].clips[0].cutout.mode is CutoutMode.BODY_PLUS_HANDS
+        assert win.project.tracks[1].clips[0].cutout.matte_path == str(bph_cache)
+        assert engine_runs["count"] == 1
+
+        # Safeguard #2: Switch to uncached Hands Only -> clears matte_path & disables cutout honestly!
+        ho_idx = win.inspector._cutout_mode_combo.findData(CutoutMode.HANDS_ONLY.value)
+        assert ho_idx >= 0
+        win.inspector._cutout_mode_combo.setCurrentIndex(ho_idx)
+        app.processEvents()
+        live_v2 = win.project.tracks[1].clips[0]
+        assert live_v2.cutout.mode is CutoutMode.HANDS_ONLY
+        assert live_v2.cutout.matte_path == ""
+        assert live_v2.cutout.enabled is False
+        assert win.inspector._ai_hint_label.isVisible() is True
+
+        # Generate Hands Only matte -> runs engine once for Hands Only
+        win.inspector._ai_generate_btn.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if win.project.tracks[1].clips[0].cutout.enabled and win.project.tracks[1].clips[0].cutout.matte_path == str(ho_cache):
+                break
+            time.sleep(0.01)
+        assert engine_runs["count"] == 2
+        assert win.project.tracks[1].clips[0].cutout.matte_path == str(ho_cache)
+
+        # Switch back to Body + Hands -> instant cache hit with ZERO extra engine runs!
+        win.inspector._cutout_mode_combo.setCurrentIndex(bph_idx)
+        app.processEvents()
+        assert win.project.tracks[1].clips[0].cutout.matte_path == str(bph_cache)
+        assert win.project.tracks[1].clips[0].cutout.enabled is True
+        assert engine_runs["count"] == 2
+
+        # Select Callout, switch Tracker Mode to Hand Landmark (AI), and trigger 1-click Track Hand during live playback!
+        win.timeline.select_callout(callout.id)
+        app.processEvents()
+        hand_trk_idx = win.inspector._tracker_kind_combo.findData(TrackerMode.HAND_LANDMARK.value)
+        assert hand_trk_idx >= 0
+        win.inspector._tracker_kind_combo.setCurrentIndex(hand_trk_idx)
+        app.processEvents()
+        assert win.inspector._hand_track_opts_widget.isVisible() is True
+        assert win.inspector._hand_pick_btn.isVisible() is True
+        assert "Track Hand" in win.inspector._track_pick_btn.text()
+
+        win.preview_panel.play()
+        resyncs_before = win.preview_panel._audio_player.resync_count
+        undo_before = win.undo_stack.count()
+
+        win.inspector._track_pick_btn.click()
+        assert worker_started.wait(timeout=3.0)
+        # Switch selection to V1 mid-flight -> target-ID safety must still write onto Callout!
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        allow_finish.set()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if len(win.project.callouts[0].keyframes) >= 2:
+                break
+            time.sleep(0.01)
+
+        assert len(win.project.callouts[0].keyframes) >= 2
+        assert win.project.tracks[0].clips[0].keyframes == []
+        assert win.undo_stack.count() == undo_before + 1
+        assert win.preview_panel._audio_player.resync_count == resyncs_before
+        win.preview_panel.pause()
+
+        # Safeguard #4: Zero-hand clip displays inline _track_error_label without pushing empty undo keyframes
+        win.timeline.select_callout(callout.id)
+        app.processEvents()
+        hand_mode_state["empty"] = True
+        undo_before_empty = win.undo_stack.count()
+        win.inspector._track_pick_btn.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if win.inspector._track_error_label.isVisible():
+                break
+            time.sleep(0.01)
+        assert win.inspector._track_error_label.isVisible() is True
+        assert "no matching hand" in win.inspector._track_error_label.text().lower()
+        assert win.undo_stack.count() == undo_before_empty
+    finally:
+        win.close()
+        app.processEvents()
+        for p in (locals().get("bph_cache"), locals().get("ho_cache")):
+            if p is not None:
+                p.unlink(missing_ok=True)

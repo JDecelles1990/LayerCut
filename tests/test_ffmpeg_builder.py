@@ -10,6 +10,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    ColorGrade,
     CutoutEffect,
     Project,
     ResolutionPreset,
@@ -17,6 +18,7 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    VideoFx,
 )
 from layercut.render.exporter import _prepare_filter_complex_spill, _run_ffmpeg_encode
 from layercut.render.ffmpeg_builder import (
@@ -661,3 +663,48 @@ def test_balanced_tree_expr_65_keyframes_callout_modes_and_filter_spill(
             cancel_event=None,
         )
     assert list(tmp_path.glob("*.fc.txt")) == []
+
+
+def test_color_grade_and_video_fx_identity_fast_path_and_safeguards() -> None:
+    proj_id = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path="plain.mp4", timeline_start=0.0, duration=2.0)],
+            )
+        ],
+    )
+    fc_id = build_filter_complex(proj_id).filter_complex
+    assert "lutrgb" not in fc_id
+    assert "rgbashift" not in fc_id
+    assert "displace" not in fc_id
+    assert "mix=inputs=7" not in fc_id
+
+    # Non-identity ColorGrade + VideoFx with non-zero timeline_start and source dims (Safeguards 1 & 2)
+    clip_fx = Clip(
+        id="c-fx",
+        source_path="fx.mp4",
+        timeline_start=0.4,
+        duration=2.0,
+        color_grade=ColorGrade(exposure=0.3, contrast=1.2, saturation=1.4, vignette=0.5),
+        video_fx=VideoFx(rgb_split=0.6, glitch=0.7, zoom_blur=0.5),
+    )
+    proj_fx = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[clip_fx])],
+    )
+    fc_fx = build_filter_complex(proj_fx, clip_source_dims={"c-fx": (1280, 720)}).filter_complex
+    assert "lutrgb=" in fc_fx
+    assert "colorchannelmixer=" in fc_fx
+    assert "rgbashift=rh=19:bh=-19:edge=smear" in fc_fx
+    assert "mix=inputs=7:weights='1 1 1 1 1 1 1'" in fc_fx
+    assert "128+clip((" in fc_fx and ",-127,127)" in fc_fx
+    assert "displace=edge=smear" in fc_fx
+    # Safeguard 2: geq runs BEFORE setpts=PTS-STARTPTS+0.400000/TB on the 2x16 glitch map
+    geq_idx = fc_fx.index("s=2x16:r=30:d=2.000000,format=rgba,geq=")
+    setpts_idx = fc_fx.index("setpts=PTS-STARTPTS+0.400000/TB", geq_idx)
+    assert geq_idx < setpts_idx

@@ -27,15 +27,26 @@ from layercut.core.editing import (
     add_callout,
     apply_tracked_path_to_callout,
     apply_tracked_path_to_clip,
+    clear_beat_markers,
     clear_callout_keyframes,
     clear_clip_keyframes,
     create_default_project,
     ensure_standard_tracks,
     find_callout,
     find_clip_and_track,
+    replace_beat_markers,
 )
-from layercut.core.media_probe import MediaInfo
-from layercut.core.models import Project, ResolutionPreset, TrackKind
+from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
+from layercut.core.models import (
+    Clip,
+    CutoutMode,
+    Project,
+    ResolutionPreset,
+    TrackKind,
+    TrackerMode,
+    evaluate_clip_opacity,
+    is_clip_active_at_time,
+)
 from layercut.preview.viewport_math import hit_test_layers
 from layercut.ui.demo_project import DemoSynthesisWorker
 from layercut.ui.export_dialog import ExportDialog
@@ -203,6 +214,16 @@ class MainWindow(QMainWindow):
         next_marker_act.triggered.connect(lambda: self._timeline.jump_to_adjacent_marker(1))
         timeline_menu.addAction(next_marker_act)
 
+        timeline_menu.addSeparator()
+
+        detect_beats_act = QAction("Detect Audio Beats", self)
+        detect_beats_act.triggered.connect(self._on_timeline_beat_sync_requested)
+        timeline_menu.addAction(detect_beats_act)
+
+        clear_beats_act = QAction("Clear Beat Markers", self)
+        clear_beats_act.triggered.connect(self._on_clear_beats_requested)
+        timeline_menu.addAction(clear_beats_act)
+
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
         for act in (new_act, open_act, save_act):
@@ -237,6 +258,8 @@ class MainWindow(QMainWindow):
         self._timeline.calloutSelectionChanged.connect(self._on_callout_selection_changed)
         self._timeline.projectMutated.connect(self._on_timeline_project_mutated)
         self._timeline.liveRefreshRequested.connect(self._on_live_refresh)
+        self._timeline.beatSyncRequested.connect(self._on_timeline_beat_sync_requested)
+        self._timeline.clearBeatsRequested.connect(self._on_clear_beats_requested)
         self._timeline.statusMessage.connect(self.statusBar().showMessage)
 
         self._inspector.clipEdited.connect(self._on_inspector_clip_edited)
@@ -244,8 +267,12 @@ class MainWindow(QMainWindow):
         self._inspector.calloutEdited.connect(self._on_inspector_callout_edited)
         self._inspector.calloutDeleteRequested.connect(self._timeline.delete_callout_by_id)
         self._inspector.trackPickToggled.connect(self._on_track_pick_toggled)
+        self._inspector.autoTrackHandRequested.connect(self._on_auto_track_hand_requested)
         self._inspector.trackCompleted.connect(self._on_inspector_track_completed)
         self._inspector.clearTrackPinsRequested.connect(self._on_inspector_clear_track_pins)
+        self._inspector.beatsDetected.connect(self._on_inspector_beats_detected)
+        self._inspector.clearBeatsRequested.connect(self._on_clear_beats_requested)
+        self._inspector.beatBusyChanged.connect(self._timeline.set_beat_sync_busy)
         self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
         self._inspector.statusMessage.connect(self.statusBar().showMessage)
 
@@ -411,16 +438,122 @@ class MainWindow(QMainWindow):
     def _on_track_pick_toggled(self, armed: bool) -> None:
         if armed:
             self._preview_panel.pause()
-        self._preview_panel.set_track_pick_armed(armed)
+            prompt = (
+                "Click on the target hand — Esc to cancel"
+                if self._inspector.current_tracker_mode is TrackerMode.HAND_LANDMARK
+                else "Click or drag a box around the moving subject — Esc to cancel"
+            )
+            self._preview_panel.set_track_pick_armed(True, prompt=prompt)
+        else:
+            self._preview_panel.set_track_pick_armed(False)
 
     def _on_track_pick_armed_changed(self, armed: bool) -> None:
         self._inspector.set_track_pick_checked(armed)
         if armed:
-            self.statusBar().showMessage(
-                "Click or drag a box around the moving subject on the video — Esc to cancel"
+            msg = (
+                "Click on the target hand on the video — Esc to cancel"
+                if self._inspector.current_tracker_mode is TrackerMode.HAND_LANDMARK
+                else "Click or drag a box around the moving subject on the video — Esc to cancel"
             )
+            self.statusBar().showMessage(msg)
         else:
             self.statusBar().showMessage("Ready")
+
+    def _on_auto_track_hand_requested(self) -> None:
+        """Auto-track the topmost visible underlying video clip without pausing live playback."""
+        playhead = self._preview_panel.playhead_seconds
+        sel_callout = self._timeline.selected_callout_id
+        sel_clip = self._timeline.selected_clip_id
+
+        target_kind: str | None = None
+        target_id: str | None = None
+        t_start = 0.0
+        t_end = 0.0
+        exclude_clip_id: str | None = None
+        below_track_id: str | None = None
+
+        if sel_callout is not None:
+            callout = find_callout(self._project, sel_callout)
+            if callout is not None:
+                target_kind = "callout"
+                target_id = sel_callout
+                t_start = callout.timeline_start
+                t_end = callout.timeline_end
+        elif sel_clip is not None:
+            found = find_clip_and_track(self._project, sel_clip)
+            if found is not None and found[0].kind is TrackKind.VIDEO:
+                target_kind = "clip"
+                target_id = sel_clip
+                t_start = found[1].timeline_start
+                t_end = found[1].timeline_end
+                exclude_clip_id = sel_clip
+                below_track_id = found[0].id
+
+        if target_kind is None or target_id is None:
+            self.statusBar().showMessage("Select an overlay clip (V2–V4) or Callout Pin before tracking")
+            return
+
+        video_tracks = [t for t in self._project.tracks if t.kind is TrackKind.VIDEO and t.visible]
+        if below_track_id is not None:
+            all_video = [t for t in self._project.tracks if t.kind is TrackKind.VIDEO]
+            below_cap = next((idx for idx, tr in enumerate(all_video) if tr.id == below_track_id), None)
+            if below_cap is not None:
+                video_tracks = [tr for tr in video_tracks if all_video.index(tr) < below_cap]
+
+        ref_pair: tuple[Any, Clip] | None = None
+        anchor_t = playhead
+        for track in reversed(video_tracks):
+            for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id), reverse=True):
+                if exclude_clip_id is not None and clip.id == exclude_clip_id:
+                    continue
+                if is_clip_active_at_time(clip, playhead, track.clips) and evaluate_clip_opacity(clip, playhead) > 0.0:
+                    ref_pair = (track, clip)
+                    anchor_t = min(clip.timeline_end, max(clip.timeline_start, playhead))
+                    break
+            if ref_pair is not None:
+                break
+
+        if ref_pair is None:
+            for track in reversed(video_tracks):
+                for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id), reverse=True):
+                    if exclude_clip_id is not None and clip.id == exclude_clip_id:
+                        continue
+                    ov_start = max(t_start, clip.timeline_start)
+                    ov_end = min(t_end, clip.timeline_end)
+                    if ov_end > ov_start + 1e-4:
+                        ref_pair = (track, clip)
+                        anchor_t = min(ov_end, max(ov_start, playhead))
+                        break
+                if ref_pair is not None:
+                    break
+
+        if ref_pair is None:
+            msg = "No active background video clip underneath to track."
+            self._inspector.show_track_error(target_id, msg)
+            self.statusBar().showMessage(msg)
+            return
+
+        ref_track, ref_clip = ref_pair
+        cw, ch = self._project.resolution.dimensions
+        selection = TrackSelection(
+            anchor_time=anchor_t,
+            canvas_x=cw * 0.5,
+            canvas_y=ch * 0.5,
+            has_pick_point=False,
+        )
+        ref_info = self._media_bin.lookup(ref_clip.source_path)
+        started = self._inspector.start_object_tracking(
+            target_kind=target_kind,
+            target_id=target_id,
+            ref_clip=ref_clip,
+            selection=selection,
+            canvas_size=(cw, ch),
+            media_info=ref_info,
+        )
+        if started:
+            self.statusBar().showMessage(
+                f"Tracking hand on {ref_track.name} ({Path(ref_clip.source_path).name})..."
+            )
 
     def _on_track_pick_requested(
         self,
@@ -603,6 +736,117 @@ class MainWindow(QMainWindow):
         self._preview_panel.request_refresh()
         self.statusBar().showMessage("Cleared track pins")
 
+    def _is_audio_bearing_clip(self, track_kind: TrackKind, clip: Clip) -> bool:
+        info = self._media_bin.lookup(clip.source_path)
+        is_image = (
+            info.is_image
+            if info is not None
+            else (Path(clip.source_path).suffix.lower() in IMAGE_EXTENSIONS)
+        )
+        if is_image:
+            return False
+        return track_kind is TrackKind.AUDIO or clip.has_audio
+
+    def _find_beat_target_clip(self) -> Clip | None:
+        sel = self._timeline.selected_clip_id
+        if sel is not None:
+            found = find_clip_and_track(self._project, sel)
+            if found is not None and self._is_audio_bearing_clip(found[0].kind, found[1]):
+                return found[1]
+
+        playhead = self._preview_panel.playhead_seconds
+        audio_tracks = [t for t in self._project.tracks if t.kind is TrackKind.AUDIO]
+        for track in audio_tracks:
+            if track.muted:
+                continue
+            for clip in track.clips:
+                if is_clip_active_at_time(clip, playhead, track.clips):
+                    return clip
+        for track in audio_tracks:
+            if not track.muted and track.clips:
+                return track.clips[0]
+
+        video_tracks = [t for t in self._project.tracks if t.kind is TrackKind.VIDEO]
+        for track in reversed(video_tracks):
+            if not track.visible or track.muted:
+                continue
+            for clip in track.clips:
+                if self._is_audio_bearing_clip(track.kind, clip) and is_clip_active_at_time(
+                    clip, playhead, track.clips
+                ):
+                    return clip
+        for track in reversed(video_tracks):
+            for clip in track.clips:
+                if self._is_audio_bearing_clip(track.kind, clip):
+                    return clip
+        return None
+
+    def _on_timeline_beat_sync_requested(self) -> None:
+        if self._inspector.is_beat_detect_running:
+            return
+        target = self._find_beat_target_clip()
+        if target is None:
+            self.statusBar().showMessage("Add or select an audio/video clip with audio to detect beats")
+            return
+        self._timeline.select_clip(target.id)
+        if self._inspector.start_beat_detection(target):
+            self.statusBar().showMessage(f"Detecting beats in {Path(target.source_path).name}...")
+
+    def _on_inspector_beats_detected(
+        self,
+        _clip_id: str,
+        beat_times: list[Any],
+        bpm: float,
+    ) -> None:
+        times = [float(t) for t in beat_times]
+        before_dict = self._project.to_dict()
+        created = replace_beat_markers(self._project, times)
+        after_dict = self._project.to_dict()
+        sel = self._current_selection_id()
+        if after_dict != before_dict:
+            self._undo_stack.push(
+                ProjectSnapshotCommand(
+                    self._apply_snapshot,
+                    before_dict,
+                    after_dict,
+                    sel,
+                    sel,
+                    "Detect audio beats",
+                    already_applied=True,
+                )
+            )
+        self._timeline.sync_zoom_and_scroll()
+        self._refresh_inspector()
+        self._preview_panel.notify_project_edited()
+        if created:
+            self.statusBar().showMessage(f"Detected {len(created)} beats ({bpm:.1f} BPM)")
+        else:
+            self.statusBar().showMessage("No rhythmic beats detected in clip audio")
+
+    def _on_clear_beats_requested(self) -> None:
+        before_dict = self._project.to_dict()
+        removed = clear_beat_markers(self._project)
+        if removed <= 0:
+            self._refresh_inspector()
+            return
+        after_dict = self._project.to_dict()
+        sel = self._current_selection_id()
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before_dict,
+                after_dict,
+                sel,
+                sel,
+                "Clear beat markers",
+                already_applied=True,
+            )
+        )
+        self._timeline.sync_zoom_and_scroll()
+        self._refresh_inspector()
+        self._preview_panel.notify_project_edited()
+        self.statusBar().showMessage(f"Cleared {removed} beat markers")
+
     def _on_callout_drop_requested(self, offset_x: float, offset_y: float) -> None:
         before = self._project.to_dict()
         before_sel = self._current_selection_id()
@@ -701,6 +945,7 @@ class MainWindow(QMainWindow):
         source_path: str,
         matte_path: str,
         provider_label: str,
+        mode_str: str = "body",
     ) -> None:
         """Apply a finished background matte onto its exact target clip_id safely."""
         found = find_clip_and_track(self._project, clip_id)
@@ -715,6 +960,7 @@ class MainWindow(QMainWindow):
             return
 
         before_dict = self._project.to_dict()
+        clip.cutout.mode = CutoutMode(mode_str)
         clip.cutout.matte_path = str(matte_path)
         clip.cutout.enabled = True
         after_dict = self._project.to_dict()

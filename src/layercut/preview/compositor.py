@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from layercut.core.models import BlendMode, CutoutEffect, Transform
+from layercut.core.models import BlendMode, ColorGrade, CutoutEffect, Transform, VideoFx
 
 BLEND_MODE_GLSL_IDS: dict[BlendMode, int] = {
     BlendMode.NORMAL: 0,
@@ -33,6 +33,125 @@ class LayerFrame:
     fit_to_canvas: bool = True
     matte: np.ndarray | None = None
     cutout: CutoutEffect | None = None
+    color_grade: ColorGrade = field(default_factory=ColorGrade)
+    video_fx: VideoFx = field(default_factory=VideoFx)
+    clip_time_sec: float = 0.0
+
+
+def compute_glitch_bucket(clip_time_sec: float) -> int:
+    """Deterministic ~15 Hz quantized glitch bucket index matching GLSL and FFmpeg."""
+    return int(math.floor(max(0.0, float(clip_time_sec)) * 15.0 + 0.001)) % 64
+
+
+def apply_clip_effects_cpu(
+    rgba: np.ndarray,
+    color_grade: ColorGrade | None = None,
+    video_fx: VideoFx | None = None,
+    clip_time_sec: float = 0.0,
+) -> np.ndarray:
+    """Apply ColorGrade and VideoFx in deterministic order matching GLSL 330 and FFmpeg."""
+    cg_id = color_grade is None or color_grade.is_identity
+    fx_id = video_fx is None or video_fx.is_identity
+    if cg_id and fx_id:
+        return rgba
+
+    arr = np.asarray(rgba)
+    if arr.size == 0:
+        return arr
+
+    h, w = arr.shape[:2]
+    cur = arr.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else np.array(arr, dtype=np.float32, copy=True)
+
+    # 1. Color Grading (straight-alpha RGB, alpha preserved untouched)
+    if not cg_id and color_grade is not None:
+        gain = 2.0 ** float(color_grade.exposure)
+        contrast = float(color_grade.contrast)
+        saturation = float(color_grade.saturation)
+        vignette = float(color_grade.vignette)
+
+        rgb = np.clip((cur[..., :3] * gain - 0.5) * contrast + 0.5, 0.0, 1.0)
+        if abs(saturation - 1.0) > 1e-6:
+            luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+            rgb = np.clip(luma[..., None] * (1.0 - saturation) + rgb * saturation, 0.0, 1.0)
+
+        if vignette > 1e-6:
+            u = (np.arange(w, dtype=np.float32) + 0.5) / float(max(1, w))
+            v = (np.arange(h, dtype=np.float32) + 0.5) / float(max(1, h))
+            rad = np.hypot((u[None, :] - 0.5) * 2.0, (v[:, None] - 0.5) * 2.0)
+            t_v = np.clip((rad - 0.35) / 0.90, 0.0, 1.0)
+            sm = t_v * t_v * (3.0 - 2.0 * t_v)
+            rgb = np.clip(rgb * (1.0 - vignette * sm)[..., None], 0.0, 1.0)
+
+        cur[..., :3] = np.rint(rgb * 255.0) / 255.0
+
+    # 2. RGB Split
+    if not fx_id and video_fx is not None and video_fx.rgb_split > 1e-6:
+        dx = min(255, max(0, int(round(float(video_fx.rgb_split) * 0.025 * w))))
+        if dx > 0:
+            xs = np.arange(w, dtype=np.int32)
+            out = cur.copy()
+            out[..., 0] = cur[:, np.clip(xs - dx, 0, max(0, w - 1)), 0]
+            out[..., 2] = cur[:, np.clip(xs + dx, 0, max(0, w - 1)), 2]
+            cur = out
+
+    # 3. Zoom Blur (7-tap radial average centered on clip)
+    if not fx_id and video_fx is not None and video_fx.zoom_blur > 1e-6:
+        ntaps = 7
+        max_shrink = 0.22 * float(video_fx.zoom_blur)
+        acc = np.zeros_like(cur)
+        for i in range(ntaps):
+            s_i = max_shrink * (i / float(ntaps - 1))
+            if s_i <= 1e-6:
+                acc += cur
+            else:
+                sx = ((np.arange(w, dtype=np.float32) + 0.5 - w * 0.5) * (1.0 - s_i) + w * 0.5) - 0.5
+                sy = ((np.arange(h, dtype=np.float32) + 0.5 - h * 0.5) * (1.0 - s_i) + h * 0.5) - 0.5
+                sx = np.clip(sx, 0.0, max(0, w - 1))
+                sy = np.clip(sy, 0.0, max(0, h - 1))
+                x0 = np.floor(sx).astype(np.int32)
+                y0 = np.floor(sy).astype(np.int32)
+                x1 = np.minimum(x0 + 1, max(0, w - 1))
+                y1 = np.minimum(y0 + 1, max(0, h - 1))
+                wx_b = (sx - x0)[None, :, None]
+                wy_b = (sy - y0)[:, None, None]
+                top_row = cur[y0][:, x0] * (1.0 - wx_b) + cur[y0][:, x1] * wx_b
+                bot_row = cur[y1][:, x0] * (1.0 - wx_b) + cur[y1][:, x1] * wx_b
+                acc += top_row * (1.0 - wy_b) + bot_row * wy_b
+        cur = np.rint(np.clip(acc / float(ntaps), 0.0, 1.0) * 255.0) / 255.0
+
+    # 4. Glitch (15 Hz quantized horizontal band shift + RGB split + scanlines)
+    if not fx_id and video_fx is not None and video_fx.glitch > 1e-6:
+        b_val = float(compute_glitch_bucket(clip_time_sec))
+        g_amt = float(video_fx.glitch)
+        band_idx = np.minimum(15, (np.arange(h, dtype=np.int32) * 16) // max(1, h)).astype(np.float32)
+        h1 = np.sin(b_val * 1.73 + band_idx * 2.17)
+        h2 = np.sin(b_val * 2.91 - band_idx * 1.37 + 1.1)
+        act = (np.abs(h2) > 0.45).astype(np.float32)
+        bdx = np.rint(g_amt * 0.045 * w * h1 * act).astype(np.int32)
+        cdx = int(round(g_amt * 0.015 * w * (0.5 + 0.5 * abs(math.sin(b_val * 2.31)))))
+
+        sh_r = np.clip(bdx - cdx, -127, 127)[:, None]
+        sh_g = np.clip(bdx, -127, 127)[:, None]
+        sh_b = np.clip(bdx + cdx, -127, 127)[:, None]
+
+        xs_grid = np.arange(w, dtype=np.int32)[None, :]
+        ys_grid = np.arange(h, dtype=np.int32)[:, None]
+        rx = np.clip(xs_grid + sh_r, 0, max(0, w - 1))
+        gx = np.clip(xs_grid + sh_g, 0, max(0, w - 1))
+        bx = np.clip(xs_grid + sh_b, 0, max(0, w - 1))
+
+        out = np.empty_like(cur)
+        out[..., 0] = cur[ys_grid, rx, 0]
+        out[..., 1] = cur[ys_grid, gx, 1]
+        out[..., 2] = cur[ys_grid, bx, 2]
+        out[..., 3] = cur[ys_grid, gx, 3]
+
+        vy = (np.arange(h, dtype=np.float32) + 0.5) / float(max(1, h))
+        scan = 1.0 - (0.15 * g_amt) * (0.5 + 0.5 * np.sin(vy * 90.0 * 2.0 * math.pi))
+        out[..., :3] = np.clip(out[..., :3] * scan[:, None, None], 0.0, 1.0)
+        cur = out
+
+    return np.rint(np.clip(cur, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
 @dataclass(frozen=True)
@@ -254,7 +373,13 @@ def composite_layers_cpu(
         if layer.opacity <= 0.0 or layer.rgba.size == 0:
             continue
 
-        src_h, src_w = layer.rgba.shape[:2]
+        src_rgba = apply_clip_effects_cpu(
+            layer.rgba,
+            layer.color_grade,
+            layer.video_fx,
+            layer.clip_time_sec,
+        )
+        src_h, src_w = src_rgba.shape[:2]
         placement = compute_layer_placement(
             src_w,
             src_h,
@@ -303,7 +428,7 @@ def composite_layers_cpu(
             ix1 = min(roi_x1, x0 + dw)
             iy1 = min(roi_y1, y0 + dh)
             if ix0 < ix1 and iy0 < iy1:
-                resized_rgba = _resize_rgba_bilinear(layer.rgba, dw, dh)
+                resized_rgba = _resize_rgba_bilinear(src_rgba, dw, dh)
                 resized_matte = _resize_gray_bilinear(layer.matte, dw, dh)
                 sx0 = ix0 - x0
                 sy0 = iy0 - y0
@@ -357,7 +482,7 @@ def composite_layers_cpu(
         if dst_x0 >= dst_x1 or dst_y0 >= dst_y1:
             continue
 
-        resized = _resize_rgba_bilinear(layer.rgba, dw, dh)
+        resized = _resize_rgba_bilinear(src_rgba, dw, dh)
         src_x0 = dst_x0 - x0
         src_y0 = dst_y0 - y0
         src_x1 = src_x0 + (dst_x1 - dst_x0)

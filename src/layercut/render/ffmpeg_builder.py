@@ -230,6 +230,195 @@ def _resolve_clip_motion_exprs(
     )
 
 
+def _resolve_fx_stream_width(
+    clip: Clip,
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    dynamic_scale: bool,
+    clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
+) -> int:
+    """Resolve the exact pixel width of the clip stream at the point FX chains execute."""
+    dims: tuple[int, int] | None = None
+    if clip_source_dims is not None:
+        dims = clip_source_dims.get(clip.id) or clip_source_dims.get(clip.source_path)
+        if dims is None:
+            try:
+                dims = clip_source_dims.get(str(Path(clip.source_path).resolve()))
+            except OSError:
+                dims = None
+
+    if dynamic_scale:
+        if dims is not None and dims[0] > 0:
+            return max(2, int(dims[0]))
+        return max(2, int(canvas_w))
+
+    static_tf = evaluate_clip_transform(clip, clip.timeline_start)
+    target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
+    target_h = max(2, math.ceil(canvas_h * static_tf.scale - 1e-6))
+    if dims is not None and dims[0] > 0 and dims[1] > 0:
+        fit = min(target_w / float(dims[0]), target_h / float(dims[1]))
+        return max(2, int(round(dims[0] * fit)))
+    return target_w
+
+
+def _append_clip_color_and_fx_chains(
+    source_label: str,
+    out_label: str,
+    clip: Clip,
+    fx_stream_w: int,
+    fps: int,
+    step_idx: int,
+    *,
+    tag: str = "fx",
+) -> list[str]:
+    """Emit fast native FFmpeg 9.1 ColorGrade + VideoFx filterchains matching GLSL/CPU."""
+    cg = clip.color_grade
+    fx = clip.video_fx
+    if cg.is_identity and fx.is_identity:
+        return [f"[{source_label}]format=rgba[{out_label}]"]
+
+    chains: list[str] = []
+    cur = source_label
+    pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
+    pfx = f"v_{tag}_{step_idx}"
+
+    # 1. Color Grading (Exposure + Contrast -> Saturation -> Vignette, preserving alpha)
+    if not cg.is_identity:
+        inline_filters: list[str] = []
+        if abs(cg.exposure) > 1e-6 or abs(cg.contrast - 1.0) > 1e-6:
+            gain = 2.0 ** float(cg.exposure)
+            lut_e = f"clip((((val/255.0)*{gain:.6f}-0.5)*{cg.contrast:.6f}+0.5)*255.0,0,255)"
+            inline_filters.append(f"lutrgb=r='{lut_e}':g='{lut_e}':b='{lut_e}'")
+
+        if abs(cg.saturation - 1.0) > 1e-6:
+            s = float(cg.saturation)
+            rr, rg, rb = 0.2126 * (1.0 - s) + s, 0.7152 * (1.0 - s), 0.0722 * (1.0 - s)
+            gr, gg, gb = 0.2126 * (1.0 - s), 0.7152 * (1.0 - s) + s, 0.0722 * (1.0 - s)
+            br, bg, bb = 0.2126 * (1.0 - s), 0.7152 * (1.0 - s), 0.0722 * (1.0 - s) + s
+            inline_filters.append(
+                f"colorchannelmixer=rr={rr:.6f}:rg={rg:.6f}:rb={rb:.6f}:"
+                f"gr={gr:.6f}:gg={gg:.6f}:gb={gb:.6f}:"
+                f"br={br:.6f}:bg={bg:.6f}:bb={bb:.6f}"
+            )
+
+        if inline_filters:
+            cg_lbl = f"{pfx}_cg"
+            chains.append(f"[{cur}]format=rgba,{','.join(inline_filters)}[{cg_lbl}]")
+            cur = cg_lbl
+
+        if cg.vignette > 1e-6:
+            vig = float(cg.vignette)
+            rad_e = "hypot(((X+0.5)/160.0-0.5)*2.0,((Y+0.5)/90.0-0.5)*2.0)"
+            tv_e = f"clip(({rad_e}-0.35)/0.90,0,1)"
+            vig_lum = f"round(255*(1.0-{vig:.6f}*pow({tv_e},2)*(3.0-2.0*{tv_e})))"
+            chains.extend(
+                [
+                    f"[{cur}]format=rgba,split=2[{pfx}_vrgb][{pfx}_va0]",
+                    f"[{pfx}_va0]alphaextract[{pfx}_va]",
+                    f"[{pfx}_vrgb]format=gbrp[{pfx}_vgbr]",
+                    (
+                        f"color=c=white:s=160x90:r={fps}:d=0.04,format=gray,"
+                        f"geq=lum='{vig_lum}',tpad=stop=-1:stop_mode=clone,"
+                        f"trim=duration={clip.duration:.6f},fps={fps},setpts={pts_expr}[{pfx}_vm0]"
+                    ),
+                    f"[{pfx}_vm0][{pfx}_vgbr]scale2ref=flags=bilinear[{pfx}_vms][{pfx}_vgbr2]",
+                    f"[{pfx}_vms]format=gbrp[{pfx}_vmgbr]",
+                    f"[{pfx}_vgbr2][{pfx}_vmgbr]blend=all_mode=multiply:shortest=1,format=rgba[{pfx}_vvig]",
+                    f"[{pfx}_vvig][{pfx}_va]alphamerge,format=rgba[{pfx}_vout]",
+                ]
+            )
+            cur = f"{pfx}_vout"
+
+    # 2. RGB Split
+    if fx.rgb_split > 1e-6:
+        dx = min(255, max(0, int(round(float(fx.rgb_split) * 0.025 * fx_stream_w))))
+        if dx > 0:
+            rs_lbl = f"{pfx}_rs"
+            chains.append(f"[{cur}]format=rgba,rgbashift=rh={dx}:bh={-dx}:edge=smear[{rs_lbl}]")
+            cur = rs_lbl
+
+    # 3. 7-Tap Zoom Blur (aspect-safe scale + crop -> mix)
+    if fx.zoom_blur > 1e-6:
+        ntaps = 7
+        max_shrink = 0.22 * float(fx.zoom_blur)
+        split_lbls = "".join(f"[{pfx}_zbi_{i}]" for i in range(ntaps))
+        chains.append(f"[{cur}]format=rgba,split={ntaps}{split_lbls}")
+        mix_ins: list[str] = []
+        for i in range(ntaps):
+            s_i = max_shrink * (i / float(ntaps - 1))
+            t_lbl = f"{pfx}_zbt_{i}"
+            if s_i <= 1e-4:
+                chains.append(f"[{pfx}_zbi_{i}]null[{t_lbl}]")
+            else:
+                z_i = 1.0 / (1.0 - s_i)
+                chains.append(
+                    f"[{pfx}_zbi_{i}]scale=w='max(2,round(iw*{z_i:.6f}))':h='max(2,round(ih*{z_i:.6f}))':flags=bilinear,"
+                    f"crop=w='max(2,round(iw/{z_i:.6f}))':h='max(2,round(ih/{z_i:.6f}))':x='(iw-ow)/2':y='(ih-oh)/2'[{t_lbl}]"
+                )
+            mix_ins.append(f"[{t_lbl}]")
+        zb_lbl = f"{pfx}_zb"
+        chains.append(
+            f"{''.join(mix_ins)}mix=inputs={ntaps}:weights='1 1 1 1 1 1 1',format=rgba[{zb_lbl}]"
+        )
+        cur = zb_lbl
+
+    # 4. Glitch (clip-local 15 Hz 2x16 geq -> displace -> 2x360 cosine scanlines)
+    if fx.glitch > 1e-6:
+        g_amt = float(fx.glitch)
+        mb = g_amt * 0.045 * fx_stream_w
+        mc = g_amt * 0.015 * fx_stream_w
+        scan_amp = 0.15 * g_amt
+        b_expr = "mod(floor(T*15.0+0.001),64.0)"
+        h1_expr = f"sin(({b_expr})*1.73+Y*2.17)"
+        h2_expr = f"sin(({b_expr})*2.91-Y*1.37+1.1)"
+        act_expr = f"gt(abs({h2_expr}),0.45)"
+        bdx_e = f"round({mb:.4f}*({h1_expr})*({act_expr}))"
+        cdx_e = f"round({mc:.4f}*(0.5+0.5*abs(sin(({b_expr})*2.31))))"
+        scan_lum = f"round(255*(1.0-{scan_amp:.6f}*(0.5+0.5*sin(((Y+0.5)/360.0)*90.0*6.2831853))))"
+
+        chains.extend(
+            [
+                f"[{cur}]format=rgba[{pfx}_gs0]",
+                (
+                    f"color=c=black:s=2x16:r={fps}:d={clip.duration:.6f},format=rgba,"
+                    f"geq=r='128+clip(({bdx_e})-({cdx_e}),-127,127)':"
+                    f"g='128+clip(({bdx_e}),-127,127)':"
+                    f"b='128+clip(({bdx_e})+({cdx_e}),-127,127)':"
+                    f"a='128+clip(({bdx_e}),-127,127)',"
+                    f"setpts={pts_expr}[{pfx}_gxm0]"
+                ),
+                (
+                    f"color=c=black:s=2x2:r={fps}:d=0.04,format=rgba,"
+                    f"geq=r=128:g=128:b=128:a=128,tpad=stop=-1:stop_mode=clone,"
+                    f"trim=duration={clip.duration:.6f},fps={fps},setpts={pts_expr}[{pfx}_gym0]"
+                ),
+                f"[{pfx}_gxm0][{pfx}_gs0]scale2ref=flags=neighbor[{pfx}_gxm][{pfx}_gs1]",
+                f"[{pfx}_gym0][{pfx}_gs1]scale2ref=flags=neighbor[{pfx}_gym][{pfx}_gs2]",
+                f"[{pfx}_gs2][{pfx}_gxm][{pfx}_gym]displace=edge=smear,format=rgba,split=2[{pfx}_gdrgb][{pfx}_gda0]",
+                f"[{pfx}_gda0]alphaextract[{pfx}_gda]",
+                f"[{pfx}_gdrgb]format=gbrp[{pfx}_gdgbr]",
+                (
+                    f"color=c=white:s=2x360:r={fps}:d=0.04,format=gray,"
+                    f"geq=lum='{scan_lum}',tpad=stop=-1:stop_mode=clone,"
+                    f"trim=duration={clip.duration:.6f},fps={fps},setpts={pts_expr}[{pfx}_gsc0]"
+                ),
+                f"[{pfx}_gsc0][{pfx}_gdgbr]scale2ref=flags=bilinear[{pfx}_gscs][{pfx}_gdgbr2]",
+                f"[{pfx}_gscs]format=gbrp[{pfx}_gscgbr]",
+                f"[{pfx}_gdgbr2][{pfx}_gscgbr]blend=all_mode=multiply:shortest=1,format=rgba[{pfx}_gdscan]",
+                f"[{pfx}_gdscan][{pfx}_gda]alphamerge,format=rgba[{pfx}_gout]",
+            ]
+        )
+        cur = f"{pfx}_gout"
+
+    # Rename final stream cleanly to out_label.
+    if cur != out_label:
+        last = chains[-1]
+        assert last.endswith(f"[{cur}]")
+        chains[-1] = last[: -len(f"[{cur}]")] + f"[{out_label}]"
+    return chains
+
+
 def _prepare_video_clip_chains(
     clip: Clip,
     input_index: int,
@@ -242,13 +431,15 @@ def _prepare_video_clip_chains(
     is_image: bool,
     apply_opacity: bool,
     motion: _ClipMotionSpec,
+    clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[str]:
-    """Build the trim, fps normalization, scale, and static/dynamic opacity filter chains."""
+    """Build the trim, fps normalization, scale, color/FX, and static/dynamic opacity filter chains."""
     trim_start = 0.0 if is_image else clip.source_in
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     static_tf = evaluate_clip_transform(clip, clip.timeline_start)
     target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
     target_h = max(2, math.ceil(canvas_h * static_tf.scale - 1e-6))
+    has_fx = not (clip.color_grade.is_identity and clip.video_fx.is_identity)
 
     if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
         scale_filter = (
@@ -256,6 +447,89 @@ def _prepare_video_clip_chains(
         )
     else:
         scale_filter = f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease"
+
+    if has_fx:
+        fx_w = _resolve_fx_stream_width(
+            clip,
+            canvas_w,
+            canvas_h,
+            dynamic_scale=motion.dynamic_scale,
+            clip_source_dims=clip_source_dims,
+        )
+        if motion.dynamic_scale:
+            chains = [
+                f"[{input_index}:v]trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
+                f"fps={fps},setpts={pts_expr},format=rgba[v_fx_in_{step_idx}]"
+            ]
+            chains.extend(
+                _append_clip_color_and_fx_chains(
+                    f"v_fx_in_{step_idx}",
+                    f"v_fx_out_{step_idx}",
+                    clip,
+                    fx_w,
+                    fps,
+                    step_idx,
+                    tag=f"v{step_idx}",
+                )
+            )
+            if apply_opacity and motion.op_expr_T is not None:
+                chains.extend(
+                    [
+                        f"[v_fx_out_{step_idx}]split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
+                        f"color=c=black:s=2x2:r={fps}:d={clip.duration:.6f},"
+                        f"setpts={pts_expr},format=gray,"
+                        f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
+                        f"[v_ca0_{step_idx}]alphaextract[v_caraw_{step_idx}]",
+                        f"[v_op_s_{step_idx}][v_caraw_{step_idx}]scale2ref=flags=neighbor[v_op_m_{step_idx}][v_caref_{step_idx}]",
+                        f"[v_caref_{step_idx}][v_op_m_{step_idx}]blend=all_mode=multiply[v_camod_{step_idx}]",
+                        f"[v_crgb_{step_idx}][v_camod_{step_idx}]alphamerge,{scale_filter},format=rgba[{out_label}]",
+                    ]
+                )
+            else:
+                op_str = (
+                    f"colorchannelmixer=aa={motion.static_opacity:.6f},"
+                    if (apply_opacity and motion.static_opacity < 1.0)
+                    else ""
+                )
+                chains.append(f"[v_fx_out_{step_idx}]{op_str}{scale_filter},format=rgba[{out_label}]")
+            return chains
+
+        chains = [
+            f"[{input_index}:v]trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
+            f"fps={fps},setpts={pts_expr},{scale_filter},format=rgba[v_fx_in_{step_idx}]"
+        ]
+        chains.extend(
+            _append_clip_color_and_fx_chains(
+                f"v_fx_in_{step_idx}",
+                f"v_fx_out_{step_idx}",
+                clip,
+                fx_w,
+                fps,
+                step_idx,
+                tag=f"v{step_idx}",
+            )
+        )
+        if apply_opacity and motion.op_expr_T is not None:
+            chains.extend(
+                [
+                    f"[v_fx_out_{step_idx}]split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
+                    f"color=c=black:s=2x2:r={fps}:d={clip.duration:.6f},"
+                    f"setpts={pts_expr},format=gray,"
+                    f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
+                    f"[v_ca0_{step_idx}]alphaextract[v_caraw_{step_idx}]",
+                    f"[v_op_s_{step_idx}][v_caraw_{step_idx}]scale2ref=flags=neighbor[v_op_m_{step_idx}][v_caref_{step_idx}]",
+                    f"[v_caref_{step_idx}][v_op_m_{step_idx}]blend=all_mode=multiply[v_camod_{step_idx}]",
+                    f"[v_crgb_{step_idx}][v_camod_{step_idx}]alphamerge,format=rgba[{out_label}]",
+                ]
+            )
+        elif apply_opacity and motion.static_opacity < 1.0:
+            chains.append(
+                f"[v_fx_out_{step_idx}]colorchannelmixer=aa={motion.static_opacity:.6f}[{out_label}]"
+            )
+        else:
+            last = chains[-1]
+            chains[-1] = last[: -len(f"[v_fx_out_{step_idx}]")] + f"[{out_label}]"
+        return chains
 
     if apply_opacity and motion.op_expr_T is not None:
         # Modulate alpha before dynamic scaling via a PTS-aligned 2x2 geq mask + scale2ref + multiply.
@@ -354,12 +628,14 @@ def _prepare_cutout_video_clip_chains(
     matte_is_looped: bool,
     apply_opacity: bool,
     motion: _ClipMotionSpec,
+    clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[list[str], bool]:
     """Build cutout + optional neon-outline/glow chains; returns (chains, is_full_canvas)."""
     trim_start = 0.0 if is_image else clip.source_in
     matte_trim_start = 0.0 if matte_is_looped else clip.source_in
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     lo = float(clip.cutout.matte_threshold) - 0.1
+    has_fx = not (clip.color_grade.is_identity and clip.video_fx.is_identity)
 
     chains: list[str] = [
         f"[{input_index}:v]"
@@ -371,10 +647,31 @@ def _prepare_cutout_video_clip_chains(
         f"[v_c_mt0_{step_idx}][v_c_fg0_{step_idx}]scale2ref=flags=bilinear[v_c_mtref_{step_idx}][v_c_fgref_{step_idx}]",
         f"[v_c_mtref_{step_idx}]format=gray,lut=y='clip((val/255.0-{lo:.6f})/0.2,0,1)*255'[v_c_mth_{step_idx}]",
     ]
+    fg_label = f"v_c_fgref_{step_idx}"
+    if has_fx:
+        fx_w = _resolve_fx_stream_width(
+            clip,
+            canvas_w,
+            canvas_h,
+            dynamic_scale=True,
+            clip_source_dims=clip_source_dims,
+        )
+        chains.extend(
+            _append_clip_color_and_fx_chains(
+                fg_label,
+                f"v_c_fgfx_{step_idx}",
+                clip,
+                fx_w,
+                fps,
+                step_idx,
+                tag=f"cut{step_idx}",
+            )
+        )
+        fg_label = f"v_c_fgfx_{step_idx}"
 
     if not clip.cutout.outline_enabled:
         chains.append(
-            f"[v_c_fgref_{step_idx}][v_c_mth_{step_idx}]alphamerge,format=rgba[v_c_cut_{step_idx}]"
+            f"[{fg_label}][v_c_mth_{step_idx}]alphamerge,format=rgba[v_c_cut_{step_idx}]"
         )
         chains.extend(
             _append_scaled_layer_chains(
@@ -404,11 +701,11 @@ def _prepare_cutout_video_clip_chains(
 
     if clip.cutout.remove_background:
         chains.append(
-            f"[v_c_fgref_{step_idx}][v_c_mth_{step_idx}]alphamerge,format=rgba,"
+            f"[{fg_label}][v_c_mth_{step_idx}]alphamerge,format=rgba,"
             f"{scale_filter},format=rgba[v_c_subjs_{step_idx}]"
         )
     else:
-        chains.append(f"[v_c_fgref_{step_idx}]split=2[v_c_fga_{step_idx}][v_c_fgb_{step_idx}]")
+        chains.append(f"[{fg_label}]split=2[v_c_fga_{step_idx}][v_c_fgb_{step_idx}]")
         chains.append(
             f"[v_c_fga_{step_idx}][v_c_mth_{step_idx}]alphamerge,format=rgba,"
             f"{scale_filter},format=rgba[v_c_subjs_{step_idx}]"
@@ -686,6 +983,7 @@ def build_filter_complex(
     project: Project,
     *,
     callout_images: Mapping[str, Path | str] | None = None,
+    clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> FilterGraphSpec:
     """Compile a Project into a deterministic RGB filter_complex graph and 48kHz audio mix."""
     total_duration = project.duration
@@ -851,6 +1149,7 @@ def build_filter_complex(
                     matte_is_looped=matte_looped,
                     apply_opacity=(ff_mode is None),
                     motion=motion,
+                    clip_source_dims=clip_source_dims,
                 )
                 chains.extend(cut_chains)
                 ov_x = "0" if is_full_canvas else motion.x_expr
@@ -889,6 +1188,7 @@ def build_filter_complex(
                         is_image=is_image,
                         apply_opacity=True,
                         motion=motion,
+                        clip_source_dims=clip_source_dims,
                     )
                 )
                 chains.append(
@@ -912,6 +1212,7 @@ def build_filter_complex(
                         is_image=is_image,
                         apply_opacity=False,
                         motion=motion,
+                        clip_source_dims=clip_source_dims,
                     )
                 )
                 append_blended_overlay(
@@ -1048,6 +1349,7 @@ def build_export_command(
     video_encoder: str = "libx264",
     ffmpeg_bin: str | Path | None = None,
     callout_images: Mapping[str, Path | str] | None = None,
+    clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[str]:
     """Assemble the full FFmpeg CLI argument vector for exporting a Project to MP4."""
     if video_encoder not in SUPPORTED_VIDEO_ENCODERS:
@@ -1056,7 +1358,11 @@ def build_export_command(
         )
 
     ffmpeg_exe = Path(ffmpeg_bin) if ffmpeg_bin is not None else find_ffmpeg()
-    spec = build_filter_complex(project, callout_images=callout_images)
+    spec = build_filter_complex(
+        project,
+        callout_images=callout_images,
+        clip_source_dims=clip_source_dims,
+    )
 
     if video_encoder == "h264_nvenc":
         encoder_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]

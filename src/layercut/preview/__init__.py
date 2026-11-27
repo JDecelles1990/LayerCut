@@ -1,11 +1,21 @@
 """Real-time proxy decoding, CPU reference compositor, and GLSL preview helpers."""
 
+from layercut.preview.beat_detector import (
+    BEAT_SAMPLE_RATE,
+    BeatDetectCancelledError,
+    BeatDetectError,
+    BeatDetectionResult,
+    BeatDetectProgress,
+    detect_audio_beats,
+)
 from layercut.preview.compositor import (
     BLEND_MODE_GLSL_IDS,
     LayerFrame,
     LayerPlacement,
+    apply_clip_effects_cpu,
     blend_rgb_numpy,
     composite_layers_cpu,
+    compute_glitch_bucket,
     compute_layer_placement,
     compute_preview_render_size,
 )
@@ -39,7 +49,12 @@ from layercut.preview.waveform import (
 )
 
 __all__ = [
+    "BEAT_SAMPLE_RATE",
     "BLEND_MODE_GLSL_IDS",
+    "BeatDetectCancelledError",
+    "BeatDetectError",
+    "BeatDetectProgress",
+    "BeatDetectionResult",
     "CornerHandle",
     "DEFAULT_PEAKS_PER_SECOND",
     "LayerFrame",
@@ -49,6 +64,7 @@ __all__ = [
     "ViewportRect",
     "WaveformCache",
     "WaveformPeaks",
+    "apply_clip_effects_cpu",
     "blend_rgb_numpy",
     "canvas_delta_to_callout_local_offset",
     "canvas_to_widget",
@@ -59,9 +75,11 @@ __all__ = [
     "compute_clip_canvas_rect",
     "compute_clip_widget_rect",
     "compute_corner_scale",
+    "compute_glitch_bucket",
     "compute_layer_placement",
     "compute_preview_render_size",
     "compute_proxy_dimensions",
+    "detect_audio_beats",
     "extract_waveform_peaks",
     "hit_test_callouts",
     "hit_test_corner_handle",

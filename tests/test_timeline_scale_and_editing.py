@@ -14,6 +14,7 @@ from layercut.core.editing import (
     add_clip_to_track,
     add_marker,
     clamp_clip_move,
+    clear_beat_markers,
     clear_callout_keyframes,
     compute_fill_frame_scale,
     create_default_project,
@@ -33,6 +34,7 @@ from layercut.core.editing import (
     move_marker,
     remove_callout_keyframe_at,
     remove_clip_keyframe_at,
+    replace_beat_markers,
     split_clip_at_playhead,
     trim_callout_left,
     trim_callout_right,
@@ -48,11 +50,13 @@ from layercut.core.models import (
     BlendMode,
     CalloutStyle,
     Clip,
+    ColorGrade,
     Project,
     Track,
     TrackKind,
     Transform,
     TransformKeyframe,
+    VideoFx,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
 )
@@ -192,7 +196,7 @@ def test_pure_python_modules_never_import_pyside6() -> None:
         "import layercut.paths, layercut.core, layercut.core.editing, "
         "layercut.render, layercut.ui.timeline_scale, "
         "layercut.preview, layercut.preview.compositor, layercut.preview.proxy_decoder, "
-        "layercut.preview.viewport_math, layercut.preview.waveform; "
+        "layercut.preview.viewport_math, layercut.preview.waveform, layercut.preview.beat_detector; "
         "assert 'PySide6' not in sys.modules, f'Unexpected PySide6 import: {list(sys.modules)}'"
     )
     proc = subprocess.run(
@@ -416,3 +420,48 @@ def test_callout_keyframe_crud_and_trim_continuity() -> None:
     assert clear_callout_keyframes(c, 3.0) is True
     assert c.keyframes == []
     assert c.offset_x == pytest.approx(100.0)
+
+
+def test_split_clip_deep_copies_color_grade_and_video_fx_and_beat_marker_helpers() -> None:
+    project = create_default_project()
+    clip = Clip(
+        id="fx-clip",
+        source_path="fx.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        color_grade=ColorGrade(exposure=0.4, contrast=1.3, saturation=1.2, vignette=0.5),
+        video_fx=VideoFx(rgb_split=0.5, glitch=0.4, zoom_blur=0.6),
+    )
+    project.tracks[0].clips.append(clip)
+
+    split_res = split_clip_at_playhead(project, "fx-clip", 2.0)
+    assert split_res is not None
+    left, right = split_res
+    assert left.color_grade == right.color_grade
+    assert left.color_grade is not right.color_grade
+    assert left.video_fx == right.video_fx
+    assert left.video_fx is not right.video_fx
+    right.color_grade.exposure = -0.5
+    right.video_fx.glitch = 0.9
+    assert left.color_grade.exposure == pytest.approx(0.4)
+    assert left.video_fx.glitch == pytest.approx(0.4)
+
+    # Manual markers stay untouched when replacing or clearing beat markers
+    manual = add_marker(project, 1.2, label="Hook", color="#f59e0b")
+    beats1 = replace_beat_markers(project, [0.5, 1.0, 1.00001, 1.5])
+    assert len(beats1) == 3
+    assert all(m.kind == "beat" and m.color == "#ec4899" for m in beats1)
+    assert manual in project.markers
+
+    beats2 = replace_beat_markers(project, [2.0, 2.5])
+    assert [m.time_sec for m in project.markers if m.kind == "beat"] == [2.0, 2.5]
+    assert [m.time_sec for m in project.markers if m.kind == "manual"] == [1.2]
+    assert len(beats2) == 2
+
+    scale = TimelineScale(pixels_per_second=100.0)
+    targets = scale.project_snap_targets(project)
+    assert scale.snap_time(2.53, targets, threshold_px=8.0) == pytest.approx(2.5)
+
+    assert clear_beat_markers(project) == 2
+    assert project.markers == [manual]
+    assert clear_beat_markers(project) == 0

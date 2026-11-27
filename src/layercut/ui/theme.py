@@ -230,10 +230,47 @@ QPushButton#aiActionButton:disabled {
     border-color: #242934;
 }
 
-QFrame#trackCard {
+QFrame#trackCard, QFrame#colorCard, QFrame#fxCard, QFrame#beatCard {
     background-color: #111827;
     border: 1px solid #334155;
     border-radius: 6px;
+}
+
+QFrame#beatCard {
+    border: 1px solid #831843;
+}
+
+QLabel#beatBadgeLabel {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: #fbcfe8;
+    background-color: #500724;
+    border: 1px solid #9d174d;
+    border-radius: 4px;
+    padding: 2px 6px;
+}
+
+QPushButton#beatActionButton {
+    background-color: #be185d;
+    border: 1px solid #ec4899;
+    color: #fdf2f8;
+    font-weight: 600;
+}
+
+QPushButton#beatActionButton:hover {
+    background-color: #db2777;
+    border-color: #f472b6;
+}
+
+QPushButton#beatActionButton:pressed {
+    background-color: #9d174d;
+}
+
+QPushButton#beatActionButton:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #242934;
 }
 
 QPushButton#trackActionButton {

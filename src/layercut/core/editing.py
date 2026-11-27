@@ -14,6 +14,7 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    ColorGrade,
     CutoutEffect,
     Project,
     ResolutionPreset,
@@ -22,6 +23,7 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    VideoFx,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_clip_opacity,
@@ -446,6 +448,8 @@ def split_clip_at_playhead(
         muted=clip.muted,
         keyframes=right_kfs,
         cutout=CutoutEffect.from_dict(clip.cutout.to_dict()),
+        color_grade=ColorGrade.from_dict(clip.color_grade.to_dict()),
+        video_fx=VideoFx.from_dict(clip.video_fx.to_dict()),
     )
     track.clips.append(right_clip)
     track.clips.sort(key=lambda c: (c.timeline_start, c.id))
@@ -478,16 +482,55 @@ def add_marker(
     time_sec: float,
     label: str = "",
     color: str = "#f59e0b",
+    *,
+    kind: str = "manual",
 ) -> TimelineMarker:
     """Create and insert a TimelineMarker sorted by timestamp."""
     marker = TimelineMarker(
         time_sec=max(0.0, float(time_sec)),
         label=label,
         color=color,
+        kind=kind,
     )
     project.markers.append(marker)
     project.markers.sort(key=lambda m: (m.time_sec, m.id))
     return marker
+
+
+def replace_beat_markers(
+    project: Project,
+    times_sec: Sequence[float],
+    *,
+    color: str = "#ec4899",
+    label_prefix: str = "Beat",
+) -> list[TimelineMarker]:
+    """Replace all beat markers on project while preserving user manual markers."""
+    kept = [m for m in project.markers if m.kind != "beat"]
+    sorted_times = sorted(max(0.0, float(t)) for t in times_sec)
+    deduped: list[float] = []
+    for t in sorted_times:
+        if not deduped or abs(t - deduped[-1]) > 1e-4:
+            deduped.append(t)
+
+    created = [
+        TimelineMarker(
+            time_sec=t,
+            label=(f"{label_prefix} {idx}" if label_prefix else ""),
+            color=color,
+            kind="beat",
+        )
+        for idx, t in enumerate(deduped, start=1)
+    ]
+    project.markers = kept + created
+    project.markers.sort(key=lambda m: (m.time_sec, m.id))
+    return created
+
+
+def clear_beat_markers(project: Project) -> int:
+    """Remove all beat markers from project while keeping manual markers intact."""
+    before = len(project.markers)
+    project.markers = [m for m in project.markers if m.kind != "beat"]
+    return before - len(project.markers)
 
 
 def update_marker(

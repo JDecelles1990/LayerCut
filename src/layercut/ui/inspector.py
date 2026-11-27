@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
 import traceback
 from collections.abc import Callable
@@ -30,19 +31,24 @@ from PySide6.QtWidgets import (
 )
 
 from layercut.ai import (
+    HandDetector,
+    HandLandmarkTrackerEngine,
     MatteCancelledError,
     MatteEngine,
     MatteProgress,
     ObjectTrackerEngine,
+    OnnxHandDetector,
     OpenCvTrackerEngine,
     RvmOnnxMatteEngine,
     TrackingCancelledError,
     TrackProgress,
     TrackSelection,
     append_ai_cutout_log,
+    ensure_hand_models,
     ensure_rvm_model,
     matte_cache_path,
     probe_ai_provider_label,
+    probe_hand_tracker_available,
     probe_tracker_available,
 )
 from layercut.core.editing import (
@@ -59,15 +65,26 @@ from layercut.core.models import (
     CalloutStyle,
     CanvasCallout,
     Clip,
+    ColorGrade,
+    CutoutMode,
+    HandAnchor,
+    HandSide,
     Project,
     Track,
     TrackKind,
+    TrackerMode,
     Transform,
+    VideoFx,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     resolve_callout_attachment,
+)
+from layercut.preview.beat_detector import (
+    BeatDetectCancelledError,
+    BeatDetectProgress,
+    detect_audio_beats,
 )
 from layercut.ui.theme import format_timecode
 
@@ -90,10 +107,10 @@ NEON_OUTLINE_PRESETS: tuple[tuple[str, str], ...] = (
 
 
 class CutoutWorker(QThread):
-    """Background worker ensuring RVM model weights and running AI matte inference."""
+    """Background worker ensuring RVM/Hand model weights and running AI matte inference."""
 
     progressChanged = Signal(str, object)
-    matteReady = Signal(str, str, str, str)
+    matteReady = Signal(str, str, str, str, str)
     matteCancelled = Signal(str)
     matteFailed = Signal(str, str)
 
@@ -105,6 +122,8 @@ class CutoutWorker(QThread):
         media_info: MediaInfo | None,
         cancel_event: threading.Event,
         engine_factory: Callable[[], MatteEngine] | None = None,
+        cutout_mode: CutoutMode = CutoutMode.BODY,
+        hand_detector_factory: Callable[[], HandDetector] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -114,53 +133,96 @@ class CutoutWorker(QThread):
         self._media_info = media_info
         self._cancel_event = cancel_event
         self._engine_factory = engine_factory
+        self._cutout_mode = CutoutMode(cutout_mode)
+        self._hand_detector_factory = hand_detector_factory
 
     def run(self) -> None:
         try:
+            provider_guess = probe_ai_provider_label()
+
+            def _on_dl(downloaded: int, total: int) -> None:
+                frac = (
+                    min(1.0, downloaded / float(total))
+                    if total > 0
+                    else 0.0
+                )
+                self.progressChanged.emit(
+                    self._clip_id,
+                    MatteProgress(
+                        stage="downloading",
+                        frame_index=downloaded,
+                        total_frames=total,
+                        fraction=frac,
+                        fps=0.0,
+                        eta_seconds=None,
+                        provider_label=provider_guess,
+                    ),
+                )
+
+            hand_det: HandDetector | None = None
+            if self._cutout_mode in (CutoutMode.BODY_PLUS_HANDS, CutoutMode.HANDS_ONLY):
+                if self._hand_detector_factory is not None:
+                    hand_det = self._hand_detector_factory()
+
             if self._engine_factory is not None:
                 engine = self._engine_factory()
+                gen_params = inspect.signature(engine.generate_matte).parameters
+                kwargs: dict[str, Any] = {
+                    "media_info": self._media_info,
+                    "on_progress": lambda p: self.progressChanged.emit(self._clip_id, p),
+                    "cancel_event": self._cancel_event,
+                }
+                if "cutout_mode" in gen_params:
+                    kwargs["cutout_mode"] = self._cutout_mode
+                if "hand_detector" in gen_params and hand_det is not None:
+                    kwargs["hand_detector"] = hand_det
+                out_path = engine.generate_matte(
+                    self._source_path,
+                    self._output_matte_path,
+                    **kwargs,
+                )
             else:
-                provider_guess = probe_ai_provider_label()
-
-                def _on_dl(downloaded: int, total: int) -> None:
-                    frac = (
-                        min(1.0, downloaded / float(total))
-                        if total > 0
-                        else 0.0
+                if (
+                    self._cutout_mode in (CutoutMode.BODY_PLUS_HANDS, CutoutMode.HANDS_ONLY)
+                    and hand_det is None
+                ):
+                    palm_path, handpose_path = ensure_hand_models(
+                        on_progress=_on_dl,
+                        cancel_event=self._cancel_event,
                     )
-                    self.progressChanged.emit(
-                        self._clip_id,
-                        MatteProgress(
-                            stage="downloading",
-                            frame_index=downloaded,
-                            total_frames=total,
-                            fraction=frac,
-                            fps=0.0,
-                            eta_seconds=None,
-                            provider_label=provider_guess,
-                        ),
+                    hand_det = OnnxHandDetector(
+                        palm_model_path=palm_path,
+                        handpose_model_path=handpose_path,
                     )
 
-                model_path = ensure_rvm_model(
-                    on_progress=_on_dl,
+                rvm_path: Path | None = None
+                if self._cutout_mode in (CutoutMode.BODY, CutoutMode.BODY_PLUS_HANDS):
+                    rvm_path = ensure_rvm_model(
+                        on_progress=_on_dl,
+                        cancel_event=self._cancel_event,
+                    )
+
+                engine = RvmOnnxMatteEngine(
+                    model_path=rvm_path,
+                    hand_detector=hand_det,
+                )
+                out_path = engine.generate_matte(
+                    self._source_path,
+                    self._output_matte_path,
+                    media_info=self._media_info,
+                    cutout_mode=self._cutout_mode,
+                    hand_detector=hand_det,
+                    on_progress=lambda p: self.progressChanged.emit(self._clip_id, p),
                     cancel_event=self._cancel_event,
                 )
-                engine = RvmOnnxMatteEngine(model_path=model_path)
-
-            out_path = engine.generate_matte(
-                self._source_path,
-                self._output_matte_path,
-                media_info=self._media_info,
-                on_progress=lambda p: self.progressChanged.emit(self._clip_id, p),
-                cancel_event=self._cancel_event,
-            )
         except MatteCancelledError:
             self.matteCancelled.emit(self._clip_id)
             return
         except Exception as exc:
             tb = traceback.format_exc()
             append_ai_cutout_log(
-                f"CutoutWorker failed (clip_id={self._clip_id}, source={self._source_path}):\n{tb}"
+                f"CutoutWorker failed (clip_id={self._clip_id}, source={self._source_path}, "
+                f"mode={self._cutout_mode.value}):\n{tb}"
             )
             self.matteFailed.emit(self._clip_id, str(exc))
             return
@@ -170,11 +232,12 @@ class CutoutWorker(QThread):
             self._source_path,
             str(out_path),
             engine.active_provider_label,
+            self._cutout_mode.value,
         )
 
 
 class TrackWorker(QThread):
-    """Background worker running OpenCV CSRT / Optical Flow tracking off the Qt UI thread."""
+    """Background worker running CSRT or 21-Keypoint Hand tracking off the Qt UI thread."""
 
     progressChanged = Signal(str, str, object)
     trackReady = Signal(str, str, list, float, bool)
@@ -193,6 +256,10 @@ class TrackWorker(QThread):
         track_scale: bool,
         cancel_event: threading.Event,
         engine_factory: Callable[[], ObjectTrackerEngine] | None = None,
+        tracker_mode: TrackerMode = TrackerMode.OBJECT_CSRT,
+        hand_side: HandSide = HandSide.AUTO,
+        hand_anchor: HandAnchor = HandAnchor.INDEX_TIP,
+        hand_detector_factory: Callable[[], HandDetector] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -206,14 +273,54 @@ class TrackWorker(QThread):
         self._track_scale = bool(track_scale)
         self._cancel_event = cancel_event
         self._engine_factory = engine_factory
+        self._tracker_mode = TrackerMode(tracker_mode)
+        self._hand_side = HandSide(hand_side)
+        self._hand_anchor = HandAnchor(hand_anchor)
+        self._hand_detector_factory = hand_detector_factory
 
     def run(self) -> None:
         try:
-            engine = (
-                self._engine_factory()
-                if self._engine_factory is not None
-                else OpenCvTrackerEngine()
-            )
+            if self._engine_factory is not None:
+                engine = self._engine_factory()
+            elif self._tracker_mode is TrackerMode.HAND_LANDMARK:
+                if self._hand_detector_factory is not None:
+                    detector = self._hand_detector_factory()
+                else:
+                    def _on_dl(downloaded: int, total: int) -> None:
+                        frac = (
+                            min(1.0, downloaded / float(total))
+                            if total > 0
+                            else 0.0
+                        )
+                        self.progressChanged.emit(
+                            self._target_kind,
+                            self._target_id,
+                            TrackProgress(
+                                stage="downloading",
+                                completed_steps=downloaded,
+                                total_steps=total,
+                                fraction=frac,
+                                fps=0.0,
+                                direction="downloading",
+                            ),
+                        )
+
+                    palm_path, handpose_path = ensure_hand_models(
+                        on_progress=_on_dl,
+                        cancel_event=self._cancel_event,
+                    )
+                    detector = OnnxHandDetector(
+                        palm_model_path=palm_path,
+                        handpose_model_path=handpose_path,
+                    )
+                engine = HandLandmarkTrackerEngine(
+                    hand_detector=detector,
+                    hand_side=self._hand_side,
+                    hand_anchor=self._hand_anchor,
+                )
+            else:
+                engine = OpenCvTrackerEngine()
+
             samples = engine.track_clip(
                 self._ref_clip,
                 self._selection,
@@ -225,10 +332,15 @@ class TrackWorker(QThread):
                 ),
                 cancel_event=self._cancel_event,
             )
-        except TrackingCancelledError:
+        except (TrackingCancelledError, MatteCancelledError):
             self.trackCancelled.emit(self._target_kind, self._target_id)
             return
         except Exception as exc:
+            tb = traceback.format_exc()
+            append_ai_cutout_log(
+                f"TrackWorker failed (target={self._target_kind}:{self._target_id}, "
+                f"mode={self._tracker_mode.value}):\n{tb}"
+            )
             self.trackFailed.emit(self._target_kind, self._target_id, str(exc))
             return
 
@@ -241,16 +353,76 @@ class TrackWorker(QThread):
         )
 
 
+class BeatDetectWorker(QThread):
+    """Background worker decoding audio via PyAV and running pure-NumPy beat detection."""
+
+    progressChanged = Signal(str, object)
+    beatsReady = Signal(str, list, float)
+    beatsCancelled = Signal(str)
+    beatsFailed = Signal(str, str)
+
+    def __init__(
+        self,
+        clip_id: str,
+        source_path: str,
+        source_in: float,
+        duration: float,
+        timeline_start: float,
+        bass_focus: bool,
+        sensitivity: float,
+        cancel_event: threading.Event,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._clip_id = clip_id
+        self._source_path = source_path
+        self._source_in = float(source_in)
+        self._duration = float(duration)
+        self._timeline_start = float(timeline_start)
+        self._bass_focus = bool(bass_focus)
+        self._sensitivity = float(sensitivity)
+        self._cancel_event = cancel_event
+
+    def run(self) -> None:
+        try:
+            res = detect_audio_beats(
+                self._source_path,
+                source_in=self._source_in,
+                duration=self._duration,
+                timeline_start=self._timeline_start,
+                bass_focus=self._bass_focus,
+                sensitivity=self._sensitivity,
+                on_progress=lambda p: self.progressChanged.emit(self._clip_id, p),
+                cancel_event=self._cancel_event,
+            )
+        except BeatDetectCancelledError:
+            self.beatsCancelled.emit(self._clip_id)
+            return
+        except Exception as exc:
+            self.beatsFailed.emit(self._clip_id, str(exc))
+            return
+
+        self.beatsReady.emit(
+            self._clip_id,
+            list(res.beat_times_sec),
+            float(res.estimated_bpm),
+        )
+
+
 class ClipInspectorWidget(QFrame):
     """Top-right Inspector editing selected Clip or CanvasCallout properties."""
 
     clipEdited = Signal(dict, str, str)
-    cutoutGenerated = Signal(str, str, str, str)
+    cutoutGenerated = Signal(str, str, str, str, str)
     calloutEdited = Signal(dict, str, str)
     calloutDeleteRequested = Signal(str)
     trackPickToggled = Signal(bool)
+    autoTrackHandRequested = Signal()
     trackCompleted = Signal(str, str, list, float, bool)
     clearTrackPinsRequested = Signal(str, str)
+    beatsDetected = Signal(str, list, float)
+    clearBeatsRequested = Signal()
+    beatBusyChanged = Signal(bool)
     playheadJumpRequested = Signal(float)
     statusMessage = Signal(str)
 
@@ -266,6 +438,7 @@ class ClipInspectorWidget(QFrame):
         self._media_info: MediaInfo | None = None
         self._playhead_sec: float = 0.0
         self._matte_engine_factory: Callable[[], MatteEngine] | None = None
+        self._hand_detector_factory: Callable[[], HandDetector] | None = None
         self._cutout_worker: CutoutWorker | None = None
         self._cutout_cancel_event = threading.Event()
         self._active_worker_clip_id: str | None = None
@@ -274,6 +447,12 @@ class ClipInspectorWidget(QFrame):
         self._tracker_engine_factory: Callable[[], ObjectTrackerEngine] | None = None
         self._track_worker: TrackWorker | None = None
         self._track_cancel_event = threading.Event()
+        self._track_error_target_id: str | None = None
+        self._track_error_text: str = ""
+        self._beat_worker: BeatDetectWorker | None = None
+        self._beat_cancel_event = threading.Event()
+        self._beat_error_text: str = ""
+        self._last_bpm: float | None = None
         self._retired_workers: list[QThread] = []
 
         layout = QVBoxLayout(self)
@@ -447,6 +626,160 @@ class ClipInspectorWidget(QFrame):
         self._reset_transform_btn = self._reset_fit_btn
         body.addLayout(fit_row)
 
+        # Color Grading card inside QScrollArea
+        self._color_card = QFrame()
+        self._color_card.setObjectName("colorCard")
+        color_layout = QVBoxLayout(self._color_card)
+        color_layout.setContentsMargins(8, 8, 8, 8)
+        color_layout.setSpacing(6)
+
+        color_header = QHBoxLayout()
+        color_title = QLabel("Color Grading")
+        color_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        color_header.addWidget(color_title)
+        color_header.addStretch(1)
+        self._reset_color_btn = QPushButton("Reset Color")
+        self._reset_color_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._reset_color_btn.clicked.connect(self._on_reset_color)
+        color_header.addWidget(self._reset_color_btn)
+        color_layout.addLayout(color_header)
+
+        color_form = QFormLayout()
+        color_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        color_form.setSpacing(6)
+
+        exp_row = QHBoxLayout()
+        self._exposure_slider = QSlider(Qt.Orientation.Horizontal)
+        self._exposure_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._exposure_slider.setRange(-100, 100)
+        self._exposure_spin = QDoubleSpinBox()
+        self._exposure_spin.setRange(-100.0, 100.0)
+        self._exposure_spin.setDecimals(0)
+        self._exposure_spin.setSingleStep(5.0)
+        self._exposure_slider.valueChanged.connect(self._on_exposure_slider)
+        self._exposure_spin.valueChanged.connect(self._on_exposure_spin)
+        exp_row.addWidget(self._exposure_slider, 1)
+        exp_row.addWidget(self._exposure_spin)
+        color_form.addRow("Exposure", exp_row)
+
+        con_row = QHBoxLayout()
+        self._contrast_slider = QSlider(Qt.Orientation.Horizontal)
+        self._contrast_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._contrast_slider.setRange(0, 200)
+        self._contrast_spin = QDoubleSpinBox()
+        self._contrast_spin.setRange(0.0, 200.0)
+        self._contrast_spin.setDecimals(0)
+        self._contrast_spin.setSuffix("%")
+        self._contrast_spin.setSingleStep(5.0)
+        self._contrast_slider.valueChanged.connect(self._on_contrast_slider)
+        self._contrast_spin.valueChanged.connect(self._on_contrast_spin)
+        con_row.addWidget(self._contrast_slider, 1)
+        con_row.addWidget(self._contrast_spin)
+        color_form.addRow("Contrast", con_row)
+
+        sat_row = QHBoxLayout()
+        self._saturation_slider = QSlider(Qt.Orientation.Horizontal)
+        self._saturation_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._saturation_slider.setRange(0, 200)
+        self._saturation_spin = QDoubleSpinBox()
+        self._saturation_spin.setRange(0.0, 200.0)
+        self._saturation_spin.setDecimals(0)
+        self._saturation_spin.setSuffix("%")
+        self._saturation_spin.setSingleStep(5.0)
+        self._saturation_slider.valueChanged.connect(self._on_saturation_slider)
+        self._saturation_spin.valueChanged.connect(self._on_saturation_spin)
+        sat_row.addWidget(self._saturation_slider, 1)
+        sat_row.addWidget(self._saturation_spin)
+        color_form.addRow("Saturation", sat_row)
+
+        vig_row = QHBoxLayout()
+        self._vignette_slider = QSlider(Qt.Orientation.Horizontal)
+        self._vignette_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._vignette_slider.setRange(0, 100)
+        self._vignette_spin = QDoubleSpinBox()
+        self._vignette_spin.setRange(0.0, 100.0)
+        self._vignette_spin.setDecimals(0)
+        self._vignette_spin.setSuffix("%")
+        self._vignette_spin.setSingleStep(5.0)
+        self._vignette_slider.valueChanged.connect(self._on_vignette_slider)
+        self._vignette_spin.valueChanged.connect(self._on_vignette_spin)
+        vig_row.addWidget(self._vignette_slider, 1)
+        vig_row.addWidget(self._vignette_spin)
+        color_form.addRow("Vignette", vig_row)
+
+        color_layout.addLayout(color_form)
+        body.addWidget(self._color_card)
+
+        # CapCut FX card inside QScrollArea
+        self._fx_card = QFrame()
+        self._fx_card.setObjectName("fxCard")
+        fx_layout = QVBoxLayout(self._fx_card)
+        fx_layout.setContentsMargins(8, 8, 8, 8)
+        fx_layout.setSpacing(6)
+
+        fx_header = QHBoxLayout()
+        fx_title = QLabel("CapCut FX")
+        fx_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        fx_header.addWidget(fx_title)
+        fx_header.addStretch(1)
+        self._reset_fx_btn = QPushButton("Reset FX")
+        self._reset_fx_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._reset_fx_btn.clicked.connect(self._on_reset_fx)
+        fx_header.addWidget(self._reset_fx_btn)
+        fx_layout.addLayout(fx_header)
+
+        fx_form = QFormLayout()
+        fx_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        fx_form.setSpacing(6)
+
+        rgb_row = QHBoxLayout()
+        self._rgb_split_slider = QSlider(Qt.Orientation.Horizontal)
+        self._rgb_split_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._rgb_split_slider.setRange(0, 100)
+        self._rgb_split_spin = QDoubleSpinBox()
+        self._rgb_split_spin.setRange(0.0, 100.0)
+        self._rgb_split_spin.setDecimals(0)
+        self._rgb_split_spin.setSuffix("%")
+        self._rgb_split_spin.setSingleStep(5.0)
+        self._rgb_split_slider.valueChanged.connect(self._on_rgb_split_slider)
+        self._rgb_split_spin.valueChanged.connect(self._on_rgb_split_spin)
+        rgb_row.addWidget(self._rgb_split_slider, 1)
+        rgb_row.addWidget(self._rgb_split_spin)
+        fx_form.addRow("RGB Split", rgb_row)
+
+        glitch_row = QHBoxLayout()
+        self._glitch_slider = QSlider(Qt.Orientation.Horizontal)
+        self._glitch_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._glitch_slider.setRange(0, 100)
+        self._glitch_spin = QDoubleSpinBox()
+        self._glitch_spin.setRange(0.0, 100.0)
+        self._glitch_spin.setDecimals(0)
+        self._glitch_spin.setSuffix("%")
+        self._glitch_spin.setSingleStep(5.0)
+        self._glitch_slider.valueChanged.connect(self._on_glitch_slider)
+        self._glitch_spin.valueChanged.connect(self._on_glitch_spin)
+        glitch_row.addWidget(self._glitch_slider, 1)
+        glitch_row.addWidget(self._glitch_spin)
+        fx_form.addRow("Glitch", glitch_row)
+
+        zoom_row = QHBoxLayout()
+        self._zoom_blur_slider = QSlider(Qt.Orientation.Horizontal)
+        self._zoom_blur_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._zoom_blur_slider.setRange(0, 100)
+        self._zoom_blur_spin = QDoubleSpinBox()
+        self._zoom_blur_spin.setRange(0.0, 100.0)
+        self._zoom_blur_spin.setDecimals(0)
+        self._zoom_blur_spin.setSuffix("%")
+        self._zoom_blur_spin.setSingleStep(5.0)
+        self._zoom_blur_slider.valueChanged.connect(self._on_zoom_blur_slider)
+        self._zoom_blur_spin.valueChanged.connect(self._on_zoom_blur_spin)
+        zoom_row.addWidget(self._zoom_blur_slider, 1)
+        zoom_row.addWidget(self._zoom_blur_spin)
+        fx_form.addRow("Zoom Blur", zoom_row)
+
+        fx_layout.addLayout(fx_form)
+        body.addWidget(self._fx_card)
+
         # AI Effects: Auto-Cutout & Neon Body Outline card inside QScrollArea
         self._ai_card = QFrame()
         self._ai_card.setObjectName("aiCard")
@@ -463,6 +796,18 @@ class ClipInspectorWidget(QFrame):
         self._ai_provider_badge.setObjectName("aiProviderBadge")
         ai_header.addWidget(self._ai_provider_badge)
         ai_layout.addLayout(ai_header)
+
+        ai_mode_form = QFormLayout()
+        ai_mode_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        ai_mode_form.setSpacing(6)
+        self._cutout_mode_combo = QComboBox()
+        self._cutout_mode_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._cutout_mode_combo.addItem("Body (RVM)", CutoutMode.BODY.value)
+        self._cutout_mode_combo.addItem("Body + Hands", CutoutMode.BODY_PLUS_HANDS.value)
+        self._cutout_mode_combo.addItem("Hands Only", CutoutMode.HANDS_ONLY.value)
+        self._cutout_mode_combo.currentIndexChanged.connect(self._on_cutout_mode_changed)
+        ai_mode_form.addRow("Cutout Mode", self._cutout_mode_combo)
+        ai_layout.addLayout(ai_mode_form)
 
         ai_action_row = QHBoxLayout()
         ai_action_row.setSpacing(6)
@@ -636,6 +981,95 @@ class ClipInspectorWidget(QFrame):
         audio_form.addRow("Audio", self._mute_check)
         body.addLayout(audio_form)
 
+        # Audio Beat-Sync Markers card inside QScrollArea
+        self._beat_card = QFrame()
+        self._beat_card.setObjectName("beatCard")
+        beat_layout = QVBoxLayout(self._beat_card)
+        beat_layout.setContentsMargins(8, 8, 8, 8)
+        beat_layout.setSpacing(6)
+
+        beat_header = QHBoxLayout()
+        beat_title = QLabel("Audio Beat-Sync Markers")
+        beat_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        beat_header.addWidget(beat_title)
+        beat_header.addStretch(1)
+        self._beat_badge = QLabel("0 Beats")
+        self._beat_badge.setObjectName("beatBadgeLabel")
+        beat_header.addWidget(self._beat_badge)
+        beat_layout.addLayout(beat_header)
+
+        beat_form = QFormLayout()
+        beat_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        beat_form.setSpacing(6)
+
+        sens_row = QHBoxLayout()
+        self._beat_sens_slider = QSlider(Qt.Orientation.Horizontal)
+        self._beat_sens_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beat_sens_slider.setRange(0, 100)
+        self._beat_sens_slider.setValue(50)
+        self._beat_sens_spin = QSpinBox()
+        self._beat_sens_spin.setRange(0, 100)
+        self._beat_sens_spin.setSuffix("%")
+        self._beat_sens_spin.setValue(50)
+        self._beat_sens_slider.valueChanged.connect(self._on_beat_sens_slider)
+        self._beat_sens_spin.valueChanged.connect(self._on_beat_sens_spin)
+        sens_row.addWidget(self._beat_sens_slider, 1)
+        sens_row.addWidget(self._beat_sens_spin)
+        beat_form.addRow("Sensitivity", sens_row)
+        beat_layout.addLayout(beat_form)
+
+        self._beat_bass_check = QCheckBox("Bass Focus (40–200 Hz)")
+        self._beat_bass_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beat_bass_check.setChecked(True)
+        beat_layout.addWidget(self._beat_bass_check)
+
+        beat_btn_row = QHBoxLayout()
+        beat_btn_row.setSpacing(6)
+        self._beat_detect_btn = QPushButton("🎵 Detect Beats")
+        self._beat_detect_btn.setObjectName("beatActionButton")
+        self._beat_detect_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beat_detect_btn.clicked.connect(self._on_detect_beats_clicked)
+        beat_btn_row.addWidget(self._beat_detect_btn, 1)
+
+        self._beat_clear_btn = QPushButton("Clear Beats")
+        self._beat_clear_btn.setObjectName("dangerSubtleButton")
+        self._beat_clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beat_clear_btn.clicked.connect(self._on_clear_beats_clicked)
+        beat_btn_row.addWidget(self._beat_clear_btn)
+        beat_layout.addLayout(beat_btn_row)
+
+        self._beat_progress_box = QWidget(self._beat_card)
+        bp_layout = QVBoxLayout(self._beat_progress_box)
+        bp_layout.setContentsMargins(0, 0, 0, 0)
+        bp_layout.setSpacing(4)
+        bp_top = QHBoxLayout()
+        bp_top.setSpacing(6)
+        self._beat_progress_bar = QProgressBar()
+        self._beat_progress_bar.setRange(0, 100)
+        self._beat_progress_bar.setValue(0)
+        bp_top.addWidget(self._beat_progress_bar, 1)
+        self._beat_cancel_btn = QPushButton("Cancel")
+        self._beat_cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._beat_cancel_btn.clicked.connect(self._on_cancel_beat_detect_clicked)
+        bp_top.addWidget(self._beat_cancel_btn)
+        bp_layout.addLayout(bp_top)
+        self._beat_progress_label = QLabel("")
+        self._beat_progress_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        bp_layout.addWidget(self._beat_progress_label)
+        self._beat_progress_box.setVisible(False)
+        beat_layout.addWidget(self._beat_progress_box)
+
+        self._beat_error_label = QLabel("")
+        self._beat_error_label.setWordWrap(True)
+        self._beat_error_label.setStyleSheet(
+            "color: #fca5a5; background-color: #450a0a; border: 1px solid #dc2626; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
+        self._beat_error_label.setVisible(False)
+        beat_layout.addWidget(self._beat_error_label)
+
+        body.addWidget(self._beat_card)
+
         # Callout Inspector section (toggled inside the same QScrollArea)
         self._callout_container = QWidget(content)
         cbody = QVBoxLayout(self._callout_container)
@@ -769,6 +1203,45 @@ class ClipInspectorWidget(QFrame):
         track_header.addWidget(self._track_badge)
         track_layout.addLayout(track_header)
 
+        tracker_mode_form = QFormLayout()
+        tracker_mode_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        tracker_mode_form.setSpacing(6)
+        self._tracker_kind_combo = QComboBox()
+        self._tracker_kind_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._tracker_kind_combo.addItem("Object / Face Box (CSRT)", TrackerMode.OBJECT_CSRT.value)
+        self._tracker_kind_combo.addItem("Hand Landmark (AI)", TrackerMode.HAND_LANDMARK.value)
+        self._tracker_kind_combo.currentIndexChanged.connect(self._on_tracker_kind_changed)
+        tracker_mode_form.addRow("Tracker Mode", self._tracker_kind_combo)
+        track_layout.addLayout(tracker_mode_form)
+
+        self._hand_track_opts_widget = QWidget(self._track_card)
+        hand_opts_row = QHBoxLayout(self._hand_track_opts_widget)
+        hand_opts_row.setContentsMargins(0, 0, 0, 0)
+        hand_opts_row.setSpacing(6)
+        hand_side_lbl = QLabel("Hand")
+        hand_side_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        hand_opts_row.addWidget(hand_side_lbl)
+        self._hand_side_combo = QComboBox()
+        self._hand_side_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hand_side_combo.addItem("Auto", HandSide.AUTO.value)
+        self._hand_side_combo.addItem("Left", HandSide.LEFT.value)
+        self._hand_side_combo.addItem("Right", HandSide.RIGHT.value)
+        hand_opts_row.addWidget(self._hand_side_combo)
+
+        hand_anchor_lbl = QLabel("Anchor")
+        hand_anchor_lbl.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        hand_opts_row.addWidget(hand_anchor_lbl)
+        self._hand_anchor_combo = QComboBox()
+        self._hand_anchor_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hand_anchor_combo.addItem("Palm Center", HandAnchor.PALM_CENTER.value)
+        self._hand_anchor_combo.addItem("Index Fingertip", HandAnchor.INDEX_TIP.value)
+        self._hand_anchor_combo.addItem("Pinch Point", HandAnchor.PINCH_POINT.value)
+        self._hand_anchor_combo.addItem("Wrist", HandAnchor.WRIST.value)
+        self._hand_anchor_combo.setCurrentIndex(1)
+        hand_opts_row.addWidget(self._hand_anchor_combo, 1)
+        self._hand_track_opts_widget.setVisible(False)
+        track_layout.addWidget(self._hand_track_opts_widget)
+
         track_btn_row = QHBoxLayout()
         track_btn_row.setSpacing(6)
         self._track_pick_btn = QPushButton("🎯 Track Object on Video")
@@ -776,7 +1249,18 @@ class ClipInspectorWidget(QFrame):
         self._track_pick_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._track_pick_btn.setCheckable(True)
         self._track_pick_btn.toggled.connect(self._on_track_pick_btn_toggled)
+        self._track_pick_btn.clicked.connect(self._on_track_pick_btn_clicked)
         track_btn_row.addWidget(self._track_pick_btn, 1)
+
+        self._hand_pick_btn = QPushButton("🎯")
+        self._hand_pick_btn.setObjectName("trackActionButton")
+        self._hand_pick_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._hand_pick_btn.setFixedWidth(34)
+        self._hand_pick_btn.setCheckable(True)
+        self._hand_pick_btn.setToolTip("Click a specific hand on the preview video to track")
+        self._hand_pick_btn.toggled.connect(self._on_hand_pick_btn_toggled)
+        self._hand_pick_btn.setVisible(False)
+        track_btn_row.addWidget(self._hand_pick_btn)
 
         self._track_clear_btn = QPushButton("Clear Track Pins")
         self._track_clear_btn.setObjectName("dangerSubtleButton")
@@ -820,6 +1304,15 @@ class ClipInspectorWidget(QFrame):
         tp_layout.addWidget(self._track_progress_label)
         self._track_progress_box.setVisible(False)
         track_layout.addWidget(self._track_progress_box)
+
+        self._track_error_label = QLabel("")
+        self._track_error_label.setWordWrap(True)
+        self._track_error_label.setStyleSheet(
+            "color: #fca5a5; background-color: #450a0a; border: 1px solid #dc2626; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
+        self._track_error_label.setVisible(False)
+        track_layout.addWidget(self._track_error_label)
 
         self._track_card.setVisible(False)
         outer_body.addWidget(self._track_card)
@@ -1032,7 +1525,9 @@ class ClipInspectorWidget(QFrame):
         self._volume_slider.setEnabled(bool(has_audio_controls))
         self._volume_spin.setEnabled(bool(has_audio_controls))
         self._mute_check.setEnabled(bool(has_clip))
+        self._sync_color_and_fx_controls(is_video=bool(is_video))
         self._sync_ai_controls(is_video=bool(is_video))
+        self._sync_beat_controls(has_audio_clip=bool(has_audio_controls))
 
         if not has_clip or clip is None or track is None:
             self._track_badge.setText("No Selection")
@@ -1082,7 +1577,9 @@ class ClipInspectorWidget(QFrame):
         self._mute_check.setChecked(clip.muted)
         _ = blockers
         self._refresh_motion_pins_ui()
+        self._sync_color_and_fx_controls(is_video=bool(is_video))
         self._sync_ai_controls(is_video=bool(is_video))
+        self._sync_beat_controls(has_audio_clip=bool(has_audio_controls))
         self._sync_track_controls()
 
     def set_matte_engine_factory(
@@ -1091,6 +1588,14 @@ class ClipInspectorWidget(QFrame):
     ) -> None:
         """Inject a custom/mock MatteEngine factory (used in automated UI tests)."""
         self._matte_engine_factory = factory
+
+    def set_hand_detector_factory(
+        self,
+        factory: Callable[[], HandDetector] | None,
+    ) -> None:
+        """Inject a custom/mock HandDetector factory (used in automated UI tests)."""
+        self._hand_detector_factory = factory
+        self._sync_track_controls()
 
     def set_tracker_engine_factory(
         self,
@@ -1101,10 +1606,46 @@ class ClipInspectorWidget(QFrame):
         self._sync_track_controls()
 
     def set_track_pick_checked(self, checked: bool) -> None:
-        """Sync Track Object toggle button without re-emitting trackPickToggled."""
-        blocker = QSignalBlocker(self._track_pick_btn)
-        self._track_pick_btn.setChecked(bool(checked))
-        _ = blocker
+        """Sync Track Object / Pick Hand toggle buttons without re-emitting trackPickToggled."""
+        flag = bool(checked)
+        if self.current_tracker_mode is TrackerMode.HAND_LANDMARK:
+            blocker = QSignalBlocker(self._hand_pick_btn)
+            self._hand_pick_btn.setChecked(flag)
+            _ = blocker
+        else:
+            blocker = QSignalBlocker(self._track_pick_btn)
+            self._track_pick_btn.setChecked(flag)
+            _ = blocker
+
+    def show_track_error(self, target_id: str | None, message: str) -> None:
+        """Display an inline tracking error banner for target_id."""
+        self._track_error_target_id = target_id
+        self._track_error_text = str(message)
+        self._sync_track_controls()
+
+    @property
+    def current_tracker_mode(self) -> TrackerMode:
+        raw = self._tracker_kind_combo.currentData()
+        try:
+            return TrackerMode(str(raw))
+        except ValueError:
+            return TrackerMode.OBJECT_CSRT
+
+    @property
+    def current_hand_side(self) -> HandSide:
+        raw = self._hand_side_combo.currentData()
+        try:
+            return HandSide(str(raw))
+        except ValueError:
+            return HandSide.AUTO
+
+    @property
+    def current_hand_anchor(self) -> HandAnchor:
+        raw = self._hand_anchor_combo.currentData()
+        try:
+            return HandAnchor(str(raw))
+        except ValueError:
+            return HandAnchor.INDEX_TIP
 
     @property
     def is_track_scale_enabled(self) -> bool:
@@ -1123,25 +1664,69 @@ class ClipInspectorWidget(QFrame):
 
     def _sync_track_controls(self) -> None:
         worker_running = self._track_worker is not None and self._track_worker.isRunning()
-        tracker_ok = probe_tracker_available() or (self._tracker_engine_factory is not None)
+        tracker_mode = self.current_tracker_mode
+        is_hand_mode = tracker_mode is TrackerMode.HAND_LANDMARK
+        if is_hand_mode:
+            tracker_ok = (
+                probe_hand_tracker_available()
+                or (self._hand_detector_factory is not None)
+                or (self._tracker_engine_factory is not None)
+            )
+        else:
+            tracker_ok = probe_tracker_available() or (self._tracker_engine_factory is not None)
 
+        self._hand_track_opts_widget.setVisible(is_hand_mode)
+        self._hand_pick_btn.setVisible(is_hand_mode)
+        self._tracker_kind_combo.setEnabled(not worker_running)
+        self._hand_side_combo.setEnabled(not worker_running)
+        self._hand_anchor_combo.setEnabled(not worker_running)
+
+        if self._track_pick_btn.isCheckable() != (not is_hand_mode):
+            if self._track_pick_btn.isChecked():
+                blocker = QSignalBlocker(self._track_pick_btn)
+                self._track_pick_btn.setChecked(False)
+                _ = blocker
+            self._track_pick_btn.setCheckable(not is_hand_mode)
+
+        current_target_id: str | None = None
         if self._callout is not None and self._project is not None:
+            current_target_id = self._callout.id
             self._track_card.setVisible(True)
             k_count = len(self._callout.keyframes)
             self._track_badge.setText(
                 "Tracking..."
                 if worker_running
-                else (f"{k_count} Pins" if k_count else ("Ready" if tracker_ok else "No OpenCV"))
+                else (
+                    f"{k_count} Pins"
+                    if k_count
+                    else ("Ready" if tracker_ok else ("No AI" if is_hand_mode else "No OpenCV"))
+                )
             )
             self._track_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
-            self._track_pick_btn.setToolTip(
-                "Click or drag a box around a moving subject on the preview video"
-                if tracker_ok
-                else "Install opencv-contrib-python-headless (uv sync --extra track)"
-            )
+            self._hand_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
+            if is_hand_mode:
+                self._track_pick_btn.setText("✋ Track Hand on Video")
+                self._track_pick_btn.setToolTip(
+                    "Automatically track the chosen hand anchor on the underlying video clip"
+                    if tracker_ok
+                    else "Install onnxruntime-directml and opencv-contrib-python-headless"
+                )
+            else:
+                self._track_pick_btn.setText("🎯 Track Object on Video")
+                self._track_pick_btn.setToolTip(
+                    "Click or drag a box around a moving subject on the preview video"
+                    if tracker_ok
+                    else "Install opencv-contrib-python-headless (uv sync --extra track)"
+                )
             self._track_clear_btn.setEnabled(bool(k_count > 0 and not worker_running))
             self._track_scale_check.setEnabled(not worker_running)
             self._track_mode_combo.setEnabled(not worker_running)
+            show_err = bool(
+                self._track_error_text
+                and (self._track_error_target_id is None or self._track_error_target_id == current_target_id)
+            )
+            self._track_error_label.setText(self._track_error_text if show_err else "")
+            self._track_error_label.setVisible(show_err)
             return
 
         is_video = bool(
@@ -1152,8 +1737,10 @@ class ClipInspectorWidget(QFrame):
         )
         if not is_video or self._clip is None:
             self._track_card.setVisible(False)
+            self._track_error_label.setVisible(False)
             return
 
+        current_target_id = self._clip.id
         self._track_card.setVisible(True)
         k_count = len(self._clip.keyframes)
         is_base_v1 = self._is_bottommost_video_track()
@@ -1164,27 +1751,71 @@ class ClipInspectorWidget(QFrame):
         elif k_count > 0:
             self._track_badge.setText(f"{k_count} Pins")
         else:
-            self._track_badge.setText("Ready" if tracker_ok else "No OpenCV")
+            self._track_badge.setText("Ready" if tracker_ok else ("No AI" if is_hand_mode else "No OpenCV"))
 
-        # Safeguard #3: Disable Track Object on V1 with clear tooltip pointing to V2-V4 or Callouts.
+        # Safeguard #3: Disable Track on V1 with clear tooltip pointing to V2-V4 or Callouts.
         if is_base_v1:
             self._track_pick_btn.setEnabled(False)
+            self._hand_pick_btn.setEnabled(False)
+            self._track_pick_btn.setText(
+                "✋ Track Hand on Video" if is_hand_mode else "🎯 Track Object on Video"
+            )
             self._track_pick_btn.setToolTip(
                 "Select an overlay clip (V2–V4) or Callout Pin to track onto a background video layer"
             )
         else:
             self._track_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
-            self._track_pick_btn.setToolTip(
-                "Click or drag a box around a moving subject on the preview video"
-                if tracker_ok
-                else "Install opencv-contrib-python-headless (uv sync --extra track)"
-            )
+            self._hand_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
+            if is_hand_mode:
+                self._track_pick_btn.setText("✋ Track Hand on Video")
+                self._track_pick_btn.setToolTip(
+                    "Automatically track the chosen hand anchor on the underlying video clip"
+                    if tracker_ok
+                    else "Install onnxruntime-directml and opencv-contrib-python-headless"
+                )
+            else:
+                self._track_pick_btn.setText("🎯 Track Object on Video")
+                self._track_pick_btn.setToolTip(
+                    "Click or drag a box around a moving subject on the preview video"
+                    if tracker_ok
+                    else "Install opencv-contrib-python-headless (uv sync --extra track)"
+                )
         self._track_clear_btn.setEnabled(bool(k_count > 0 and not worker_running))
         self._track_scale_check.setEnabled(not worker_running)
         self._track_mode_combo.setEnabled(not worker_running)
+        show_err = bool(
+            self._track_error_text
+            and (self._track_error_target_id is None or self._track_error_target_id == current_target_id)
+        )
+        self._track_error_label.setText(self._track_error_text if show_err else "")
+        self._track_error_label.setVisible(show_err)
+
+    def _on_tracker_kind_changed(self, _index: int) -> None:
+        if self._hand_pick_btn.isChecked():
+            blocker = QSignalBlocker(self._hand_pick_btn)
+            self._hand_pick_btn.setChecked(False)
+            _ = blocker
+            self.trackPickToggled.emit(False)
+        if self._track_pick_btn.isChecked():
+            blocker = QSignalBlocker(self._track_pick_btn)
+            self._track_pick_btn.setChecked(False)
+            _ = blocker
+            self.trackPickToggled.emit(False)
+        self._track_error_text = ""
+        self._track_error_target_id = None
+        self._sync_track_controls()
 
     def _on_track_pick_btn_toggled(self, checked: bool) -> None:
-        self.trackPickToggled.emit(bool(checked))
+        if self.current_tracker_mode is TrackerMode.OBJECT_CSRT:
+            self.trackPickToggled.emit(bool(checked))
+
+    def _on_track_pick_btn_clicked(self) -> None:
+        if self.current_tracker_mode is TrackerMode.HAND_LANDMARK:
+            self.autoTrackHandRequested.emit()
+
+    def _on_hand_pick_btn_toggled(self, checked: bool) -> None:
+        if self.current_tracker_mode is TrackerMode.HAND_LANDMARK:
+            self.trackPickToggled.emit(bool(checked))
 
     def _on_clear_track_pins_clicked(self) -> None:
         if self._callout is not None:
@@ -1202,13 +1833,21 @@ class ClipInspectorWidget(QFrame):
         canvas_size: tuple[int, int],
         media_info: MediaInfo | None = None,
     ) -> bool:
-        """Start off-thread OpenCV tracking on ref_clip for target_kind/target_id."""
+        """Start off-thread CSRT or 21-Keypoint Hand tracking on ref_clip."""
         if self._track_worker is not None and self._track_worker.isRunning():
             return False
 
+        self._track_error_target_id = None
+        self._track_error_text = ""
+        self._track_error_label.setVisible(False)
         self._track_cancel_event.clear()
         self._track_progress_bar.setValue(0)
-        self._track_progress_label.setText("Initializing motion tracker...")
+        mode = self.current_tracker_mode
+        self._track_progress_label.setText(
+            "Initializing 21-keypoint hand tracker..."
+            if mode is TrackerMode.HAND_LANDMARK
+            else "Initializing motion tracker..."
+        )
         self._track_progress_box.setVisible(True)
         self._track_cancel_btn.setEnabled(True)
 
@@ -1223,6 +1862,10 @@ class ClipInspectorWidget(QFrame):
             track_scale=self.is_track_scale_enabled,
             cancel_event=self._track_cancel_event,
             engine_factory=self._tracker_engine_factory,
+            tracker_mode=mode,
+            hand_side=self.current_hand_side,
+            hand_anchor=self.current_hand_anchor,
+            hand_detector_factory=self._hand_detector_factory,
             parent=self,
         )
         worker.progressChanged.connect(self._on_track_progress)
@@ -1250,6 +1893,16 @@ class ClipInspectorWidget(QFrame):
             return
         pct = min(100, max(0, int(round(progress.fraction * 100.0))))
         self._track_progress_bar.setValue(pct)
+        if progress.stage == "downloading":
+            mb_done = progress.completed_steps / (1024.0 * 1024.0)
+            mb_tot = progress.total_steps / (1024.0 * 1024.0) if progress.total_steps > 0 else 0.0
+            msg = (
+                f"Downloading Hand AI models: {mb_done:.1f} / {mb_tot:.1f} MB"
+                if mb_tot > 0
+                else f"Downloading Hand AI models: {mb_done:.1f} MB"
+            )
+            self._track_progress_label.setText(msg)
+            return
         dir_lbl = "Reverse" if progress.direction == "backward" else "Forward"
         self._track_progress_label.setText(
             f"{dir_lbl}: {progress.completed_steps}/{progress.total_steps} ({progress.fps:.1f} fps)"
@@ -1285,6 +1938,14 @@ class ClipInspectorWidget(QFrame):
         anchor_time: float,
         track_scale: bool,
     ) -> None:
+        if not samples:
+            self._track_error_target_id = target_id
+            self._track_error_text = "No matching hand detected in reference video clip."
+            self._finish_track_worker_ui()
+            self.statusMessage.emit(self._track_error_text)
+            return
+        self._track_error_target_id = None
+        self._track_error_text = ""
         self._finish_track_worker_ui()
         self.trackCompleted.emit(target_kind, target_id, samples, anchor_time, track_scale)
 
@@ -1292,7 +1953,9 @@ class ClipInspectorWidget(QFrame):
         self._finish_track_worker_ui()
         self.statusMessage.emit("Object tracking cancelled")
 
-    def _on_track_failed(self, _target_kind: str, _target_id: str, detail: str) -> None:
+    def _on_track_failed(self, _target_kind: str, target_id: str, detail: str) -> None:
+        self._track_error_target_id = target_id
+        self._track_error_text = f"Tracking failed: {detail} (details in ai_cutout.log)"
         self._finish_track_worker_ui()
         self.statusMessage.emit(f"Object tracking failed: {detail}")
 
@@ -1309,10 +1972,410 @@ class ClipInspectorWidget(QFrame):
             self._track_worker.wait(5000)
         self._track_worker = None
 
+        if self._beat_worker is not None and self._beat_worker.isRunning():
+            self._beat_cancel_event.set()
+            self._beat_worker.wait(5000)
+        self._beat_worker = None
+
         for worker in list(self._retired_workers):
             if worker.isRunning():
                 worker.wait(5000)
         self._retired_workers.clear()
+
+    @property
+    def is_beat_detect_running(self) -> bool:
+        return self._beat_worker is not None and self._beat_worker.isRunning()
+
+    def _sync_color_and_fx_controls(self, *, is_video: bool) -> None:
+        clip = self._clip if is_video else None
+        cg = clip.color_grade if clip is not None else ColorGrade()
+        fx = clip.video_fx if clip is not None else VideoFx()
+
+        for w in (
+            self._exposure_slider,
+            self._exposure_spin,
+            self._contrast_slider,
+            self._contrast_spin,
+            self._saturation_slider,
+            self._saturation_spin,
+            self._vignette_slider,
+            self._vignette_spin,
+            self._rgb_split_slider,
+            self._rgb_split_spin,
+            self._glitch_slider,
+            self._glitch_spin,
+            self._zoom_blur_slider,
+            self._zoom_blur_spin,
+        ):
+            w.setEnabled(bool(is_video))
+        self._reset_color_btn.setEnabled(bool(is_video and not cg.is_identity))
+        self._reset_fx_btn.setEnabled(bool(is_video and not fx.is_identity))
+
+        blockers = [
+            QSignalBlocker(self._exposure_slider),
+            QSignalBlocker(self._exposure_spin),
+            QSignalBlocker(self._contrast_slider),
+            QSignalBlocker(self._contrast_spin),
+            QSignalBlocker(self._saturation_slider),
+            QSignalBlocker(self._saturation_spin),
+            QSignalBlocker(self._vignette_slider),
+            QSignalBlocker(self._vignette_spin),
+            QSignalBlocker(self._rgb_split_slider),
+            QSignalBlocker(self._rgb_split_spin),
+            QSignalBlocker(self._glitch_slider),
+            QSignalBlocker(self._glitch_spin),
+            QSignalBlocker(self._zoom_blur_slider),
+            QSignalBlocker(self._zoom_blur_spin),
+        ]
+        exp_val = cg.exposure * 100.0
+        self._exposure_slider.setValue(int(round(exp_val)))
+        self._exposure_spin.setValue(exp_val)
+
+        con_val = cg.contrast * 100.0
+        self._contrast_slider.setValue(int(round(con_val)))
+        self._contrast_spin.setValue(con_val)
+
+        sat_val = cg.saturation * 100.0
+        self._saturation_slider.setValue(int(round(sat_val)))
+        self._saturation_spin.setValue(sat_val)
+
+        vig_val = cg.vignette * 100.0
+        self._vignette_slider.setValue(int(round(vig_val)))
+        self._vignette_spin.setValue(vig_val)
+
+        rgb_val = fx.rgb_split * 100.0
+        self._rgb_split_slider.setValue(int(round(rgb_val)))
+        self._rgb_split_spin.setValue(rgb_val)
+
+        gl_val = fx.glitch * 100.0
+        self._glitch_slider.setValue(int(round(gl_val)))
+        self._glitch_spin.setValue(gl_val)
+
+        zb_val = fx.zoom_blur * 100.0
+        self._zoom_blur_slider.setValue(int(round(zb_val)))
+        self._zoom_blur_spin.setValue(zb_val)
+        _ = blockers
+
+    def _sync_beat_controls(self, *, has_audio_clip: bool) -> None:
+        running = self.is_beat_detect_running
+        is_image = bool(
+            self._clip is not None
+            and (
+                (self._media_info is not None and self._media_info.is_image)
+                or Path(self._clip.source_path).suffix.lower() in IMAGE_EXTENSIONS
+            )
+        )
+        can_detect = bool(has_audio_clip and self._clip is not None and not is_image and not running)
+        self._beat_detect_btn.setEnabled(can_detect)
+        self._beat_sens_slider.setEnabled(not running)
+        self._beat_sens_spin.setEnabled(not running)
+        self._beat_bass_check.setEnabled(not running)
+
+        beat_count = (
+            sum(1 for m in self._project.markers if m.kind == "beat")
+            if self._project is not None
+            else 0
+        )
+        self._beat_clear_btn.setEnabled(bool(beat_count > 0 and not running))
+        if running:
+            self._beat_badge.setText("Analyzing...")
+        elif beat_count > 0 and self._last_bpm is not None and self._last_bpm > 0.0:
+            self._beat_badge.setText(f"{self._last_bpm:.0f} BPM • {beat_count}")
+        else:
+            self._beat_badge.setText(f"{beat_count} Beat{'s' if beat_count != 1 else ''}")
+
+        self._beat_error_label.setText(self._beat_error_text)
+        self._beat_error_label.setVisible(bool(self._beat_error_text))
+
+    def _on_beat_sens_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._beat_sens_spin)
+        self._beat_sens_spin.setValue(int(value))
+        _ = blocker
+
+    def _on_beat_sens_spin(self, value: int) -> None:
+        blocker = QSignalBlocker(self._beat_sens_slider)
+        self._beat_sens_slider.setValue(int(value))
+        _ = blocker
+
+    def _on_detect_beats_clicked(self) -> None:
+        if self._clip is None:
+            return
+        self.start_beat_detection(self._clip)
+
+    def _on_clear_beats_clicked(self) -> None:
+        self._beat_error_text = ""
+        self._last_bpm = None
+        self.clearBeatsRequested.emit()
+
+    def start_beat_detection(self, clip: Clip) -> bool:
+        """Start off-thread PyAV + NumPy beat detection for clip (Safeguard #4)."""
+        if self.is_beat_detect_running:
+            return False
+
+        src_path = Path(clip.source_path)
+        if not src_path.is_file():
+            self._beat_error_text = f"Source file missing: {src_path.name}"
+            self._sync_beat_controls(has_audio_clip=True)
+            self.statusMessage.emit(f"Beat detection failed: missing {src_path}")
+            return False
+
+        self._beat_error_text = ""
+        self._beat_cancel_event.clear()
+        self._beat_progress_bar.setValue(0)
+        self._beat_progress_label.setText(f"Analyzing {src_path.name}...")
+        self._beat_progress_box.setVisible(True)
+        self._beat_cancel_btn.setEnabled(True)
+
+        worker = BeatDetectWorker(
+            clip_id=clip.id,
+            source_path=str(src_path),
+            source_in=clip.source_in,
+            duration=clip.duration,
+            timeline_start=clip.timeline_start,
+            bass_focus=self._beat_bass_check.isChecked(),
+            sensitivity=float(self._beat_sens_slider.value()) / 100.0,
+            cancel_event=self._beat_cancel_event,
+            parent=self,
+        )
+        worker.progressChanged.connect(self._on_beat_progress)
+        worker.beatsReady.connect(self._on_beats_ready)
+        worker.beatsCancelled.connect(self._on_beats_cancelled)
+        worker.beatsFailed.connect(self._on_beats_failed)
+        self._beat_worker = worker
+        self.beatBusyChanged.emit(True)
+        has_audio = bool(
+            self._clip is not None
+            and (
+                (self._track is not None and self._track.kind is TrackKind.AUDIO)
+                or self._clip.has_audio
+            )
+        )
+        self._sync_beat_controls(has_audio_clip=has_audio)
+        worker.start()
+        return True
+
+    def _on_cancel_beat_detect_clicked(self) -> None:
+        if self.is_beat_detect_running:
+            self._beat_cancel_event.set()
+            self._beat_cancel_btn.setEnabled(False)
+            self._beat_progress_label.setText("Cancelling beat detection...")
+
+    def _on_beat_progress(self, _clip_id: str, progress: object) -> None:
+        if not isinstance(progress, BeatDetectProgress):
+            return
+        pct = min(100, max(0, int(round(progress.fraction * 100.0))))
+        self._beat_progress_bar.setValue(pct)
+        self._beat_progress_label.setText(f"Beat sync ({progress.stage})... {pct}%")
+
+    def _finish_beat_worker_ui(self) -> None:
+        self._retire_worker(self._beat_worker)
+        self._beat_worker = None
+        self._beat_progress_box.setVisible(False)
+        self._beat_cancel_btn.setEnabled(True)
+        self.beatBusyChanged.emit(False)
+        has_audio = bool(
+            self._clip is not None
+            and (
+                (self._track is not None and self._track.kind is TrackKind.AUDIO)
+                or self._clip.has_audio
+            )
+        )
+        self._sync_beat_controls(has_audio_clip=has_audio)
+
+    def _on_beats_ready(self, clip_id: str, beat_times: list[Any], bpm: float) -> None:
+        self._last_bpm = float(bpm) if beat_times else None
+        if not beat_times:
+            self._beat_error_text = "No rhythmic beats detected in this clip (silent or steady tone)."
+        else:
+            self._beat_error_text = ""
+        self._finish_beat_worker_ui()
+        self.beatsDetected.emit(clip_id, list(beat_times), float(bpm))
+
+    def _on_beats_cancelled(self, _clip_id: str) -> None:
+        self._finish_beat_worker_ui()
+        self.statusMessage.emit("Beat detection cancelled")
+
+    def _on_beats_failed(self, _clip_id: str, detail: str) -> None:
+        self._beat_error_text = f"Beat detection failed: {detail}"
+        self._finish_beat_worker_ui()
+        self.statusMessage.emit(f"Beat detection failed: {detail}")
+
+    def _apply_exposure_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(1.0, max(-1.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.color_grade.exposure) < 1e-6:
+            return
+        self._clip.color_grade.exposure = new_val
+        self._reset_color_btn.setEnabled(not self._clip.color_grade.is_identity)
+        self._emit_edit(before, "color_exposure", "Change clip exposure")
+
+    def _on_exposure_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._exposure_spin)
+        self._exposure_spin.setValue(float(value))
+        _ = blocker
+        self._apply_exposure_pct(float(value))
+
+    def _on_exposure_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._exposure_slider)
+        self._exposure_slider.setValue(min(100, max(-100, int(round(value)))))
+        _ = blocker
+        self._apply_exposure_pct(value)
+
+    def _apply_contrast_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(2.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.color_grade.contrast) < 1e-6:
+            return
+        self._clip.color_grade.contrast = new_val
+        self._reset_color_btn.setEnabled(not self._clip.color_grade.is_identity)
+        self._emit_edit(before, "color_contrast", "Change clip contrast")
+
+    def _on_contrast_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._contrast_spin)
+        self._contrast_spin.setValue(float(value))
+        _ = blocker
+        self._apply_contrast_pct(float(value))
+
+    def _on_contrast_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._contrast_slider)
+        self._contrast_slider.setValue(min(200, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_contrast_pct(value)
+
+    def _apply_saturation_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(2.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.color_grade.saturation) < 1e-6:
+            return
+        self._clip.color_grade.saturation = new_val
+        self._reset_color_btn.setEnabled(not self._clip.color_grade.is_identity)
+        self._emit_edit(before, "color_saturation", "Change clip saturation")
+
+    def _on_saturation_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._saturation_spin)
+        self._saturation_spin.setValue(float(value))
+        _ = blocker
+        self._apply_saturation_pct(float(value))
+
+    def _on_saturation_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._saturation_slider)
+        self._saturation_slider.setValue(min(200, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_saturation_pct(value)
+
+    def _apply_vignette_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(1.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.color_grade.vignette) < 1e-6:
+            return
+        self._clip.color_grade.vignette = new_val
+        self._reset_color_btn.setEnabled(not self._clip.color_grade.is_identity)
+        self._emit_edit(before, "color_vignette", "Change clip vignette")
+
+    def _on_vignette_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._vignette_spin)
+        self._vignette_spin.setValue(float(value))
+        _ = blocker
+        self._apply_vignette_pct(float(value))
+
+    def _on_vignette_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._vignette_slider)
+        self._vignette_slider.setValue(min(100, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_vignette_pct(value)
+
+    def _on_reset_color(self) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None or self._clip.color_grade.is_identity:
+            return
+        self._clip.color_grade = ColorGrade()
+        self._sync_color_and_fx_controls(is_video=True)
+        self._emit_edit(before, "", "Reset clip color grade")
+
+    def _apply_rgb_split_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(1.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.video_fx.rgb_split) < 1e-6:
+            return
+        self._clip.video_fx.rgb_split = new_val
+        self._reset_fx_btn.setEnabled(not self._clip.video_fx.is_identity)
+        self._emit_edit(before, "fx_rgb_split", "Change RGB split")
+
+    def _on_rgb_split_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._rgb_split_spin)
+        self._rgb_split_spin.setValue(float(value))
+        _ = blocker
+        self._apply_rgb_split_pct(float(value))
+
+    def _on_rgb_split_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._rgb_split_slider)
+        self._rgb_split_slider.setValue(min(100, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_rgb_split_pct(value)
+
+    def _apply_glitch_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(1.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.video_fx.glitch) < 1e-6:
+            return
+        self._clip.video_fx.glitch = new_val
+        self._reset_fx_btn.setEnabled(not self._clip.video_fx.is_identity)
+        self._emit_edit(before, "fx_glitch", "Change glitch FX")
+
+    def _on_glitch_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._glitch_spin)
+        self._glitch_spin.setValue(float(value))
+        _ = blocker
+        self._apply_glitch_pct(float(value))
+
+    def _on_glitch_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._glitch_slider)
+        self._glitch_slider.setValue(min(100, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_glitch_pct(value)
+
+    def _apply_zoom_blur_pct(self, pct: float) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(1.0, max(0.0, float(pct) / 100.0))
+        if abs(new_val - self._clip.video_fx.zoom_blur) < 1e-6:
+            return
+        self._clip.video_fx.zoom_blur = new_val
+        self._reset_fx_btn.setEnabled(not self._clip.video_fx.is_identity)
+        self._emit_edit(before, "fx_zoom_blur", "Change zoom blur FX")
+
+    def _on_zoom_blur_slider(self, value: int) -> None:
+        blocker = QSignalBlocker(self._zoom_blur_spin)
+        self._zoom_blur_spin.setValue(float(value))
+        _ = blocker
+        self._apply_zoom_blur_pct(float(value))
+
+    def _on_zoom_blur_spin(self, value: float) -> None:
+        blocker = QSignalBlocker(self._zoom_blur_slider)
+        self._zoom_blur_slider.setValue(min(100, max(0, int(round(value)))))
+        _ = blocker
+        self._apply_zoom_blur_pct(value)
+
+    def _on_reset_fx(self) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None or self._clip.video_fx.is_identity:
+            return
+        self._clip.video_fx = VideoFx()
+        self._sync_color_and_fx_controls(is_video=True)
+        self._emit_edit(before, "", "Reset CapCut FX")
 
     def _has_valid_matte(self, clip: Clip | None) -> bool:
         if clip is None:
@@ -1325,6 +2388,7 @@ class ClipInspectorWidget(QFrame):
         clip = self._clip if is_video else None
         has_matte = self._has_valid_matte(clip)
 
+        self._cutout_mode_combo.setEnabled(bool(is_video) and not worker_running)
         self._ai_generate_btn.setEnabled(bool(is_video) and not worker_running)
         self._ai_enabled_check.setEnabled(bool(is_video and has_matte))
 
@@ -1355,6 +2419,9 @@ class ClipInspectorWidget(QFrame):
         self._ai_hint_label.setVisible(show_hint)
 
         if clip is None:
+            blocker = QSignalBlocker(self._cutout_mode_combo)
+            self._cutout_mode_combo.setCurrentIndex(0)
+            _ = blocker
             self._ai_provider_badge.setText(probe_ai_provider_label())
             self._ai_generate_btn.setText("✨ Generate AI Cutout")
             return
@@ -1368,6 +2435,7 @@ class ClipInspectorWidget(QFrame):
 
         cut = clip.cutout
         blockers = [
+            QSignalBlocker(self._cutout_mode_combo),
             QSignalBlocker(self._ai_enabled_check),
             QSignalBlocker(self._remove_bg_check),
             QSignalBlocker(self._outline_enabled_check),
@@ -1380,6 +2448,9 @@ class ClipInspectorWidget(QFrame):
             QSignalBlocker(self._matte_threshold_slider),
             QSignalBlocker(self._matte_threshold_spin),
         ]
+        mode_idx = self._cutout_mode_combo.findData(cut.mode.value)
+        if mode_idx >= 0:
+            self._cutout_mode_combo.setCurrentIndex(mode_idx)
         self._ai_enabled_check.setChecked(bool(cut.enabled and has_matte))
         self._remove_bg_check.setChecked(cut.remove_background)
         self._outline_enabled_check.setChecked(cut.outline_enabled)
@@ -1395,6 +2466,60 @@ class ClipInspectorWidget(QFrame):
         self._matte_threshold_spin.setValue(thresh_pct)
         _ = blockers
 
+    def _on_cutout_mode_changed(self, index: int) -> None:
+        if self._project is None or self._clip is None or self._track is None:
+            return
+        if self._track.kind is not TrackKind.VIDEO:
+            return
+        if self._cutout_worker is not None and self._cutout_worker.isRunning():
+            return
+        raw_mode = self._cutout_mode_combo.itemData(index)
+        if not isinstance(raw_mode, str):
+            return
+        try:
+            new_mode = CutoutMode(raw_mode)
+        except ValueError:
+            return
+        clip = self._clip
+        if new_mode == clip.cutout.mode:
+            return
+
+        before = self._snapshot()
+        if before is None:
+            return
+
+        src_path = Path(clip.source_path)
+        is_image = (
+            bool(self._media_info.is_image)
+            if self._media_info is not None
+            else (src_path.suffix.lower() in IMAGE_EXTENSIONS)
+        )
+        rotation = self._media_info.rotation if self._media_info is not None else 0
+        target_cache: Path | None = None
+        if src_path.is_file():
+            target_cache = matte_cache_path(
+                src_path,
+                rotation=rotation,
+                cutout_mode=new_mode,
+                is_image=is_image,
+            )
+
+        self._ai_error_clip_id = None
+        self._ai_error_text = ""
+        clip.cutout.mode = new_mode
+        if target_cache is not None and target_cache.is_file() and target_cache.stat().st_size > 0:
+            clip.cutout.matte_path = str(target_cache)
+            clip.cutout.enabled = True
+            self._sync_ai_controls(is_video=True)
+            self._emit_edit(before, "", "Switch AI cutout mode")
+            self.statusMessage.emit(f"Switched AI cutout mode ({new_mode.value}): {src_path.name}")
+        else:
+            clip.cutout.matte_path = ""
+            clip.cutout.enabled = False
+            self._sync_ai_controls(is_video=True)
+            self._emit_edit(before, "", "Select AI cutout mode")
+            self.statusMessage.emit(f"Selected {self._cutout_mode_combo.currentText()} — click Generate AI Cutout")
+
     def _on_generate_cutout_clicked(self) -> None:
         if self._project is None or self._clip is None or self._track is None:
             return
@@ -1409,6 +2534,7 @@ class ClipInspectorWidget(QFrame):
             self.statusMessage.emit(f"Source file missing: {src_path}")
             return
 
+        mode = clip.cutout.mode
         is_image = (
             bool(self._media_info.is_image)
             if self._media_info is not None
@@ -1418,6 +2544,7 @@ class ClipInspectorWidget(QFrame):
         target_cache = matte_cache_path(
             src_path,
             rotation=rotation,
+            cutout_mode=mode,
             is_image=is_image,
         )
 
@@ -1456,6 +2583,8 @@ class ClipInspectorWidget(QFrame):
             media_info=self._media_info,
             cancel_event=self._cutout_cancel_event,
             engine_factory=self._matte_engine_factory,
+            cutout_mode=mode,
+            hand_detector_factory=self._hand_detector_factory,
             parent=self,
         )
         worker.progressChanged.connect(self._on_cutout_progress)
@@ -1463,6 +2592,7 @@ class ClipInspectorWidget(QFrame):
         worker.matteCancelled.connect(self._on_cutout_cancelled)
         worker.matteFailed.connect(self._on_cutout_failed)
         self._cutout_worker = worker
+        self._sync_ai_controls(is_video=True)
         worker.start()
 
     def _on_cancel_cutout_clicked(self) -> None:
@@ -1480,7 +2610,7 @@ class ClipInspectorWidget(QFrame):
         if progress.stage == "downloading":
             mb_done = progress.frame_index / (1024.0 * 1024.0)
             mb_tot = progress.total_frames / (1024.0 * 1024.0) if progress.total_frames > 0 else 0.0
-            msg = f"Downloading RVM model: {mb_done:.1f} / {mb_tot:.1f} MB" if mb_tot > 0 else f"Downloading RVM model: {mb_done:.1f} MB"
+            msg = f"Downloading AI model: {mb_done:.1f} / {mb_tot:.1f} MB" if mb_tot > 0 else f"Downloading AI model: {mb_done:.1f} MB"
         else:
             eta_str = f" • ETA {progress.eta_seconds:.1f}s" if progress.eta_seconds is not None else ""
             msg = (
@@ -1504,12 +2634,13 @@ class ClipInspectorWidget(QFrame):
         source_path: str,
         matte_path: str,
         provider_label: str,
+        cutout_mode_str: str,
     ) -> None:
         if self._ai_error_clip_id == clip_id:
             self._ai_error_clip_id = None
             self._ai_error_text = ""
         self._finish_cutout_worker_ui()
-        self.cutoutGenerated.emit(clip_id, source_path, matte_path, provider_label)
+        self.cutoutGenerated.emit(clip_id, source_path, matte_path, provider_label, cutout_mode_str)
 
     def _on_cutout_cancelled(self, _clip_id: str) -> None:
         self._finish_cutout_worker_ui()

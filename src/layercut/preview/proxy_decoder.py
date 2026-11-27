@@ -446,6 +446,9 @@ class ProxyDecoder:
                         transform=evaluate_clip_transform(clip, t),
                         matte=matte_arr,
                         cutout=cutout_cfg if matte_arr is not None else None,
+                        color_grade=clip.color_grade,
+                        video_fx=clip.video_fx,
+                        clip_time_sec=local_offset,
                     )
                 )
         return layers

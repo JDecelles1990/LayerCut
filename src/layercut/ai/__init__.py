@@ -1,12 +1,17 @@
-"""Local AI Auto-Cutout and Smart Object Tracking package with lazy runtime loading."""
+"""Local AI Auto-Cutout, Hand Recognition, and Smart Motion Tracking package."""
 
 from __future__ import annotations
 
+from layercut.ai.hand_detector import (
+    HandDetection,
+    HandDetector,
+    OnnxHandDetector,
+    rasterize_hand_mask,
+)
 from layercut.ai.matte_engine import (
     MatteEngine,
     MatteProgress,
     RvmOnnxMatteEngine,
-    append_ai_cutout_log,
     matte_cache_path,
     probe_ai_provider_label,
     select_downsample_ratio,
@@ -14,21 +19,36 @@ from layercut.ai.matte_engine import (
     write_grayscale_png,
 )
 from layercut.ai.model_manager import (
+    HANDPOSE_MODEL_FILENAME,
+    HANDPOSE_RELEASE_URL,
+    PALM_DETECTION_MODEL_FILENAME,
+    PALM_DETECTION_RELEASE_URL,
     RVM_MODEL_FILENAME,
     RVM_RELEASE_URL,
     AiError,
     AiRuntimeUnavailableError,
     MatteCancelledError,
+    append_ai_cutout_log,
+    ensure_hand_models,
+    ensure_handpose_model,
+    ensure_palm_model,
     ensure_rvm_model,
+    is_hand_models_present,
+    is_handpose_model_present,
+    is_palm_model_present,
     is_rvm_model_present,
+    resolve_handpose_model_path,
+    resolve_palm_model_path,
     resolve_rvm_model_path,
 )
 from layercut.ai.tracker_engine import (
+    HandLandmarkTrackerEngine,
     ObjectTrackerEngine,
     OpenCvTrackerEngine,
     TrackingCancelledError,
     TrackProgress,
     TrackSelection,
+    probe_hand_tracker_available,
     probe_tracker_available,
 )
 from layercut.core.tracking import TrackSample
@@ -36,11 +56,19 @@ from layercut.core.tracking import TrackSample
 __all__ = [
     "AiError",
     "AiRuntimeUnavailableError",
+    "HANDPOSE_MODEL_FILENAME",
+    "HANDPOSE_RELEASE_URL",
+    "HandDetection",
+    "HandDetector",
+    "HandLandmarkTrackerEngine",
     "MatteCancelledError",
     "MatteEngine",
     "MatteProgress",
     "ObjectTrackerEngine",
+    "OnnxHandDetector",
     "OpenCvTrackerEngine",
+    "PALM_DETECTION_MODEL_FILENAME",
+    "PALM_DETECTION_RELEASE_URL",
     "RVM_MODEL_FILENAME",
     "RVM_RELEASE_URL",
     "RvmOnnxMatteEngine",
@@ -49,11 +77,21 @@ __all__ = [
     "TrackSelection",
     "TrackingCancelledError",
     "append_ai_cutout_log",
+    "ensure_hand_models",
+    "ensure_handpose_model",
+    "ensure_palm_model",
     "ensure_rvm_model",
+    "is_hand_models_present",
+    "is_handpose_model_present",
+    "is_palm_model_present",
     "is_rvm_model_present",
     "matte_cache_path",
     "probe_ai_provider_label",
+    "probe_hand_tracker_available",
     "probe_tracker_available",
+    "rasterize_hand_mask",
+    "resolve_handpose_model_path",
+    "resolve_palm_model_path",
     "resolve_rvm_model_path",
     "select_downsample_ratio",
     "write_grayscale_mp4",

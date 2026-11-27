@@ -18,3 +18,8 @@
    - Keep `QSignalBlocker` instances bound to local variables for the full scope of widget updates—never delete blockers before widget setters complete.
 8. **`1280x720` Window Height Budget:**
    - Keep `MainWindow.minimumSizeHint().height() <= 700` (using `QScrollArea` in Inspector and scrollable track lanes in `TimelineWidget`) so controls are never pushed off-screen on Windows 11 DPI-scaled displays. Enforce this in `test_ui_smoke.py`.
+
+9. **PySide6 GLSL Float Uniforms:**
+   - Never pass scalar `float` via `QOpenGLShaderProgram.setUniformValue(int, float)` in PySide6 6.12; always pack scalar shader parameters into `vec2` / `QVector2D` or `vec4` / `QVector4D` and assert `glGetError() == 0` in tests.
+10. **VFR Muxing & Windows File Locks:**
+   - Always configure PyAV encoders with `Fraction(1, 90000)` timebase + monotonic PTS for VFR footage, and close containers/file handles *before* calling `.unlink()` on `.part` files on Windows.
