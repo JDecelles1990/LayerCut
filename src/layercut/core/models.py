@@ -103,11 +103,23 @@ class HandSide(StrEnum):
     RIGHT = "right"
 
 
+MIN_CLIP_SPEED = 0.25
+MAX_CLIP_SPEED = 8.0
+
+
 class TrackerMode(StrEnum):
     """Smart motion tracker backend mode."""
 
     OBJECT_CSRT = "object_csrt"
     HAND_LANDMARK = "hand_landmark"
+
+
+class SmoothSlowMoMode(StrEnum):
+    """Frame interpolation mode when clip speed < 1.0."""
+
+    OFF = "off"
+    FRAME_BLEND = "frame_blend"
+    OPTICAL_FLOW = "optical_flow"
 
 
 @dataclass
@@ -450,6 +462,13 @@ class CutoutEffect:
         )
 
 
+def _clamp_validated_float(name: str, value: float, low: float, high: float) -> float:
+    fval = float(value)
+    if fval < low - 1e-6 or fval > high + 1e-6:
+        raise ValueError(f"{name} must be in [{low}, {high}], got {fval}")
+    return min(high, max(low, fval))
+
+
 @dataclass
 class ColorGrade:
     """Per-clip color grading adjustments shared across preview and FFmpeg export."""
@@ -458,36 +477,24 @@ class ColorGrade:
     contrast: float = 1.0
     saturation: float = 1.0
     vignette: float = 0.0
+    brightness: float = 0.0
+    temperature: float = 0.0
+    tint: float = 0.0
+    highlights: float = 0.0
+    shadows: float = 0.0
+    sharpness: float = 0.0
 
     def __post_init__(self) -> None:
-        self.exposure = float(self.exposure)
-        self.contrast = float(self.contrast)
-        self.saturation = float(self.saturation)
-        self.vignette = float(self.vignette)
-
-        if self.exposure < -1.0 - 1e-6 or self.exposure > 1.0 + 1e-6:
-            raise ValueError(
-                f"ColorGrade.exposure must be in [-1.0, 1.0], got {self.exposure}"
-            )
-        self.exposure = min(1.0, max(-1.0, self.exposure))
-
-        if self.contrast < -1e-6 or self.contrast > 2.0 + 1e-6:
-            raise ValueError(
-                f"ColorGrade.contrast must be in [0.0, 2.0], got {self.contrast}"
-            )
-        self.contrast = min(2.0, max(0.0, self.contrast))
-
-        if self.saturation < -1e-6 or self.saturation > 2.0 + 1e-6:
-            raise ValueError(
-                f"ColorGrade.saturation must be in [0.0, 2.0], got {self.saturation}"
-            )
-        self.saturation = min(2.0, max(0.0, self.saturation))
-
-        if self.vignette < -1e-6 or self.vignette > 1.0 + 1e-6:
-            raise ValueError(
-                f"ColorGrade.vignette must be in [0.0, 1.0], got {self.vignette}"
-            )
-        self.vignette = min(1.0, max(0.0, self.vignette))
+        self.exposure = _clamp_validated_float("ColorGrade.exposure", self.exposure, -1.0, 1.0)
+        self.contrast = _clamp_validated_float("ColorGrade.contrast", self.contrast, 0.0, 2.0)
+        self.saturation = _clamp_validated_float("ColorGrade.saturation", self.saturation, 0.0, 2.0)
+        self.vignette = _clamp_validated_float("ColorGrade.vignette", self.vignette, 0.0, 1.0)
+        self.brightness = _clamp_validated_float("ColorGrade.brightness", self.brightness, -1.0, 1.0)
+        self.temperature = _clamp_validated_float("ColorGrade.temperature", self.temperature, -1.0, 1.0)
+        self.tint = _clamp_validated_float("ColorGrade.tint", self.tint, -1.0, 1.0)
+        self.highlights = _clamp_validated_float("ColorGrade.highlights", self.highlights, -1.0, 1.0)
+        self.shadows = _clamp_validated_float("ColorGrade.shadows", self.shadows, -1.0, 1.0)
+        self.sharpness = _clamp_validated_float("ColorGrade.sharpness", self.sharpness, 0.0, 1.0)
 
     @property
     def is_identity(self) -> bool:
@@ -496,6 +503,12 @@ class ColorGrade:
             and abs(self.contrast - 1.0) <= 1e-6
             and abs(self.saturation - 1.0) <= 1e-6
             and self.vignette <= 1e-6
+            and abs(self.brightness) <= 1e-6
+            and abs(self.temperature) <= 1e-6
+            and abs(self.tint) <= 1e-6
+            and abs(self.highlights) <= 1e-6
+            and abs(self.shadows) <= 1e-6
+            and self.sharpness <= 1e-6
         )
 
     def to_dict(self) -> dict[str, float]:
@@ -504,6 +517,12 @@ class ColorGrade:
             "contrast": self.contrast,
             "saturation": self.saturation,
             "vignette": self.vignette,
+            "brightness": self.brightness,
+            "temperature": self.temperature,
+            "tint": self.tint,
+            "highlights": self.highlights,
+            "shadows": self.shadows,
+            "sharpness": self.sharpness,
         }
 
     @classmethod
@@ -513,6 +532,12 @@ class ColorGrade:
             contrast=float(data.get("contrast", 1.0)),
             saturation=float(data.get("saturation", 1.0)),
             vignette=float(data.get("vignette", 0.0)),
+            brightness=float(data.get("brightness", 0.0)),
+            temperature=float(data.get("temperature", 0.0)),
+            tint=float(data.get("tint", 0.0)),
+            highlights=float(data.get("highlights", 0.0)),
+            shadows=float(data.get("shadows", 0.0)),
+            sharpness=float(data.get("sharpness", 0.0)),
         )
 
 
@@ -584,6 +609,10 @@ class Clip:
     cutout: CutoutEffect = field(default_factory=CutoutEffect)
     color_grade: ColorGrade = field(default_factory=ColorGrade)
     video_fx: VideoFx = field(default_factory=VideoFx)
+    speed: float = 1.0
+    reversed: bool = False
+    smooth_slow_mo: SmoothSlowMoMode = SmoothSlowMoMode.OFF
+    preserve_pitch: bool = True
 
     def __post_init__(self) -> None:
         if not self.source_path:
@@ -593,6 +622,10 @@ class Clip:
         self.source_in = float(self.source_in)
         self.opacity = float(self.opacity)
         self.volume = float(self.volume)
+        self.speed = _clamp_validated_float("Clip.speed", self.speed, MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+        self.reversed = bool(self.reversed)
+        self.smooth_slow_mo = SmoothSlowMoMode(self.smooth_slow_mo)
+        self.preserve_pitch = bool(self.preserve_pitch)
         self.blend_mode = BlendMode(self.blend_mode)
         if isinstance(self.cutout, dict):
             self.cutout = CutoutEffect.from_dict(self.cutout)
@@ -643,6 +676,10 @@ class Clip:
             "cutout": self.cutout.to_dict(),
             "color_grade": self.color_grade.to_dict(),
             "video_fx": self.video_fx.to_dict(),
+            "speed": self.speed,
+            "reversed": self.reversed,
+            "smooth_slow_mo": self.smooth_slow_mo.value,
+            "preserve_pitch": self.preserve_pitch,
         }
 
     @classmethod
@@ -693,7 +730,39 @@ class Clip:
             cutout=cutout,
             color_grade=color_grade,
             video_fx=video_fx,
+            speed=float(data.get("speed", 1.0)),
+            reversed=bool(data.get("reversed", False)),
+            smooth_slow_mo=SmoothSlowMoMode(
+                data.get("smooth_slow_mo", SmoothSlowMoMode.OFF.value)
+            ),
+            preserve_pitch=bool(data.get("preserve_pitch", True)),
         )
+
+
+def clip_source_span(clip: Clip, *, is_image: bool = False) -> float:
+    """Return the source media span in seconds consumed by clip."""
+    if is_image:
+        return clip.duration
+    return clip.duration * clip.speed
+
+
+def clip_timeline_to_source_time(
+    clip: Clip,
+    timeline_time: float,
+    *,
+    is_image: bool = False,
+) -> float:
+    """Map a timeline timestamp onto the underlying source timestamp accounting for speed & reverse."""
+    if is_image:
+        return 0.0
+    local_t = min(clip.duration, max(0.0, float(timeline_time) - clip.timeline_start))
+    span = clip.duration * clip.speed
+    if clip.reversed:
+        raw = clip.source_in + span - local_t * clip.speed
+    else:
+        raw = clip.source_in + local_t * clip.speed
+    hi = clip.source_in + span
+    return max(0.0, min(hi, max(clip.source_in, raw)))
 
 
 def _evaluate_keyframes_transform(

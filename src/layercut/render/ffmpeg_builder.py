@@ -13,7 +13,9 @@ from layercut.core.models import (
     CanvasCallout,
     Clip,
     Project,
+    SmoothSlowMoMode,
     TrackKind,
+    clip_source_span,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_callout_state,
@@ -262,6 +264,125 @@ def _resolve_fx_stream_width(
     return target_w
 
 
+def build_atempo_factors(speed: float) -> list[float]:
+    """Decompose an arbitrary positive playback speed into chained FFmpeg atempo factors in [0.5, 2.0]."""
+    rem = float(speed)
+    if rem <= 0.0 or abs(rem - 1.0) <= 1e-6:
+        return []
+    factors: list[float] = []
+    while rem < 0.5 - 1e-9:
+        factors.append(0.5)
+        rem /= 0.5
+    while rem > 2.0 + 1e-9:
+        factors.append(2.0)
+        rem /= 2.0
+    if abs(rem - 1.0) > 1e-6:
+        factors.append(rem)
+    return factors
+
+
+def build_atempo_chain(speed: float) -> str:
+    """Return comma-separated FFmpeg atempo filters for speed, or '' for 1.0x."""
+    factors = build_atempo_factors(speed)
+    return ",".join(f"atempo={f:.6f}" for f in factors)
+
+
+def _build_video_retime_filters(
+    clip: Clip,
+    fps: int,
+    *,
+    is_image: bool,
+    pts_expr: str,
+) -> list[str]:
+    """Build deterministic trim + optional reverse + speed/minterpolate + timeline PTS chain."""
+    if is_image:
+        return [
+            f"trim=start=0.000000:duration={clip.duration:.6f}",
+            f"fps={fps}",
+            f"setpts={pts_expr}",
+        ]
+
+    span = clip_source_span(clip, is_image=False)
+    filters: list[str] = [
+        f"trim=start={clip.source_in:.6f}:duration={span:.6f}",
+        "setpts=PTS-STARTPTS",
+    ]
+    if clip.reversed:
+        filters.extend(["reverse", "setpts=PTS-STARTPTS"])
+
+    use_minterp = (
+        clip.speed < 1.0 - 1e-4
+        and clip.smooth_slow_mo is not SmoothSlowMoMode.OFF
+    )
+    if use_minterp:
+        mi_mode = (
+            "blend"
+            if clip.smooth_slow_mo is SmoothSlowMoMode.FRAME_BLEND
+            else "mci"
+        )
+        mi_opts = f"fps={fps}:mi_mode={mi_mode}"
+        if mi_mode == "mci":
+            mi_opts += ":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        filters.extend(
+            [
+                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+                f"minterpolate={mi_opts}",
+                "tpad=stop=-1:stop_mode=clone",
+                f"trim=duration={clip.duration:.6f}",
+                f"fps={fps}",
+                f"setpts={pts_expr}",
+            ]
+        )
+    elif abs(clip.speed - 1.0) > 1e-4:
+        filters.extend(
+            [
+                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+                f"fps={fps}",
+                f"trim=duration={clip.duration:.6f}",
+                f"setpts={pts_expr}",
+            ]
+        )
+    else:
+        filters.extend([f"fps={fps}", f"setpts={pts_expr}"])
+    return filters
+
+
+def _build_matte_retime_filters(
+    clip: Clip,
+    fps: int,
+    *,
+    matte_is_looped: bool,
+    pts_expr: str,
+) -> list[str]:
+    """Build trim/reverse/speed chain for grayscale matte streams (without optical flow distortion)."""
+    if matte_is_looped:
+        return [
+            f"trim=start=0.000000:duration={clip.duration:.6f}",
+            f"fps={fps}",
+            f"setpts={pts_expr}",
+        ]
+    span = clip_source_span(clip, is_image=False)
+    filters: list[str] = [
+        f"trim=start={clip.source_in:.6f}:duration={span:.6f}",
+        "setpts=PTS-STARTPTS",
+    ]
+    if clip.reversed:
+        filters.extend(["reverse", "setpts=PTS-STARTPTS"])
+    if abs(clip.speed - 1.0) > 1e-4:
+        filters.extend(
+            [
+                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+                "tpad=stop=-1:stop_mode=clone",
+                f"trim=duration={clip.duration:.6f}",
+                f"fps={fps}",
+                f"setpts={pts_expr}",
+            ]
+        )
+    else:
+        filters.extend([f"fps={fps}", f"setpts={pts_expr}"])
+    return filters
+
+
 def _append_clip_color_and_fx_chains(
     source_label: str,
     out_label: str,
@@ -283,13 +404,69 @@ def _append_clip_color_and_fx_chains(
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     pfx = f"v_{tag}_{step_idx}"
 
-    # 1. Color Grading (Exposure + Contrast -> Saturation -> Vignette, preserving alpha)
+    # 1. Expanded Color Grading (8-stage parity with CPU & GLSL, preserving alpha)
     if not cg.is_identity:
+        # 1a. Sharpness (gbrap per-plane unsharp -> zero auto_scale, alpha untouched)
+        if cg.sharpness > 1e-6:
+            sharp_la = 1.5 * float(cg.sharpness)
+            chains.extend(
+                [
+                    f"[{cur}]format=gbrap,extractplanes=r+g+b+a[{pfx}_sr0][{pfx}_sg0][{pfx}_sb0][{pfx}_sa0]",
+                    f"[{pfx}_sr0]unsharp=lx=3:ly=3:la={sharp_la:.6f}[{pfx}_sr1]",
+                    f"[{pfx}_sg0]unsharp=lx=3:ly=3:la={sharp_la:.6f}[{pfx}_sg1]",
+                    f"[{pfx}_sb0]unsharp=lx=3:ly=3:la={sharp_la:.6f}[{pfx}_sb1]",
+                    (
+                        f"[{pfx}_sg1][{pfx}_sb1][{pfx}_sr1][{pfx}_sa0]"
+                        f"mergeplanes=map0s=0:map0p=0:map1s=1:map1p=0:"
+                        f"map2s=2:map2p=0:map3s=3:map3p=0:format=gbrap,format=rgba[{pfx}_shp]"
+                    ),
+                ]
+            )
+            cur = f"{pfx}_shp"
+
         inline_filters: list[str] = []
-        if abs(cg.exposure) > 1e-6 or abs(cg.contrast - 1.0) > 1e-6:
-            gain = 2.0 ** float(cg.exposure)
-            lut_e = f"clip((((val/255.0)*{gain:.6f}-0.5)*{cg.contrast:.6f}+0.5)*255.0,0,255)"
-            inline_filters.append(f"lutrgb=r='{lut_e}':g='{lut_e}':b='{lut_e}'")
+        bright_off = 0.25 * float(cg.brightness)
+        gain = 2.0 ** float(cg.exposure)
+        wb_r = 1.0 + 0.18 * float(cg.temperature) + 0.08 * float(cg.tint)
+        wb_g = 1.0 - 0.14 * float(cg.tint)
+        wb_b = 1.0 - 0.18 * float(cg.temperature) + 0.08 * float(cg.tint)
+        has_tonal = abs(cg.highlights) > 1e-6 or abs(cg.shadows) > 1e-6
+        has_pre_lut = (
+            abs(bright_off) > 1e-6
+            or abs(gain - 1.0) > 1e-6
+            or abs(wb_r - 1.0) > 1e-6
+            or abs(wb_g - 1.0) > 1e-6
+            or abs(wb_b - 1.0) > 1e-6
+            or (not has_tonal and abs(cg.contrast - 1.0) > 1e-6)
+        )
+        if has_pre_lut:
+            def _ch_lut(wb_gain: float) -> str:
+                v = "val/255.0"
+                if abs(bright_off) > 1e-6:
+                    v = f"clip({v}+({bright_off:.6f}),0,1)"
+                if abs(gain - 1.0) > 1e-6:
+                    v = f"clip(({v})*{gain:.6f},0,1)"
+                if abs(wb_gain - 1.0) > 1e-6:
+                    v = f"clip(({v})*{wb_gain:.6f},0,1)"
+                if not has_tonal and abs(cg.contrast - 1.0) > 1e-6:
+                    v = f"clip((({v})-0.5)*{cg.contrast:.6f}+0.5,0,1)"
+                return f"clip(({v})*255.0,0,255)"
+
+            inline_filters.append(
+                f"lutrgb=r='{_ch_lut(wb_r)}':g='{_ch_lut(wb_g)}':b='{_ch_lut(wb_b)}'"
+            )
+
+        if has_tonal:
+            hi_amt = 0.22 * float(cg.highlights)
+            sh_amt = 0.22 * float(cg.shadows)
+            lu = "(0.2126*r(X,Y)+0.7152*g(X,Y)+0.0722*b(X,Y))/255.0"
+            dt = f"({sh_amt:.6f}*pow(1.0-{lu},2)+{hi_amt:.6f}*pow({lu},2))*255.0"
+            inline_filters.append(
+                f"geq=r='clip(r(X,Y)+{dt},0,255)':g='clip(g(X,Y)+{dt},0,255)':b='clip(b(X,Y)+{dt},0,255)':a='alpha(X,Y)'"
+            )
+            if abs(cg.contrast - 1.0) > 1e-6:
+                lut_c = f"clip(((val/255.0-0.5)*{cg.contrast:.6f}+0.5)*255.0,0,255)"
+                inline_filters.append(f"lutrgb=r='{lut_c}':g='{lut_c}':b='{lut_c}'")
 
         if abs(cg.saturation - 1.0) > 1e-6:
             s = float(cg.saturation)
@@ -434,12 +611,12 @@ def _prepare_video_clip_chains(
     clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[str]:
     """Build the trim, fps normalization, scale, color/FX, and static/dynamic opacity filter chains."""
-    trim_start = 0.0 if is_image else clip.source_in
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     static_tf = evaluate_clip_transform(clip, clip.timeline_start)
     target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
     target_h = max(2, math.ceil(canvas_h * static_tf.scale - 1e-6))
     has_fx = not (clip.color_grade.is_identity and clip.video_fx.is_identity)
+    retime_chain = ",".join(_build_video_retime_filters(clip, fps, is_image=is_image, pts_expr=pts_expr))
 
     if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
         scale_filter = (
@@ -458,8 +635,7 @@ def _prepare_video_clip_chains(
         )
         if motion.dynamic_scale:
             chains = [
-                f"[{input_index}:v]trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
-                f"fps={fps},setpts={pts_expr},format=rgba[v_fx_in_{step_idx}]"
+                f"[{input_index}:v]{retime_chain},format=rgba[v_fx_in_{step_idx}]"
             ]
             chains.extend(
                 _append_clip_color_and_fx_chains(
@@ -495,8 +671,7 @@ def _prepare_video_clip_chains(
             return chains
 
         chains = [
-            f"[{input_index}:v]trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
-            f"fps={fps},setpts={pts_expr},{scale_filter},format=rgba[v_fx_in_{step_idx}]"
+            f"[{input_index}:v]{retime_chain},{scale_filter},format=rgba[v_fx_in_{step_idx}]"
         ]
         chains.extend(
             _append_clip_color_and_fx_chains(
@@ -534,9 +709,7 @@ def _prepare_video_clip_chains(
     if apply_opacity and motion.op_expr_T is not None:
         # Modulate alpha before dynamic scaling via a PTS-aligned 2x2 geq mask + scale2ref + multiply.
         chains = [
-            f"[{input_index}:v]"
-            f"trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
-            f"fps={fps},setpts={pts_expr},format=rgba,split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
+            f"[{input_index}:v]{retime_chain},format=rgba,split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
             f"color=c=black:s=2x2:r={fps}:d={clip.duration:.6f},"
             f"setpts={pts_expr},format=gray,"
             f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
@@ -548,10 +721,7 @@ def _prepare_video_clip_chains(
         return chains
 
     parts = [
-        f"[{input_index}:v]"
-        f"trim=start={trim_start:.6f}:duration={clip.duration:.6f}",
-        f"fps={fps}",
-        f"setpts={pts_expr}",
+        f"[{input_index}:v]{retime_chain}",
     ]
     if motion.dynamic_scale:
         # Convert to rgba BEFORE scale=eval=frame so odd dynamic dimensions never fail yuv420p chroma rules.
@@ -631,19 +801,17 @@ def _prepare_cutout_video_clip_chains(
     clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> tuple[list[str], bool]:
     """Build cutout + optional neon-outline/glow chains; returns (chains, is_full_canvas)."""
-    trim_start = 0.0 if is_image else clip.source_in
-    matte_trim_start = 0.0 if matte_is_looped else clip.source_in
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     lo = float(clip.cutout.matte_threshold) - 0.1
     has_fx = not (clip.color_grade.is_identity and clip.video_fx.is_identity)
+    fg_retime = ",".join(_build_video_retime_filters(clip, fps, is_image=is_image, pts_expr=pts_expr))
+    mt_retime = ",".join(
+        _build_matte_retime_filters(clip, fps, matte_is_looped=matte_is_looped, pts_expr=pts_expr)
+    )
 
     chains: list[str] = [
-        f"[{input_index}:v]"
-        f"trim=start={trim_start:.6f}:duration={clip.duration:.6f},"
-        f"fps={fps},setpts={pts_expr},format=rgb24[v_c_fg0_{step_idx}]",
-        f"[{matte_index}:v]"
-        f"trim=start={matte_trim_start:.6f}:duration={clip.duration:.6f},"
-        f"fps={fps},setpts={pts_expr},format=gray[v_c_mt0_{step_idx}]",
+        f"[{input_index}:v]{fg_retime},format=rgb24[v_c_fg0_{step_idx}]",
+        f"[{matte_index}:v]{mt_retime},format=gray[v_c_mt0_{step_idx}]",
         f"[v_c_mt0_{step_idx}][v_c_fg0_{step_idx}]scale2ref=flags=bilinear[v_c_mtref_{step_idx}][v_c_fgref_{step_idx}]",
         f"[v_c_mtref_{step_idx}]format=gray,lut=y='clip((val/255.0-{lo:.6f})/0.2,0,1)*255'[v_c_mth_{step_idx}]",
     ]
@@ -1315,16 +1483,35 @@ def build_filter_complex(
         mix_inputs = ["[a_base]"]
         for m, (in_idx, clip) in enumerate(audio_sources):
             label = f"a_clip_{m}"
+            span = clip_source_span(clip, is_image=False)
             vol_filter = f",volume={clip.volume:.6f}" if clip.volume != 1.0 else ""
             delay_ms = round(clip.timeline_start * 1000.0)
             delay_filter = f",adelay={delay_ms}:all=1" if delay_ms > 0 else ""
+
+            a_parts = [
+                f"atrim=start={clip.source_in:.6f}:duration={span:.6f}",
+                "asetpts=PTS-STARTPTS",
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            ]
+            if clip.reversed:
+                a_parts.extend(["areverse", "asetpts=PTS-STARTPTS"])
+            if abs(clip.speed - 1.0) > 1e-6:
+                if clip.preserve_pitch:
+                    atempo_chain = build_atempo_chain(clip.speed)
+                    if atempo_chain:
+                        a_parts.append(atempo_chain)
+                else:
+                    rate_hz = max(4000, int(round(48000.0 * float(clip.speed))))
+                    a_parts.extend([f"asetrate={rate_hz}", "aresample=48000"])
+            a_parts.extend(
+                [
+                    f"atrim=duration={clip.duration:.6f}",
+                    "asetpts=PTS-STARTPTS",
+                ]
+            )
             chains.append(
-                f"[{in_idx}:a]"
-                f"atrim=start={clip.source_in:.6f}:duration={clip.duration:.6f},"
-                f"asetpts=PTS-STARTPTS,"
-                f"aresample=48000,"
-                f"aformat=sample_fmts=fltp:channel_layouts=stereo"
-                f"{vol_filter}{delay_filter}[{label}]"
+                f"[{in_idx}:a]{','.join(a_parts)}{vol_filter}{delay_filter}[{label}]"
             )
             mix_inputs.append(f"[{label}]")
 

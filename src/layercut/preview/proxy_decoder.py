@@ -19,8 +19,11 @@ from layercut.core.models import (
     Clip,
     CutoutEffect,
     Project,
+    SmoothSlowMoMode,
     TrackKind,
     Transform,
+    clip_source_span,
+    clip_timeline_to_source_time,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
@@ -29,6 +32,92 @@ from layercut.paths import proxies_dir
 from layercut.preview.compositor import LayerFrame
 
 MAX_PREVIEW_HEIGHT = 540
+RETIMED_CACHE_SCHEMA_TAG = "retimed_v1"
+
+
+@dataclass(frozen=True)
+class RetimedPreviewKey:
+    """Signature key for retimed/reversed <=540p preview cache invalidation."""
+
+    source_resolved: str
+    file_size: int
+    mtime_ns: int
+    rotation_ccw: int
+    max_height: int
+    source_in_us: int
+    source_span_us: int
+    speed_milli: int
+    reversed: bool
+    smooth_slow_mo: str
+    fps: int
+
+
+def needs_retimed_preview_cache(clip: Clip, *, is_image: bool = False) -> bool:
+    """Return True if a clip benefits from a pre-rendered retimed/reversed preview proxy."""
+    if is_image:
+        return False
+    if clip.reversed:
+        return True
+    return clip.speed < 1.0 - 1e-4 and clip.smooth_slow_mo is not SmoothSlowMoMode.OFF
+
+
+def make_retimed_preview_key(
+    clip: Clip,
+    *,
+    fps: int = 30,
+    rotation: int = 0,
+    max_height: int = MAX_PREVIEW_HEIGHT,
+    is_image: bool = False,
+) -> RetimedPreviewKey | None:
+    """Build a signature key capturing clip trim/speed/reverse parameters, or None if not needed."""
+    if not needs_retimed_preview_cache(clip, is_image=is_image):
+        return None
+    src_path = Path(clip.source_path)
+    try:
+        resolved = str(src_path.resolve())
+        st = src_path.stat()
+        fsize = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+    except OSError:
+        resolved = str(src_path)
+        fsize = 0
+        mtime_ns = 0
+    eff_smooth = (
+        clip.smooth_slow_mo.value
+        if clip.speed < 1.0 - 1e-4
+        else SmoothSlowMoMode.OFF.value
+    )
+    span = clip_source_span(clip, is_image=False)
+    return RetimedPreviewKey(
+        source_resolved=resolved,
+        file_size=fsize,
+        mtime_ns=mtime_ns,
+        rotation_ccw=normalize_rotation_ccw(rotation),
+        max_height=max(2, int(max_height)),
+        source_in_us=int(round(clip.source_in * 1_000_000.0)),
+        source_span_us=int(round(span * 1_000_000.0)),
+        speed_milli=int(round(clip.speed * 10_000.0)),
+        reversed=bool(clip.reversed),
+        smooth_slow_mo=eff_smooth,
+        fps=max(1, int(fps)),
+    )
+
+
+def retimed_preview_cache_path(
+    key: RetimedPreviewKey,
+    *,
+    cache_root: Path | None = None,
+) -> Path:
+    """Return content-keyed retimed preview cache MP4 path."""
+    payload = (
+        f"{key.source_resolved}|{key.file_size}|{key.mtime_ns}|{key.rotation_ccw}|"
+        f"{key.max_height}|{key.source_in_us}|{key.source_span_us}|{key.speed_milli}|"
+        f"{int(key.reversed)}|{key.smooth_slow_mo}|{key.fps}|{RETIMED_CACHE_SCHEMA_TAG}"
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+    root = Path(cache_root) if cache_root is not None else proxies_dir(ensure_exists=True)
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"retimed_{digest}.mp4"
 
 
 def compute_proxy_dimensions(
@@ -117,6 +206,7 @@ class _VideoCursor:
 @dataclass(frozen=True)
 class _LayerDecodeSpec:
     clip: Clip
+    decode_path: str | Path
     is_image: bool
     rotation: int | None
     eval_opacity: float
@@ -155,6 +245,7 @@ class ProxyDecoder:
         self._still_cache: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
         self._cursors: OrderedDict[tuple[str, str], _VideoCursor] = OrderedDict()
         self._proxy_map: dict[str, Path] = {}
+        self._retimed_map: dict[RetimedPreviewKey, Path] = {}
         self._use_proxies: bool = True
         self._total_seeks: int = 0
         self._closed: bool = False
@@ -237,6 +328,44 @@ class ProxyDecoder:
             to_retire = self._evict_source_locked(src_resolved)
         self._retire_cursors_nonblocking(to_retire)
         return True
+
+    def register_retimed_proxy(
+        self,
+        key: RetimedPreviewKey,
+        proxy_path: str | Path,
+    ) -> bool:
+        """Bind a generated retimed/reversed preview cache for key and evict stale caches."""
+        try:
+            proxy_resolved = Path(proxy_path).resolve()
+        except OSError:
+            return False
+        if not proxy_resolved.is_file() or proxy_resolved.stat().st_size <= 0:
+            return False
+
+        with self._meta_lock:
+            self._retimed_map[key] = proxy_resolved
+            to_retire = self._evict_source_locked(str(proxy_resolved))
+            to_retire.extend(self._evict_source_locked(key.source_resolved))
+        self._retire_cursors_nonblocking(to_retire)
+        return True
+
+    def resolve_retimed_proxy(self, key: RetimedPreviewKey | None) -> Path | None:
+        """Return a valid cached retimed preview path matching key, or None."""
+        if key is None:
+            return None
+        with self._meta_lock:
+            cached = self._retimed_map.get(key)
+            if cached is not None:
+                if cached.is_file() and cached.stat().st_size > 0:
+                    return cached
+                self._retimed_map.pop(key, None)
+        if self._use_disk_cache or self._proxy_cache_dir is not None:
+            disk_candidate = retimed_preview_cache_path(key, cache_root=self._proxy_cache_dir)
+            if disk_candidate.is_file() and disk_candidate.stat().st_size > 0:
+                with self._meta_lock:
+                    self._retimed_map[key] = disk_candidate.resolve()
+                return disk_candidate.resolve()
+        return None
 
     def unregister_proxy(self, source_path: str | Path) -> None:
         """Remove any proxy mapping for source_path and evict stale cursors/cache."""
@@ -550,13 +679,47 @@ class ProxyDecoder:
                     self._close_cursor_unlocked(cursor)
 
                 target_frame = chosen_frame if chosen_frame is not None else last_frame
+                if (
+                    target_frame is None
+                    and cursor.last_frame_rgba is not None
+                    and cursor.last_pts_sec >= 0.0
+                    and t >= cursor.last_pts_sec
+                ):
+                    return cursor.last_frame_rgba
+                if target_frame is None and t > 0.02 and not cursor.closed:
+                    backoff_sec = max(0.0, t - max(0.05, 2.0 / max(1.0, cursor.fps)))
+                    backoff_pts = cursor.start_pts + int(backoff_sec / cursor.time_base)
+                    try:
+                        cursor.container.seek(
+                            backoff_pts,
+                            backward=True,
+                            any_frame=False,
+                            stream=cursor.stream,
+                        )
+                        cursor.stream.codec_context.flush_buffers()
+                        cursor.decoder_iter = cursor.container.decode(cursor.stream)
+                        cursor.last_pts_sec = -1.0
+                        cursor.seek_count += 1
+                        with self._meta_lock:
+                            self._total_seeks += 1
+                        for frame in cursor.decoder_iter:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return None
+                            if frame.pts is not None:
+                                pts_sec = max(
+                                    0.0,
+                                    (frame.pts - cursor.start_pts) * cursor.time_base,
+                                )
+                            else:
+                                pts_sec = max(0.0, cursor.last_pts_sec + (1.0 / cursor.fps))
+                            cursor.last_pts_sec = pts_sec
+                            last_frame = frame
+                        target_frame = last_frame
+                    except av.AVError:
+                        self._drop_cursor_if_same(key, cursor)
+                        self._close_cursor_unlocked(cursor)
+                        return None
                 if target_frame is None:
-                    if (
-                        cursor.last_frame_rgba is not None
-                        and cursor.last_pts_sec >= 0.0
-                        and t >= cursor.last_pts_sec
-                    ):
-                        return cursor.last_frame_rgba
                     return None
 
                 pw, ph = compute_proxy_dimensions(
@@ -668,7 +831,30 @@ class ProxyDecoder:
                 local_offset = max(0.0, t - clip.timeline_start)
                 if t >= clip.timeline_end - 1e-6:
                     local_offset = min(local_offset, max(0.0, clip.duration - half_frame))
-                src_time = 0.0 if is_image else (clip.source_in + local_offset)
+
+                retimed_key = make_retimed_preview_key(
+                    clip,
+                    fps=project.fps,
+                    rotation=rotation or 0,
+                    max_height=self._max_height,
+                    is_image=bool(is_image),
+                )
+                retimed_path = self.resolve_retimed_proxy(retimed_key)
+                if retimed_path is not None:
+                    decode_path: str | Path = retimed_path
+                    src_time = min(max(0.0, local_offset), max(0.0, clip.duration - half_frame))
+                    decode_rotation: int | None = 0
+                    cursor_id = f"retimed:{clip.id}"
+                else:
+                    decode_path = clip.source_path
+                    sample_t = t
+                    if not is_image and clip.reversed and local_offset < half_frame and clip.duration > half_frame:
+                        sample_t = min(clip.timeline_end, clip.timeline_start + half_frame)
+                    src_time = clip_timeline_to_source_time(clip, sample_t, is_image=bool(is_image))
+                    decode_rotation = rotation
+                    cursor_id = f"clip:{clip.id}"
+
+                matte_src_time = clip_timeline_to_source_time(clip, t, is_image=bool(is_image))
 
                 cutout_cfg = clip.cutout if clip.cutout.enabled else None
                 matte_path: Path | None = None
@@ -684,19 +870,20 @@ class ProxyDecoder:
                     if m_path.is_file():
                         matte_path = m_path
                         matte_is_image = bool(is_image or (m_path.suffix.lower() in IMAGE_EXTENSIONS))
-                        matte_time = 0.0 if (is_image or matte_is_image) else src_time
+                        matte_time = 0.0 if (is_image or matte_is_image) else matte_src_time
                         matte_cursor_id = f"matte:{clip.id}"
 
                 specs.append(
                     _LayerDecodeSpec(
                         clip=clip,
+                        decode_path=decode_path,
                         is_image=bool(is_image),
-                        rotation=rotation,
+                        rotation=decode_rotation,
                         eval_opacity=eval_opacity,
                         eval_transform=evaluate_clip_transform(clip, t),
                         local_offset=local_offset,
                         src_time=src_time,
-                        cursor_id=f"clip:{clip.id}",
+                        cursor_id=cursor_id,
                         cutout_cfg=cutout_cfg,
                         matte_path=matte_path,
                         matte_is_image=matte_is_image,
@@ -714,7 +901,7 @@ class ProxyDecoder:
         if stream_task_count <= 1:
             spec = specs[0]
             rgba = self.decode_frame(
-                spec.clip.source_path,
+                spec.decode_path,
                 spec.src_time,
                 is_image=spec.is_image,
                 rotation=spec.rotation,
@@ -754,7 +941,7 @@ class ProxyDecoder:
             rgb_futures.append(
                 self._executor.submit(
                     self.decode_frame,
-                    spec.clip.source_path,
+                    spec.decode_path,
                     spec.src_time,
                     is_image=spec.is_image,
                     rotation=spec.rotation,

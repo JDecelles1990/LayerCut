@@ -1702,6 +1702,174 @@ def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget
         assert win.inspector._track_error_label.isVisible() is True
         assert "no matching hand" in win.inspector._track_error_label.text().lower()
         assert win.undo_stack.count() == undo_before_empty
+
+        # --- Milestone 8 UI & Safeguard #1-#3 checks ---
+        # Rule #8: window minimumSizeHint height must stay <= 700 with Speed & 10-param ColorGrade cards
+        assert win.minimumSizeHint().height() <= 700
+
+        # Select V1 clip and test Speed (0.5x), SmoothSlowMo StrEnum marshaling (Rule #6), Reverse, & 6 new ColorGrade controls
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        called_retimed: list[tuple[str, float, bool]] = []
+        block_worker = threading.Event()
+        worker_entered = threading.Event()
+
+        def _fake_retimed_gen(source_path, clip_obj, *, media_info=None, fps=30, cancel_event=None, **_kw):
+            called_retimed.append((clip_obj.id, clip_obj.speed, clip_obj.reversed))
+            worker_entered.set()
+            # Keep thread active briefly until cancelled on rapid toggle or shutdown
+            for _ in range(50):
+                if cancel_event is not None and cancel_event.is_set():
+                    from layercut.preview.proxy_generator import ProxyCancelledError
+                    raise ProxyCancelledError("cancelled")
+                if block_worker.is_set():
+                    break
+                time.sleep(0.01)
+            from layercut.preview.proxy_decoder import make_retimed_preview_key
+            k = make_retimed_preview_key(clip_obj, fps=fps, is_image=False)
+            assert k is not None
+            return k, bg_path
+
+        win.inspector.set_retimed_preview_factory(_fake_retimed_gen)
+        undo_before_m8 = win.undo_stack.count()
+        win.inspector._speed_spin.setValue(0.5)
+        app.processEvents()
+        assert v1_clip.speed == pytest.approx(0.5)
+        assert win.inspector._smooth_combo.isEnabled() is True
+
+        opt_idx = win.inspector._smooth_combo.findData("optical_flow")
+        assert opt_idx >= 0
+        win.inspector._smooth_combo.setCurrentIndex(opt_idx)
+        app.processEvents()
+        from layercut.core.models import SmoothSlowMoMode
+        assert v1_clip.smooth_slow_mo is SmoothSlowMoMode.OPTICAL_FLOW
+
+        win.inspector._reverse_check.setChecked(True)
+        app.processEvents()
+        assert v1_clip.reversed is True
+        assert "REV" in win.inspector._speed_badge.text()
+
+        # Expanded ColorGrade controls update model cleanly
+        win.inspector._brightness_slider.setValue(20)
+        win.inspector._temperature_slider.setValue(-30)
+        win.inspector._tint_slider.setValue(15)
+        win.inspector._highlights_slider.setValue(-25)
+        win.inspector._shadows_slider.setValue(35)
+        win.inspector._sharpness_slider.setValue(40)
+        app.processEvents()
+        assert v1_clip.color_grade.brightness == pytest.approx(0.20)
+        assert v1_clip.color_grade.temperature == pytest.approx(-0.30)
+        assert v1_clip.color_grade.tint == pytest.approx(0.15)
+        assert v1_clip.color_grade.highlights == pytest.approx(-0.25)
+        assert v1_clip.color_grade.shadows == pytest.approx(0.35)
+        assert v1_clip.color_grade.sharpness == pytest.approx(0.40)
+        assert win.undo_stack.count() > undo_before_m8
+
+        # Pump Qt event loop briefly for the 150ms debounced retimed preview worker to start
+        deadline_w = time.monotonic() + 2.0
+        while time.monotonic() < deadline_w and not worker_entered.is_set():
+            app.processEvents()
+            time.sleep(0.01)
+        assert worker_entered.is_set()
+        block_worker.set()
+        if win.inspector._retimed_worker is not None:
+            win.inspector._retimed_worker.wait(2000)
+        app.processEvents()
+
+        # Safeguard #1: focused QLineEdit / QSpinBox preserves Ctrl+C / Ctrl+V without copying timeline clip
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+
+        win.timeline.select_callout(callout.id)
+        app.processEvents()
+        le = win.inspector._callout_text_edit
+        le.setFocus()
+        le.setText("FocusText")
+        app.processEvents()
+        prev_clipboard_kind = win.timeline._clipboard_kind
+        # Invoke &Edit Copy/Paste handlers while QLineEdit has focus -> copies/pastes text, NOT timeline callout!
+        assert win._focused_editable_widget() is le
+        copy_log: list[str] = []
+        paste_log: list[int] = []
+        orig_copy = le.copy
+        orig_paste = le.paste
+
+        def _wrapped_copy() -> None:
+            copy_log.append(le.selectedText())
+            orig_copy()
+
+        def _wrapped_paste() -> None:
+            paste_log.append(1)
+            orig_paste()
+
+        le.copy = _wrapped_copy  # type: ignore[method-assign]
+        le.paste = _wrapped_paste  # type: ignore[method-assign]
+        try:
+            le.setFocus()
+            le.selectAll()
+            win._on_edit_copy_triggered()
+            app.processEvents()
+            assert copy_log == ["FocusText"]
+            assert win.timeline._clipboard_kind == prev_clipboard_kind
+
+            le.setText("")
+            win._on_edit_paste_triggered()
+            app.processEvents()
+            assert paste_log == [1]
+            assert win.timeline._clipboard_kind == prev_clipboard_kind
+            if app.clipboard().text() == "FocusText":
+                assert le.text() == "FocusText"
+        finally:
+            le.copy = orig_copy  # type: ignore[method-assign]
+            le.paste = orig_paste  # type: ignore[method-assign]
+
+        # Focused QLineEdit + Ctrl+C / Ctrl+V KeyPress event must NOT be consumed by MainWindow.eventFilter
+        le.setText("FocusText")
+        le.selectAll()
+        ev_copy = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        ev_paste = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        assert win.eventFilter(le, ev_copy) is False
+        assert win.eventFilter(le, ev_paste) is False
+        assert win.timeline._clipboard_kind == prev_clipboard_kind
+        le.clearFocus()
+
+        # Focused QDoubleSpinBox also bypasses timeline Ctrl+C/V/D shortcuts
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        win.inspector._speed_spin.setFocus()
+        app.processEvents()
+        assert win._focused_editable_widget() is win.inspector._speed_spin
+        ev_spin_copy = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        assert win.eventFilter(win.inspector._speed_spin, ev_spin_copy) is False
+        win.inspector._speed_spin.clearFocus()
+
+        # Unfocused timeline Ctrl+C, Ctrl+V, Ctrl+D & Track duplicate work with Undo/Redo
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        v1_count_before = len(win.project.tracks[0].clips)
+        assert win.timeline.copy_selected() is True
+        assert win.timeline.duplicate_selected() is True
+        app.processEvents()
+        assert len(win.project.tracks[0].clips) == v1_count_before + 1
+        win.undo_stack.undo()
+        app.processEvents()
+        assert len(win.project.tracks[0].clips) == v1_count_before
+
+        # Safeguard #2: still-image clip disables Speed, Reverse, & Smooth Slow-Mo UI controls
+        from PySide6.QtGui import QImage
+        png_path = tmp_path / "still_guard.png"
+        img = QImage(64, 64, QImage.Format.Format_RGBA8888)
+        img.fill(Qt.GlobalColor.darkCyan)
+        assert img.save(str(png_path), "PNG")
+        still_clip = Clip(id="still-m8", source_path=str(png_path), timeline_start=12.0, duration=2.0)
+        win.project.tracks[0].clips.append(still_clip)
+        win.media_bin.import_paths([str(png_path)])
+        win._sync_all_views(select_clip_id="still-m8")
+        app.processEvents()
+        assert win.inspector._speed_slider.isEnabled() is False
+        assert win.inspector._reverse_check.isEnabled() is False
+        assert win.inspector._smooth_combo.isEnabled() is False
+        assert "Image" in win.inspector._speed_badge.text()
     finally:
         win.close()
         app.processEvents()

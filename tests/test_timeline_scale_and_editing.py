@@ -44,6 +44,15 @@ from layercut.core.editing import (
     update_marker,
     upsert_callout_keyframe,
     upsert_clip_keyframe,
+    clone_clip,
+    copy_track_clips,
+    duplicate_callout,
+    duplicate_clip,
+    duplicate_track_to_next_free,
+    paste_clip_to_track,
+    paste_track_clips,
+    set_clip_reversed,
+    set_clip_speed,
 )
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
@@ -465,3 +474,92 @@ def test_split_clip_deep_copies_color_grade_and_video_fx_and_beat_marker_helpers
     assert clear_beat_markers(project) == 2
     assert project.markers == [manual]
     assert clear_beat_markers(project) == 0
+
+
+def test_speed_reverse_trim_split_and_copy_paste_duplicate_ops() -> None:
+    from layercut.core.models import CanvasCallout, Transform, TransformKeyframe
+
+    project = create_default_project()
+    clip = Clip(
+        id="c1",
+        source_path="vid.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        source_in=1.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=0.0, scale=1.0, opacity=1.0),
+            TransformKeyframe(time_offset=4.0, offset_x=100.0, scale=1.5, opacity=0.5),
+        ],
+    )
+    blocker = Clip(id="blk", source_path="other.mp4", timeline_start=6.0, duration=2.0)
+    project.tracks[0].clips.extend([clip, blocker])
+
+    # Still-image guard on speed & reverse helpers
+    assert set_clip_speed(project, "c1", 2.0, is_image=True) is False
+    assert set_clip_reversed(project, "c1", True, is_image=True) is False
+
+    # 2x speed halves duration & retimes keyframes proportionally
+    assert set_clip_speed(project, "c1", 2.0) is True
+    assert clip.duration == pytest.approx(2.0)
+    assert clip.keyframes[1].time_offset == pytest.approx(2.0)
+
+    # 0.25x would need 16s duration, clamped cleanly against right neighbor at t=6.0
+    assert set_clip_speed(project, "c1", 0.25) is True
+    assert clip.speed == pytest.approx(0.25)
+    assert clip.duration == pytest.approx(6.0)
+    assert clip.timeline_end == pytest.approx(6.0)
+
+    # Reset to clean 2x reversed clip without blocker for trim & split continuity verification
+    project.tracks[0].clips.remove(blocker)
+    clip.timeline_start = 1.0
+    clip.duration = 2.0
+    clip.source_in = 1.0
+    clip.speed = 2.0
+    assert set_clip_reversed(project, "c1", True) is True
+    # clip consumes source [1.0, 5.0] played 5.0 -> 1.0 over timeline [1.0, 3.0]
+    assert trim_clip_left(project, "c1", 1.5, max_source_duration=8.0) is True
+    # dropping top 0.5s*2 = 1.0s keeps source_in=1.0, span=3.0 (plays 4.0 -> 1.0 over [1.5, 3.0])
+    assert clip.duration == pytest.approx(1.5)
+    assert clip.source_in == pytest.approx(1.0)
+    assert trim_clip_right(project, "c1", 2.5, max_source_duration=8.0) is True
+    # dropping tail 0.5s*2 = 1.0s raises source_in to 2.0 (plays 4.0 -> 2.0 over [1.5, 2.5])
+    assert clip.duration == pytest.approx(1.0)
+    assert clip.source_in == pytest.approx(2.0)
+
+    split_rev = split_clip_at_playhead(project, "c1", 1.9)
+    assert split_rev is not None
+    left, right = split_rev
+    # left plays 4.0 -> 3.2 (source_in=3.2, dur=0.4); right plays 3.2 -> 2.0 (source_in=2.0, dur=0.6)
+    assert left.reversed is True and right.reversed is True
+    assert left.speed == pytest.approx(2.0) and right.speed == pytest.approx(2.0)
+    assert left.source_in == pytest.approx(3.2)
+    assert right.source_in == pytest.approx(2.0)
+
+    # Copy / Paste / Duplicate clip, callout, and whole track
+    cloned = clone_clip(left, timeline_start=5.0)
+    assert cloned.id != left.id
+    assert cloned.reversed is True and cloned.speed == pytest.approx(2.0)
+
+    dup = duplicate_clip(project, right.id)
+    assert dup is not None
+    assert dup.timeline_start >= right.timeline_end - 1e-6
+
+    pasted_v2 = paste_clip_to_track(project, 1, left, 0.0)
+    assert pasted_v2 is not None and pasted_v2 in project.tracks[1].clips
+
+    co = CanvasCallout(id="co1", text="Hi", timeline_start=0.0, duration=1.5)
+    project.callouts.append(co)
+    dup_co = duplicate_callout(project, "co1")
+    assert dup_co is not None and dup_co.timeline_start == pytest.approx(1.5)
+
+    snaps = copy_track_clips(project, 0)
+    assert len(snaps) == 3
+    pasted_v3 = paste_track_clips(project, 2, snaps, start_offset=10.0)
+    assert len(pasted_v3) == 3
+    assert min(c.timeline_start for c in pasted_v3) == pytest.approx(10.0)
+
+    dup_tr_res = duplicate_track_to_next_free(project, 0)
+    assert dup_tr_res is not None
+    target_idx, dup_track_clips = dup_tr_res
+    assert target_idx == 3
+    assert len(dup_track_clips) == 3

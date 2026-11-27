@@ -7,8 +7,33 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
+from layercut.main import configure_default_surface_format
 from layercut.paths import find_ffmpeg, subprocess_creationflags
+
+_SESSION_QAPP: QApplication | None = None
+
+
+def pytest_configure(config: object) -> None:
+    """Initialize Qt QApplication (and Win32 STA/OLE) before collecting COM-heavy test modules."""
+    del config
+    global _SESSION_QAPP
+    if _SESSION_QAPP is None:
+        configure_default_surface_format()
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication([])
+        assert isinstance(app, QApplication)
+        _SESSION_QAPP = app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_session_qapp() -> QApplication:
+    """Return the session-scoped QApplication instance."""
+    pytest_configure(None)
+    assert _SESSION_QAPP is not None
+    return _SESSION_QAPP
 
 
 @pytest.fixture

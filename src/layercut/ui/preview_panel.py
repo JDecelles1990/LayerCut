@@ -389,6 +389,11 @@ class PreviewPanel(QFrame):
         """Hot-swap a finished upright editing proxy into the preview decoder."""
         self._worker.register_proxy(source_path, proxy_path)
 
+    def register_retimed_proxy(self, cache_key: Any, proxy_path: str) -> None:
+        """Hot-swap a finished retimed/reversed preview cache and refresh frame."""
+        self._worker.register_retimed_proxy(cache_key, proxy_path)
+        self.request_refresh()
+
     def set_use_proxies(self, enabled: bool) -> None:
         """Toggle fast editing proxy decoding and refresh preview."""
         self._worker.set_use_proxies(enabled)

@@ -22,6 +22,7 @@ from layercut.core.models import (
     HandSide,
     Project,
     ResolutionPreset,
+    SmoothSlowMoMode,
     TimelineMarker,
     Track,
     TrackKind,
@@ -29,6 +30,8 @@ from layercut.core.models import (
     Transform,
     TransformKeyframe,
     VideoFx,
+    clip_source_span,
+    clip_timeline_to_source_time,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_callout_state,
@@ -499,5 +502,67 @@ def test_color_grade_video_fx_and_marker_kind_validation_and_compat() -> None:
     legacy_clip = Clip.from_dict({"source_path": "old.mp4", "duration": 2.0})
     assert legacy_clip.color_grade.is_identity is True
     assert legacy_clip.video_fx.is_identity is True
+    assert legacy_clip.speed == pytest.approx(1.0)
+    assert legacy_clip.reversed is False
+    assert legacy_clip.smooth_slow_mo is SmoothSlowMoMode.OFF
+    assert legacy_clip.preserve_pitch is True
     legacy_marker = TimelineMarker.from_dict({"time_sec": 1.5, "label": "Old"})
     assert legacy_marker.kind == "manual"
+
+
+def test_expanded_color_grade_and_clip_speed_reverse_round_trip() -> None:
+    cg = ColorGrade(
+        exposure=0.25,
+        contrast=1.2,
+        saturation=1.15,
+        vignette=0.35,
+        brightness=-0.2,
+        temperature=0.45,
+        tint=-0.15,
+        highlights=-0.3,
+        shadows=0.5,
+        sharpness=0.6,
+    )
+    assert cg.is_identity is False
+    cg_rt = ColorGrade.from_dict(cg.to_dict())
+    assert cg_rt == cg
+
+    for bad_kw in (
+        {"brightness": 1.2},
+        {"temperature": -1.2},
+        {"tint": 1.2},
+        {"highlights": -1.2},
+        {"shadows": 1.2},
+        {"sharpness": -0.1},
+        {"sharpness": 1.1},
+    ):
+        with pytest.raises(ValueError):
+            ColorGrade(**bad_kw)
+
+    for bad_spd in (0.1, 8.5):
+        with pytest.raises(ValueError):
+            Clip(source_path="vid.mp4", duration=2.0, speed=bad_spd)
+
+    clip = Clip(
+        source_path="vid.mp4",
+        timeline_start=1.0,
+        duration=4.0,
+        source_in=2.0,
+        speed=0.5,
+        reversed=True,
+        smooth_slow_mo=SmoothSlowMoMode.OPTICAL_FLOW,
+        preserve_pitch=False,
+    )
+    rt = Clip.from_dict(clip.to_dict())
+    assert rt == clip
+    assert clip_source_span(clip, is_image=False) == pytest.approx(2.0)
+    assert clip_source_span(clip, is_image=True) == pytest.approx(4.0)
+    assert clip_timeline_to_source_time(clip, 1.0, is_image=False) == pytest.approx(4.0)
+    assert clip_timeline_to_source_time(clip, 3.0, is_image=False) == pytest.approx(3.0)
+    assert clip_timeline_to_source_time(clip, 5.0, is_image=False) == pytest.approx(2.0)
+    assert clip_timeline_to_source_time(clip, 3.0, is_image=True) == pytest.approx(0.0)
+
+    fwd = Clip(source_path="vid.mp4", timeline_start=0.0, duration=1.5, source_in=1.0, speed=2.0)
+    assert clip_timeline_to_source_time(fwd, 0.0) == pytest.approx(1.0)
+    assert clip_timeline_to_source_time(fwd, 0.75) == pytest.approx(2.5)
+    assert clip_timeline_to_source_time(fwd, 1.5) == pytest.approx(4.0)

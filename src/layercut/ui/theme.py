@@ -230,10 +230,21 @@ QPushButton#aiActionButton:disabled {
     border-color: #242934;
 }
 
-QFrame#trackCard, QFrame#colorCard, QFrame#fxCard, QFrame#beatCard {
+QFrame#trackCard, QFrame#colorCard, QFrame#fxCard, QFrame#beatCard, QFrame#speedCard {
     background-color: #111827;
     border: 1px solid #334155;
     border-radius: 6px;
+}
+
+QLabel#speedBadgeLabel {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 10px;
+    font-weight: 600;
+    color: #bae6fd;
+    background-color: #0c4a6e;
+    border: 1px solid #0284c7;
+    border-radius: 4px;
+    padding: 2px 6px;
 }
 
 QFrame#beatCard {

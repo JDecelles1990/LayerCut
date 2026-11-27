@@ -246,11 +246,38 @@ in vec2 v_uv;
 out vec4 fragColor;
 
 uniform sampler2D u_src_tex;
-uniform vec4 u_color_params;
+uniform vec4 u_color_params;   // (exposure_gain, contrast, saturation, vignette)
+uniform vec4 u_color_params2;  // (brightness_offset, wb_r, wb_g, wb_b)
+uniform vec4 u_color_params3;  // (highlights_amt, shadows_amt, sharpness_amt, 0.0)
+uniform vec4 u_color_texel;    // (1.0/w, 1.0/h, 0.5/w, 0.5/h)
 
 void main() {
     vec4 src = texture(u_src_tex, v_uv);
-    vec3 rgb = clamp((src.rgb * u_color_params.x - vec3(0.5)) * u_color_params.y + vec3(0.5), 0.0, 1.0);
+    vec3 rgb = src.rgb;
+    if (u_color_params3.z > 1e-6) {
+        vec2 step_uv = u_color_texel.xy;
+        vec2 uv_min = u_color_texel.zw;
+        vec2 uv_max = vec2(1.0) - uv_min;
+        vec3 acc = vec3(0.0);
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec2 suv = clamp(v_uv + vec2(float(dx), float(dy)) * step_uv, uv_min, uv_max);
+                acc += texture(u_src_tex, suv).rgb;
+            }
+        }
+        vec3 blur = acc / 9.0;
+        rgb = clamp(rgb + u_color_params3.z * (rgb - blur), 0.0, 1.0);
+    }
+    rgb = clamp(rgb + vec3(u_color_params2.x), 0.0, 1.0);
+    rgb = clamp(rgb * u_color_params.x, 0.0, 1.0);
+    rgb = clamp(rgb * u_color_params2.yzw, 0.0, 1.0);
+    if (abs(u_color_params3.x) > 1e-6 || abs(u_color_params3.y) > 1e-6) {
+        float luma_t = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        float tonal_delta = u_color_params3.y * (1.0 - luma_t) * (1.0 - luma_t)
+                          + u_color_params3.x * luma_t * luma_t;
+        rgb = clamp(rgb + vec3(tonal_delta), 0.0, 1.0);
+    }
+    rgb = clamp((rgb - vec3(0.5)) * u_color_params.y + vec3(0.5), 0.0, 1.0);
     float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
     rgb = clamp(mix(vec3(luma), rgb, u_color_params.z), 0.0, 1.0);
     if (u_color_params.w > 1e-6) {
@@ -593,6 +620,7 @@ class GLCompositorRenderer:
         h: int,
         uniform_name: str,
         uniform_vec4: QVector4D,
+        extra_vec4s: dict[str, QVector4D] | None = None,
     ) -> None:
         assert self._vao is not None
         dst_fbo.bind()
@@ -602,6 +630,11 @@ class GLCompositorRenderer:
         self._bind_fbo_tex_clamped(gl, 0, src_tex_id)
         prog.setUniformValue(prog.uniformLocation("u_src_tex"), 0)
         prog.setUniformValue(prog.uniformLocation(uniform_name), uniform_vec4)
+        if extra_vec4s:
+            for uname, uval in extra_vec4s.items():
+                loc = prog.uniformLocation(uname)
+                if loc >= 0:
+                    prog.setUniformValue(loc, uval)
         gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         gl.glBindTexture(_GL_TEXTURE_2D, 0)
         prog.release()
@@ -642,6 +675,10 @@ class GLCompositorRenderer:
             dst_fbo, alt_fbo = alt_fbo, dst_fbo
 
         if not cg.is_identity:
+            inv_w = 1.0 / float(max(1, src_w))
+            inv_h = 1.0 / float(max(1, src_h))
+            temp = float(cg.temperature)
+            tint = float(cg.tint)
             self._run_fx_quad(
                 gl,
                 self._color_grade_prog,
@@ -656,6 +693,26 @@ class GLCompositorRenderer:
                     float(cg.saturation),
                     float(cg.vignette),
                 ),
+                extra_vec4s={
+                    "u_color_params2": QVector4D(
+                        float(0.25 * float(cg.brightness)),
+                        float(1.0 + 0.18 * temp + 0.08 * tint),
+                        float(1.0 - 0.14 * tint),
+                        float(1.0 - 0.18 * temp + 0.08 * tint),
+                    ),
+                    "u_color_params3": QVector4D(
+                        float(0.22 * float(cg.highlights)),
+                        float(0.22 * float(cg.shadows)),
+                        float(1.5 * float(cg.sharpness)),
+                        0.0,
+                    ),
+                    "u_color_texel": QVector4D(
+                        inv_w,
+                        inv_h,
+                        0.5 * inv_w,
+                        0.5 * inv_h,
+                    ),
+                },
             )
             _swap_dst()
 
@@ -1346,6 +1403,20 @@ class PreviewDecodeWorker(QThread):
                 self._prefetch_buffer.clear()
                 self._next_prefetch_idx = self._playhead_frame_idx
                 self._wake.set()
+
+    def register_retimed_proxy(
+        self,
+        cache_key: Any,
+        proxy_path: str | Path,
+    ) -> None:
+        """Bind a background retimed/reversed preview cache and flush prefetched frames."""
+        if not self._decoder.register_retimed_proxy(cache_key, proxy_path):
+            return
+        with self._lock:
+            self._prefetch_buffer.clear()
+            if self._play_active:
+                self._next_prefetch_idx = self._playhead_frame_idx
+            self._wake.set()
 
     def set_use_proxies(self, enabled: bool) -> None:
         """Toggle fast editing proxies and flush buffered frames cleanly."""

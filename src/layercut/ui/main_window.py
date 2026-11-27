@@ -185,6 +185,20 @@ class MainWindow(QMainWindow):
         redo_act.setShortcut(QKeySequence("Ctrl+Y"))
         edit_menu.addAction(redo_act)
 
+        edit_menu.addSeparator()
+
+        copy_act = QAction("Copy\tCtrl+C", self)
+        copy_act.triggered.connect(self._on_edit_copy_triggered)
+        edit_menu.addAction(copy_act)
+
+        paste_act = QAction("Paste\tCtrl+V", self)
+        paste_act.triggered.connect(self._on_edit_paste_triggered)
+        edit_menu.addAction(paste_act)
+
+        dup_act = QAction("Duplicate\tCtrl+D", self)
+        dup_act.triggered.connect(self._on_edit_duplicate_triggered)
+        edit_menu.addAction(dup_act)
+
         split_act = QAction("Split Clip at Playhead", self)
         split_act.triggered.connect(self._timeline.split_selected_at_playhead)
         timeline_menu.addAction(split_act)
@@ -288,19 +302,33 @@ class MainWindow(QMainWindow):
         self._inspector.clearBeatsRequested.connect(self._on_clear_beats_requested)
         self._inspector.beatBusyChanged.connect(self._timeline.set_beat_sync_busy)
         self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
+        self._inspector.retimedProxyReady.connect(self._preview_panel.register_retimed_proxy)
         self._inspector.statusMessage.connect(self.statusBar().showMessage)
+
+    def _focused_editable_widget(self) -> QWidget | None:
+        focus = QApplication.focusWidget() or self.focusWidget()
+        if isinstance(focus, (QAbstractSpinBox, QLineEdit, QTextEdit, QPlainTextEdit)):
+            return focus
+        return None
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if (
             event.type() == QEvent.Type.KeyPress
             and self.isActiveWindow()
-            and not isinstance(
-                QApplication.focusWidget(),
-                (QAbstractSpinBox, QLineEdit, QTextEdit, QPlainTextEdit),
-            )
+            and self._focused_editable_widget() is None
         ):
             key = event.key()  # type: ignore[attr-defined]
             mods = event.modifiers()  # type: ignore[attr-defined]
+            if mods == Qt.KeyboardModifier.ControlModifier:
+                if key == Qt.Key.Key_C:
+                    self._timeline.copy_selected()
+                    return True
+                if key == Qt.Key.Key_V:
+                    self._timeline.paste_copied()
+                    return True
+                if key == Qt.Key.Key_D:
+                    self._timeline.duplicate_selected()
+                    return True
             if mods == Qt.KeyboardModifier.NoModifier:
                 if key == Qt.Key.Key_Space:
                     self._preview_panel.toggle_play()
@@ -340,6 +368,35 @@ class MainWindow(QMainWindow):
                     self._timeline.delete_selected()
                     return True
         return super().eventFilter(watched, event)
+
+    def _on_edit_copy_triggered(self) -> None:
+        focus = self._focused_editable_widget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            focus.copy()
+            return
+        if isinstance(focus, QAbstractSpinBox):
+            le = focus.lineEdit()
+            if le is not None:
+                le.copy()
+            return
+        self._timeline.copy_selected()
+
+    def _on_edit_paste_triggered(self) -> None:
+        focus = self._focused_editable_widget()
+        if isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            focus.paste()
+            return
+        if isinstance(focus, QAbstractSpinBox):
+            le = focus.lineEdit()
+            if le is not None:
+                le.paste()
+            return
+        self._timeline.paste_copied()
+
+    def _on_edit_duplicate_triggered(self) -> None:
+        if self._focused_editable_widget() is not None:
+            return
+        self._timeline.duplicate_selected()
 
     def _update_window_title(self) -> None:
         suffix = f" — {self._project_path.name}" if self._project_path else ""

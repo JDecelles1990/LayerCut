@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,9 @@ from typing import Any
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
     MAX_AUDIO_TRACKS,
+    MAX_CLIP_SPEED,
     MAX_VIDEO_TRACKS,
+    MIN_CLIP_SPEED,
     BlendMode,
     CalloutStyle,
     CanvasCallout,
@@ -18,12 +21,14 @@ from layercut.core.models import (
     CutoutEffect,
     Project,
     ResolutionPreset,
+    SmoothSlowMoMode,
     TimelineMarker,
     Track,
     TrackKind,
     Transform,
     TransformKeyframe,
     VideoFx,
+    clip_source_span,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_clip_opacity,
@@ -237,6 +242,7 @@ def trim_clip_left(
     clip_id: str,
     desired_start: float,
     *,
+    max_source_duration: float | None = None,
     is_image: bool = False,
     min_duration: float = 1.0 / 30.0,
 ) -> bool:
@@ -255,7 +261,18 @@ def trim_clip_left(
         ),
         default=0.0,
     )
-    source_bound = 0.0 if is_image else (clip.timeline_start - clip.source_in)
+    speed = 1.0 if is_image else clip.speed
+    if is_image:
+        source_bound = 0.0
+    elif clip.reversed:
+        if max_source_duration is None or max_source_duration <= 0.0:
+            source_bound = 0.0
+        else:
+            max_span = max(min_duration * speed, float(max_source_duration) - clip.source_in)
+            source_bound = old_end - (max_span / speed)
+    else:
+        source_bound = clip.timeline_start - (clip.source_in / speed)
+
     min_start = max(0.0, left_bound, source_bound)
     max_start = old_end - min_duration
     if min_start > max_start + EPSILON:
@@ -278,7 +295,10 @@ def trim_clip_left(
 
     clip.timeline_start = new_start
     clip.duration = new_duration
-    clip.source_in = 0.0 if is_image else max(0.0, clip.source_in + delta)
+    if is_image:
+        clip.source_in = 0.0
+    elif not clip.reversed:
+        clip.source_in = max(0.0, clip.source_in + delta * speed)
     return True
 
 
@@ -305,10 +325,20 @@ def trim_clip_right(
         ),
         default=float("inf"),
     )
-    if is_image or max_source_duration is None or max_source_duration <= 0.0:
+    speed = 1.0 if is_image else clip.speed
+    old_source_end = clip.source_in + clip.duration * speed
+    if is_image:
+        source_max_end = float("inf")
+    elif clip.reversed:
+        max_dur = max(min_duration, old_source_end / speed)
+        source_max_end = clip.timeline_start + max_dur
+    elif max_source_duration is None or max_source_duration <= 0.0:
         source_max_end = float("inf")
     else:
-        available_from_in = max(min_duration, float(max_source_duration) - clip.source_in)
+        available_from_in = max(
+            min_duration,
+            (float(max_source_duration) - clip.source_in) / speed,
+        )
         source_max_end = clip.timeline_start + available_from_in
 
     min_end = clip.timeline_start + min_duration
@@ -330,6 +360,8 @@ def trim_clip_right(
         )
 
     clip.duration = new_duration
+    if not is_image and clip.reversed:
+        clip.source_in = max(0.0, old_source_end - new_duration * speed)
     return True
 
 
@@ -353,7 +385,16 @@ def split_clip_at_playhead(
 
     left_duration = cut - clip.timeline_start
     right_duration = clip.timeline_end - cut
-    right_source_in = 0.0 if is_image else (clip.source_in + left_duration)
+    speed = 1.0 if is_image else clip.speed
+    if is_image:
+        left_source_in = 0.0
+        right_source_in = 0.0
+    elif clip.reversed:
+        right_source_in = clip.source_in
+        left_source_in = clip.source_in + right_duration * speed
+    else:
+        left_source_in = clip.source_in
+        right_source_in = clip.source_in + left_duration * speed
 
     cut_tf = evaluate_clip_transform(clip, cut)
     cut_op = evaluate_clip_opacity(clip, cut)
@@ -434,6 +475,7 @@ def split_clip_at_playhead(
         right_opacity = clip.opacity
 
     clip.duration = left_duration
+    clip.source_in = left_source_in
     clip.keyframes = left_kfs
     right_clip = Clip(
         source_path=clip.source_path,
@@ -450,6 +492,10 @@ def split_clip_at_playhead(
         cutout=CutoutEffect.from_dict(clip.cutout.to_dict()),
         color_grade=ColorGrade.from_dict(clip.color_grade.to_dict()),
         video_fx=VideoFx.from_dict(clip.video_fx.to_dict()),
+        speed=clip.speed,
+        reversed=clip.reversed,
+        smooth_slow_mo=clip.smooth_slow_mo,
+        preserve_pitch=clip.preserve_pitch,
     )
     track.clips.append(right_clip)
     track.clips.sort(key=lambda c: (c.timeline_start, c.id))
@@ -1141,3 +1187,234 @@ def delete_callout(project: Project, callout_id: str) -> bool:
     before = len(project.callouts)
     project.callouts = [c for c in project.callouts if c.id != callout_id]
     return len(project.callouts) < before
+
+
+def set_clip_speed(
+    project: Project,
+    clip_id: str,
+    new_speed: float,
+    *,
+    is_image: bool = False,
+    min_duration: float = 1.0 / 30.0,
+) -> bool:
+    """Update clip playback speed (0.25x..8.0x), retiming duration, keyframes, and non-overlap bounds."""
+    found = find_clip_and_track(project, clip_id)
+    if found is None or is_image:
+        return False
+
+    track, clip = found
+    target_speed = min(MAX_CLIP_SPEED, max(MIN_CLIP_SPEED, float(new_speed)))
+    old_duration = clip.duration
+    span = clip_source_span(clip, is_image=False)
+    desired_duration = max(float(min_duration), span / target_speed)
+
+    right_bound = min(
+        (
+            c.timeline_start
+            for c in track.clips
+            if c.id != clip.id and c.timeline_start >= clip.timeline_end - EPSILON
+        ),
+        default=float("inf"),
+    )
+    if right_bound < float("inf"):
+        max_dur = max(float(min_duration), right_bound - clip.timeline_start)
+        new_duration = min(desired_duration, max_dur)
+    else:
+        new_duration = desired_duration
+
+    old_source_end = clip.source_in + span
+    if clip.reversed and new_duration < desired_duration - EPSILON:
+        clip.source_in = max(0.0, old_source_end - new_duration * target_speed)
+
+    if clip.keyframes and old_duration > EPSILON:
+        ratio = new_duration / old_duration
+        for kf in clip.keyframes:
+            kf.time_offset = min(new_duration, max(0.0, kf.time_offset * ratio))
+        clip.keyframes.sort(key=lambda k: k.time_offset)
+
+    clip.speed = target_speed
+    clip.duration = new_duration
+    return True
+
+
+def set_clip_reversed(
+    project: Project,
+    clip_id: str,
+    reversed_flag: bool,
+    *,
+    is_image: bool = False,
+) -> bool:
+    """Toggle reverse playback on a non-image clip without altering timeline placement."""
+    found = find_clip_and_track(project, clip_id)
+    if found is None or is_image:
+        return False
+    _, clip = found
+    clip.reversed = bool(reversed_flag)
+    return True
+
+
+def clone_clip(
+    clip: Clip,
+    *,
+    timeline_start: float | None = None,
+    new_id: str | None = None,
+) -> Clip:
+    """Return a deep-cloned Clip with a fresh id and optional new timeline_start."""
+    data = clip.to_dict()
+    data["id"] = str(new_id) if new_id else uuid.uuid4().hex
+    if timeline_start is not None:
+        data["timeline_start"] = max(0.0, float(timeline_start))
+    return Clip.from_dict(data)
+
+
+def clone_callout(
+    callout: CanvasCallout,
+    *,
+    timeline_start: float | None = None,
+    attached_clip_id: Any = _UNSET,
+    new_id: str | None = None,
+) -> CanvasCallout:
+    """Return a deep-cloned CanvasCallout with a fresh id and optional placement override."""
+    data = callout.to_dict()
+    data["id"] = str(new_id) if new_id else uuid.uuid4().hex
+    if timeline_start is not None:
+        data["timeline_start"] = max(0.0, float(timeline_start))
+    if attached_clip_id is not _UNSET:
+        data["attached_clip_id"] = str(attached_clip_id) if attached_clip_id else None
+    return CanvasCallout.from_dict(data)
+
+
+def _find_non_overlapping_start(
+    track: Track,
+    desired_start: float,
+    duration: float,
+) -> float:
+    """Find earliest start >= max(0.0, desired_start) on track without overlapping existing clips."""
+    candidate = max(0.0, float(desired_start))
+    for existing in sorted(track.clips, key=lambda c: (c.timeline_start, c.timeline_end)):
+        if existing.timeline_end <= candidate + EPSILON:
+            continue
+        if candidate + duration <= existing.timeline_start + EPSILON:
+            break
+        candidate = max(candidate, existing.timeline_end)
+    return candidate
+
+
+def paste_clip_to_track(
+    project: Project,
+    target_track_index: int,
+    template: Clip,
+    desired_start: float,
+) -> Clip | None:
+    """Clone template and insert onto target_track_index at the earliest non-overlapping start >= desired_start."""
+    if not (0 <= target_track_index < len(project.tracks)):
+        return None
+    track = project.tracks[target_track_index]
+    start = _find_non_overlapping_start(track, desired_start, template.duration)
+    pasted = clone_clip(template, timeline_start=start)
+    track.clips.append(pasted)
+    track.clips.sort(key=lambda c: (c.timeline_start, c.id))
+    return pasted
+
+
+def duplicate_clip(project: Project, clip_id: str) -> Clip | None:
+    """Duplicate clip_id immediately after its timeline_end on the same track."""
+    found = find_clip_and_track(project, clip_id)
+    if found is None:
+        return None
+    track, clip = found
+    target_idx = project.tracks.index(track)
+    return paste_clip_to_track(project, target_idx, clip, clip.timeline_end)
+
+
+def duplicate_callout(
+    project: Project,
+    callout_id: str,
+    *,
+    desired_start: float | None = None,
+) -> CanvasCallout | None:
+    """Duplicate callout_id (unattached) at desired_start or immediately after its timeline_end."""
+    callout = find_callout(project, callout_id)
+    if callout is None:
+        return None
+    start = callout.timeline_end if desired_start is None else max(0.0, float(desired_start))
+    cloned = clone_callout(callout, timeline_start=start, attached_clip_id=None)
+    project.callouts.append(cloned)
+    project.callouts.sort(key=lambda c: (c.timeline_start, c.id))
+    return cloned
+
+
+def copy_track_clips(project: Project, track_index: int) -> list[Clip]:
+    """Return deep-copied snapshots of all clips on track_index sorted by timeline_start."""
+    if not (0 <= track_index < len(project.tracks)):
+        return []
+    track = project.tracks[track_index]
+    return [
+        clone_clip(clip)
+        for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id))
+    ]
+
+
+def paste_track_clips(
+    project: Project,
+    target_track_index: int,
+    templates: Sequence[Clip],
+    *,
+    start_offset: float | None = None,
+) -> list[Clip]:
+    """Paste copied track clips onto target_track_index, shifting relative to start_offset if provided."""
+    if not (0 <= target_track_index < len(project.tracks)) or not templates:
+        return []
+    ordered = sorted(templates, key=lambda c: (c.timeline_start, c.id))
+    min_start = ordered[0].timeline_start
+    pasted_list: list[Clip] = []
+    for tmpl in ordered:
+        if start_offset is not None:
+            desired = max(0.0, float(start_offset) + (tmpl.timeline_start - min_start))
+        else:
+            desired = max(0.0, tmpl.timeline_start)
+        pasted = paste_clip_to_track(project, target_track_index, tmpl, desired)
+        if pasted is not None:
+            pasted_list.append(pasted)
+    return pasted_list
+
+
+def find_next_free_track(
+    project: Project,
+    kind: TrackKind,
+    *,
+    after_index: int | None = None,
+) -> int:
+    """Return index of an empty Track of matching kind (preferring after_index), or -1 if none."""
+    empty_indices = [
+        idx
+        for idx, tr in enumerate(project.tracks)
+        if tr.kind is kind and not tr.clips
+    ]
+    if not empty_indices:
+        return -1
+    if after_index is not None:
+        after = [idx for idx in empty_indices if idx > after_index]
+        if after:
+            return after[0]
+    return empty_indices[0]
+
+
+def duplicate_track_to_next_free(
+    project: Project,
+    source_track_index: int,
+) -> tuple[int, list[Clip]] | None:
+    """Copy all clips from source_track_index to the next empty track of matching kind."""
+    if not (0 <= source_track_index < len(project.tracks)):
+        return None
+    src_track = project.tracks[source_track_index]
+    target_idx = find_next_free_track(
+        project,
+        src_track.kind,
+        after_index=source_track_index,
+    )
+    if target_idx < 0:
+        return None
+    templates = copy_track_clips(project, source_track_index)
+    pasted = paste_track_clips(project, target_idx, templates, start_offset=None)
+    return target_idx, pasted

@@ -68,8 +68,48 @@ def apply_clip_effects_cpu(
         contrast = float(color_grade.contrast)
         saturation = float(color_grade.saturation)
         vignette = float(color_grade.vignette)
+        bright_off = 0.25 * float(color_grade.brightness)
+        temp = float(color_grade.temperature)
+        tint = float(color_grade.tint)
+        hi_amt = 0.22 * float(color_grade.highlights)
+        sh_amt = 0.22 * float(color_grade.shadows)
+        sharp_amt = 1.5 * float(color_grade.sharpness)
 
-        rgb = np.clip((cur[..., :3] * gain - 0.5) * contrast + 0.5, 0.0, 1.0)
+        rgb = cur[..., :3]
+        if sharp_amt > 1e-6:
+            padded = np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            acc = np.zeros_like(rgb)
+            for dy in range(3):
+                for dx in range(3):
+                    acc += padded[dy : dy + h, dx : dx + w, :]
+            blur = acc / 9.0
+            rgb = np.clip(rgb + sharp_amt * (rgb - blur), 0.0, 1.0)
+
+        if abs(bright_off) > 1e-6:
+            rgb = np.clip(rgb + bright_off, 0.0, 1.0)
+
+        if abs(gain - 1.0) > 1e-6:
+            rgb = np.clip(rgb * gain, 0.0, 1.0)
+
+        if abs(temp) > 1e-6 or abs(tint) > 1e-6:
+            wb_gains = np.array(
+                [
+                    1.0 + 0.18 * temp + 0.08 * tint,
+                    1.0 - 0.14 * tint,
+                    1.0 - 0.18 * temp + 0.08 * tint,
+                ],
+                dtype=np.float32,
+            )
+            rgb = np.clip(rgb * wb_gains[None, None, :], 0.0, 1.0)
+
+        if abs(hi_amt) > 1e-6 or abs(sh_amt) > 1e-6:
+            luma_t = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+            tonal_delta = sh_amt * (1.0 - luma_t) ** 2 + hi_amt * (luma_t ** 2)
+            rgb = np.clip(rgb + tonal_delta[..., None], 0.0, 1.0)
+
+        if abs(contrast - 1.0) > 1e-6:
+            rgb = np.clip((rgb - 0.5) * contrast + 0.5, 0.0, 1.0)
+
         if abs(saturation - 1.0) > 1e-6:
             luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
             rgb = np.clip(luma[..., None] * (1.0 - saturation) + rgb * saturation, 0.0, 1.0)

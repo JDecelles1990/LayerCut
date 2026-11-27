@@ -31,9 +31,14 @@ from layercut.core.editing import (
     add_clip_to_track,
     add_marker,
     clamp_clip_move,
+    clone_callout,
+    copy_track_clips,
     delete_callout,
     delete_clip,
     delete_marker,
+    duplicate_callout,
+    duplicate_clip,
+    duplicate_track_to_next_free,
     find_adjacent_marker,
     find_callout,
     find_clip_and_track,
@@ -42,6 +47,8 @@ from layercut.core.editing import (
     move_callout,
     move_clip,
     move_marker,
+    paste_clip_to_track,
+    paste_track_clips,
     remove_callout_keyframe_at,
     remove_clip_keyframe_at,
     split_clip_at_playhead,
@@ -62,6 +69,7 @@ from layercut.core.models import (
     Track,
     TrackKind,
     TransformKeyframe,
+    clip_source_span,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
@@ -268,6 +276,18 @@ class _TimelineCanvas(QWidget):
                         return track, clip, "trim_right"
                     return track, clip, "move"
         return None
+
+    def _hit_test_track_header(self, x_px: float, y_px: float) -> tuple[int, Track] | None:
+        if x_px < 0.0 or x_px >= self._scale.header_width_px or y_px < RULER_HEIGHT_PX:
+            return None
+        track = self._track_at_y(y_px)
+        project = self._owner.project
+        if track is None or project is None:
+            return None
+        try:
+            return project.tracks.index(track), track
+        except ValueError:
+            return None
 
     def _snap_targets(
         self,
@@ -621,11 +641,21 @@ class _TimelineCanvas(QWidget):
                             inner_w = max(1.0, rect.width() - 4.0)
                             frac0 = max(0.0, min(1.0, (vis_x0 - inner_left) / inner_w))
                             frac1 = max(frac0, min(1.0, (vis_x1 - inner_left) / inner_w))
-                            vis_in = clip.source_in + frac0 * clip.duration
+                            span = clip_source_span(clip, is_image=False)
+                            if clip.reversed:
+                                vis_in = clip.source_in + (1.0 - frac1) * span
+                            else:
+                                vis_in = clip.source_in + frac0 * span
                             vis_dur = max(1e-6, (frac1 - frac0) * clip.duration)
                             span_px = vis_x1 - vis_x0
                             cols = max(1, int(math.ceil(span_px / 2.0)))
-                            env = wf.slice_for_clip(vis_in, vis_dur, cols)
+                            env = wf.slice_for_clip(
+                                vis_in,
+                                vis_dur,
+                                cols,
+                                speed=clip.speed,
+                                reversed=clip.reversed,
+                            )
                             gain = min(1.5, max(0.0, clip.volume))
                             is_muted = clip.muted or track.muted
                             if is_muted:
@@ -663,6 +693,10 @@ class _TimelineCanvas(QWidget):
                 label = Path(clip.source_path).name
                 if track.kind is TrackKind.VIDEO and clip.blend_mode is not BlendMode.NORMAL:
                     label = f"{label} [{clip.blend_mode.value}]"
+                if clip.reversed:
+                    label = f"{label} [REV]"
+                if abs(clip.speed - 1.0) > 1e-4:
+                    label = f"{label} [{clip.speed:g}x]"
                 if clip.muted or track.muted:
                     label = f"{label} (Muted)"
                 painter.setFont(QFont("Segoe UI", 8))
@@ -1034,11 +1068,12 @@ class _TimelineCanvas(QWidget):
             desired = self._scale.x_to_time(x)
             if self._owner.snap_enabled:
                 desired = self._scale.snap_time(desired, self._snap_targets(exclude_clip_id=clip.id))
-            is_image, _max_dur = self._media_flags(clip.source_path)
+            is_image, max_dur = self._media_flags(clip.source_path)
             if trim_clip_left(
                 project,
                 clip.id,
                 desired,
+                max_source_duration=max_dur,
                 is_image=is_image,
                 min_duration=self._minimum_clip_duration(),
             ):
@@ -1223,9 +1258,16 @@ class _TimelineCanvas(QWidget):
             callout, _mode = callout_hit
             self._owner.select_callout(callout.id)
             menu = QMenu(self)
+            copy_act = menu.addAction("Copy Callout")
+            dup_act = menu.addAction("Duplicate Callout")
+            menu.addSeparator()
             delete_act = menu.addAction("Delete Callout")
             chosen = menu.exec(event.globalPos())
-            if chosen is delete_act:
+            if chosen is copy_act:
+                self._owner.copy_callout_by_id(callout.id)
+            elif chosen is dup_act:
+                self._owner.duplicate_callout_by_id(callout.id)
+            elif chosen is delete_act:
                 self._owner.delete_callout_by_id(callout.id)
             return
 
@@ -1242,6 +1284,67 @@ class _TimelineCanvas(QWidget):
             elif chosen is delete_act:
                 self._owner.delete_clip_keyframe_at_time(clip.id, kf_time)
             return
+
+        header_hit = self._hit_test_track_header(x, y)
+        if header_hit is not None:
+            track_idx, tr = header_hit
+            menu = QMenu(self)
+            copy_tr_act = menu.addAction(f"Copy Track {tr.name}")
+            copy_tr_act.setEnabled(bool(tr.clips))
+            paste_tr_act = menu.addAction(f"Paste Track to {tr.name}")
+            paste_tr_act.setEnabled(self._owner.can_paste_track_to(tr.kind))
+            dup_tr_act = menu.addAction(f"Duplicate Track {tr.name} to Next Free")
+            dup_tr_act.setEnabled(bool(tr.clips))
+            chosen = menu.exec(event.globalPos())
+            if chosen is copy_tr_act:
+                self._owner.copy_track_by_index(track_idx)
+            elif chosen is paste_tr_act:
+                self._owner.paste_track_by_index(track_idx)
+            elif chosen is dup_tr_act:
+                self._owner.duplicate_track_by_index(track_idx)
+            return
+
+        clip_hit = self._hit_test_clip(x, y)
+        if clip_hit is not None:
+            tr, clip, _mode = clip_hit
+            self._owner.select_clip(clip.id)
+            menu = QMenu(self)
+            copy_act = menu.addAction("Copy Clip")
+            dup_act = menu.addAction("Duplicate Clip")
+            split_act = menu.addAction("Split Clip at Playhead")
+            menu.addSeparator()
+            delete_act = menu.addAction("Delete Clip")
+            chosen = menu.exec(event.globalPos())
+            if chosen is copy_act:
+                self._owner.copy_clip_by_id(clip.id)
+            elif chosen is dup_act:
+                self._owner.duplicate_clip_by_id(clip.id)
+            elif chosen is split_act:
+                self._owner.split_selected_at_playhead()
+            elif chosen is delete_act:
+                self._owner.delete_selected_clip()
+            return
+
+        lane_track = self._track_at_y(y) if x >= self._scale.header_width_px else None
+        if lane_track is not None and self._owner.project is not None:
+            click_t = max(0.0, self._scale.x_to_time(x))
+            can_paste_clip = self._owner.can_paste_clip_to(lane_track.kind)
+            can_paste_track = self._owner.can_paste_track_to(lane_track.kind)
+            if can_paste_clip or can_paste_track:
+                try:
+                    t_idx = self._owner.project.tracks.index(lane_track)
+                except ValueError:
+                    t_idx = -1
+                if t_idx >= 0:
+                    menu = QMenu(self)
+                    paste_c_act = menu.addAction("Paste Clip Here") if can_paste_clip else None
+                    paste_tr_act = menu.addAction("Paste Copied Track Here") if can_paste_track else None
+                    chosen = menu.exec(event.globalPos())
+                    if paste_c_act is not None and chosen is paste_c_act:
+                        self._owner.paste_copied(target_track_index=t_idx, desired_start=click_t)
+                    elif paste_tr_act is not None and chosen is paste_tr_act:
+                        self._owner.paste_track_by_index(t_idx, desired_start=click_t)
+                    return
 
         super().contextMenuEvent(event)
 
@@ -1383,6 +1486,12 @@ class TimelineWidget(QFrame):
         self._selected_callout_id: str | None = None
         self._snap_enabled: bool = True
         self._beat_sync_busy: bool = False
+        self._clipboard_kind: str | None = None
+        self._clipboard_clip: Clip | None = None
+        self._clipboard_clip_track_kind: TrackKind | None = None
+        self._clipboard_callout: CanvasCallout | None = None
+        self._clipboard_track_clips: list[Clip] = []
+        self._clipboard_track_kind: TrackKind | None = None
 
         self._waveform_cache = WaveformCache(use_disk_cache=True)
         self._waveform_pool = QThreadPool(self)
@@ -1808,6 +1917,239 @@ class TimelineWidget(QFrame):
         if self._selected_callout_id is not None:
             return self.delete_callout_by_id(self._selected_callout_id)
         return self.delete_selected_clip()
+
+    def can_paste_clip_to(self, kind: TrackKind) -> bool:
+        return (
+            self._clipboard_kind == "clip"
+            and self._clipboard_clip is not None
+            and self._clipboard_clip_track_kind is kind
+        )
+
+    def can_paste_track_to(self, kind: TrackKind) -> bool:
+        return (
+            bool(self._clipboard_track_clips)
+            and self._clipboard_track_kind is kind
+        )
+
+    def copy_clip_by_id(self, clip_id: str) -> bool:
+        if self._project is None:
+            return False
+        found = find_clip_and_track(self._project, clip_id)
+        if found is None:
+            return False
+        track, clip = found
+        self._clipboard_kind = "clip"
+        self._clipboard_clip = Clip.from_dict(clip.to_dict())
+        self._clipboard_clip_track_kind = track.kind
+        self._clipboard_callout = None
+        self.statusMessage.emit(f"Copied clip {Path(clip.source_path).name}")
+        return True
+
+    def copy_callout_by_id(self, callout_id: str) -> bool:
+        if self._project is None:
+            return False
+        callout = find_callout(self._project, callout_id)
+        if callout is None:
+            return False
+        self._clipboard_kind = "callout"
+        self._clipboard_callout = CanvasCallout.from_dict(callout.to_dict())
+        self._clipboard_clip = None
+        self._clipboard_clip_track_kind = None
+        self.statusMessage.emit("Copied callout")
+        return True
+
+    def copy_track_by_index(self, track_index: int) -> bool:
+        if self._project is None or not (0 <= track_index < len(self._project.tracks)):
+            return False
+        snaps = copy_track_clips(self._project, track_index)
+        if not snaps:
+            self.statusMessage.emit("Selected track has no clips to copy")
+            return False
+        tr = self._project.tracks[track_index]
+        self._clipboard_kind = "track"
+        self._clipboard_track_clips = snaps
+        self._clipboard_track_kind = tr.kind
+        self.statusMessage.emit(f"Copied {len(snaps)} clip(s) from track {tr.name}")
+        return True
+
+    def copy_selected(self) -> bool:
+        """Copy the currently selected callout or clip into the timeline clipboard."""
+        if self._selected_callout_id is not None:
+            return self.copy_callout_by_id(self._selected_callout_id)
+        if self._selected_clip_id is not None:
+            return self.copy_clip_by_id(self._selected_clip_id)
+        return False
+
+    def duplicate_clip_by_id(self, clip_id: str) -> bool:
+        if self._project is None:
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_clip_id
+        created = duplicate_clip(self._project, clip_id)
+        if created is None:
+            return False
+        after = self._project.to_dict()
+        self.select_clip(created.id)
+        self.commit_live_mutation(before, after, before_sel, created.id, "Duplicate clip")
+        self.statusMessage.emit(f"Duplicated clip {Path(created.source_path).name}")
+        return True
+
+    def duplicate_callout_by_id(self, callout_id: str) -> bool:
+        if self._project is None:
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_callout_id or self._selected_clip_id
+        created = duplicate_callout(self._project, callout_id)
+        if created is None:
+            return False
+        after = self._project.to_dict()
+        self.select_callout(created.id)
+        self.commit_live_mutation(before, after, before_sel, created.id, "Duplicate callout")
+        self.statusMessage.emit("Duplicated callout")
+        return True
+
+    def duplicate_selected(self) -> bool:
+        """Duplicate the currently selected callout or clip."""
+        if self._selected_callout_id is not None:
+            return self.duplicate_callout_by_id(self._selected_callout_id)
+        if self._selected_clip_id is not None:
+            return self.duplicate_clip_by_id(self._selected_clip_id)
+        return False
+
+    def paste_copied(
+        self,
+        *,
+        target_track_index: int | None = None,
+        desired_start: float | None = None,
+    ) -> bool:
+        """Paste the copied clip, callout, or track onto target track / playhead."""
+        if self._project is None or self._clipboard_kind is None:
+            return False
+
+        if self._clipboard_kind == "callout" and self._clipboard_callout is not None:
+            before = self._project.to_dict()
+            before_sel = self._selected_callout_id or self._selected_clip_id
+            start = max(0.0, self._playhead_sec if desired_start is None else float(desired_start))
+            data = self._clipboard_callout.to_dict()
+            # Keep copy unattached so pasted callouts don't unexpectedly hijack original clip motion
+            data["attached_clip_id"] = None
+
+            pasted_co = clone_callout(CanvasCallout.from_dict(data), timeline_start=start, attached_clip_id=None)
+            self._project.callouts.append(pasted_co)
+            self._project.callouts.sort(key=lambda c: (c.timeline_start, c.id))
+            after = self._project.to_dict()
+            self.select_callout(pasted_co.id)
+            self.commit_live_mutation(before, after, before_sel, pasted_co.id, "Paste callout")
+            self.statusMessage.emit("Pasted callout")
+            return True
+
+        if self._clipboard_kind == "clip" and self._clipboard_clip is not None:
+            t_idx = target_track_index
+            if t_idx is None and self._selected_clip_id is not None:
+                found = find_clip_and_track(self._project, self._selected_clip_id)
+                if found is not None and found[0].kind is self._clipboard_clip_track_kind:
+                    t_idx = self._project.tracks.index(found[0])
+            if t_idx is None:
+                for idx, tr in enumerate(self._project.tracks):
+                    if tr.kind is self._clipboard_clip_track_kind:
+                        t_idx = idx
+                        break
+            if t_idx is None or not (0 <= t_idx < len(self._project.tracks)):
+                return False
+            tr = self._project.tracks[t_idx]
+            if tr.kind is not self._clipboard_clip_track_kind:
+                self.statusMessage.emit(f"Cannot paste clip onto {tr.name} ({tr.kind.value})")
+                return False
+            start = max(0.0, self._playhead_sec if desired_start is None else float(desired_start))
+            before = self._project.to_dict()
+            before_sel = self._selected_clip_id
+            pasted = paste_clip_to_track(self._project, t_idx, self._clipboard_clip, start)
+            if pasted is None:
+                return False
+            after = self._project.to_dict()
+            self.select_clip(pasted.id)
+            self.commit_live_mutation(before, after, before_sel, pasted.id, "Paste clip")
+            self.statusMessage.emit(f"Pasted clip onto {tr.name}")
+            return True
+
+        if self._clipboard_kind == "track" and self._clipboard_track_clips:
+            t_idx = target_track_index
+            if t_idx is None:
+                for idx, tr in enumerate(self._project.tracks):
+                    if tr.kind is self._clipboard_track_kind and not tr.clips:
+                        t_idx = idx
+                        break
+                if t_idx is None:
+                    for idx, tr in enumerate(self._project.tracks):
+                        if tr.kind is self._clipboard_track_kind:
+                            t_idx = idx
+                            break
+            if t_idx is None:
+                return False
+            return self.paste_track_by_index(
+                t_idx,
+                desired_start=(self._playhead_sec if desired_start is None else desired_start),
+            )
+        return False
+
+    def paste_track_by_index(
+        self,
+        target_track_index: int,
+        *,
+        desired_start: float | None = None,
+    ) -> bool:
+        if (
+            self._project is None
+            or not self._clipboard_track_clips
+            or not (0 <= target_track_index < len(self._project.tracks))
+        ):
+            return False
+        tr = self._project.tracks[target_track_index]
+        if tr.kind is not self._clipboard_track_kind:
+            self.statusMessage.emit(f"Cannot paste track onto incompatible {tr.name}")
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_clip_id
+        pasted = paste_track_clips(
+            self._project,
+            target_track_index,
+            self._clipboard_track_clips,
+            start_offset=desired_start,
+        )
+        if not pasted:
+            return False
+        after = self._project.to_dict()
+        self.select_clip(pasted[0].id)
+        self.commit_live_mutation(before, after, before_sel, pasted[0].id, f"Paste track to {tr.name}")
+        self.statusMessage.emit(f"Pasted {len(pasted)} clip(s) onto {tr.name}")
+        return True
+
+    def duplicate_track_by_index(self, source_track_index: int) -> bool:
+        if self._project is None or not (0 <= source_track_index < len(self._project.tracks)):
+            return False
+        src_tr = self._project.tracks[source_track_index]
+        if not src_tr.clips:
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_clip_id
+        res = duplicate_track_to_next_free(self._project, source_track_index)
+        if res is None:
+            self.statusMessage.emit(f"No free {src_tr.kind.value} track available to duplicate {src_tr.name}")
+            return False
+        target_idx, pasted = res
+        target_tr = self._project.tracks[target_idx]
+        after = self._project.to_dict()
+        if pasted:
+            self.select_clip(pasted[0].id)
+            self.commit_live_mutation(
+                before,
+                after,
+                before_sel,
+                pasted[0].id,
+                f"Duplicate track {src_tr.name} to {target_tr.name}",
+            )
+        self.statusMessage.emit(f"Duplicated {src_tr.name} -> {target_tr.name}")
+        return True
 
     def add_marker_at_playhead(
         self,

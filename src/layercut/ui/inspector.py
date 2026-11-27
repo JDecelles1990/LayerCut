@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QThread, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -54,13 +54,18 @@ from layercut.ai import (
 from layercut.core.editing import (
     compute_fill_frame_scale,
     find_adjacent_keyframe_time,
+    find_clip_and_track,
     find_clip_keyframe_at,
     remove_clip_keyframe_at,
+    set_clip_reversed,
+    set_clip_speed,
     upsert_callout_keyframe,
     upsert_clip_keyframe,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
 from layercut.core.models import (
+    MAX_CLIP_SPEED,
+    MIN_CLIP_SPEED,
     BlendMode,
     CalloutStyle,
     CanvasCallout,
@@ -70,6 +75,7 @@ from layercut.core.models import (
     HandAnchor,
     HandSide,
     Project,
+    SmoothSlowMoMode,
     Track,
     TrackKind,
     TrackerMode,
@@ -85,6 +91,11 @@ from layercut.preview.beat_detector import (
     BeatDetectCancelledError,
     BeatDetectProgress,
     detect_audio_beats,
+)
+from layercut.preview.proxy_decoder import make_retimed_preview_key, needs_retimed_preview_cache
+from layercut.preview.proxy_generator import (
+    ProxyCancelledError,
+    generate_retimed_preview_clip,
 )
 from layercut.ui.theme import format_timecode
 
@@ -409,6 +420,51 @@ class BeatDetectWorker(QThread):
         )
 
 
+class RetimedPreviewWorker(QThread):
+    """Background worker generating <=540p upright fastdecode preview MP4 for reversed/minterp clips."""
+
+    proxyReady = Signal(object, str)
+    proxyFailed = Signal(str, str)
+
+    def __init__(
+        self,
+        clip_snapshot: Clip,
+        *,
+        fps: int,
+        media_info: MediaInfo | None,
+        cancel_event: threading.Event,
+        generator_fn: Callable[..., Any] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._clip = Clip.from_dict(clip_snapshot.to_dict())
+        self._fps = max(1, int(fps))
+        self._media_info = media_info
+        self._cancel_event = cancel_event
+        self._generator_fn = generator_fn if generator_fn is not None else generate_retimed_preview_clip
+
+    def run(self) -> None:
+        if self._cancel_event.is_set():
+            return
+        try:
+            res = self._generator_fn(
+                self._clip.source_path,
+                self._clip,
+                media_info=self._media_info,
+                fps=self._fps,
+                cancel_event=self._cancel_event,
+            )
+        except ProxyCancelledError:
+            return
+        except Exception as exc:
+            self.proxyFailed.emit(self._clip.id, str(exc))
+            return
+
+        if res is not None and not self._cancel_event.is_set():
+            key, path = res
+            self.proxyReady.emit(key, str(path))
+
+
 class ClipInspectorWidget(QFrame):
     """Top-right Inspector editing selected Clip or CanvasCallout properties."""
 
@@ -424,6 +480,7 @@ class ClipInspectorWidget(QFrame):
     clearBeatsRequested = Signal()
     beatBusyChanged = Signal(bool)
     playheadJumpRequested = Signal(float)
+    retimedProxyReady = Signal(object, str)
     statusMessage = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -454,6 +511,14 @@ class ClipInspectorWidget(QFrame):
         self._beat_error_text: str = ""
         self._last_bpm: float | None = None
         self._retired_workers: list[QThread] = []
+        self._retimed_worker: RetimedPreviewWorker | None = None
+        self._retimed_cancel_event = threading.Event()
+        self._retimed_preview_factory: Callable[..., Any] | None = None
+        self._pending_retimed_clip_id: str | None = None
+        self._retimed_debounce_timer = QTimer(self)
+        self._retimed_debounce_timer.setSingleShot(True)
+        self._retimed_debounce_timer.setInterval(150)
+        self._retimed_debounce_timer.timeout.connect(self._start_pending_retimed_preview)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -626,6 +691,85 @@ class ClipInspectorWidget(QFrame):
         self._reset_transform_btn = self._reset_fit_btn
         body.addLayout(fit_row)
 
+        # Speed & Reverse card inside QScrollArea
+        self._speed_card = QFrame()
+        self._speed_card.setObjectName("speedCard")
+        speed_layout = QVBoxLayout(self._speed_card)
+        speed_layout.setContentsMargins(8, 8, 8, 8)
+        speed_layout.setSpacing(6)
+
+        speed_header = QHBoxLayout()
+        speed_title = QLabel("Speed & Reverse")
+        speed_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        speed_header.addWidget(speed_title)
+        self._speed_badge = QLabel("1.00x")
+        self._speed_badge.setObjectName("speedBadgeLabel")
+        speed_header.addWidget(self._speed_badge)
+        speed_header.addStretch(1)
+        self._reset_speed_btn = QPushButton("Reset")
+        self._reset_speed_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._reset_speed_btn.clicked.connect(self._on_reset_speed)
+        speed_header.addWidget(self._reset_speed_btn)
+        speed_layout.addLayout(speed_header)
+
+        speed_form = QFormLayout()
+        speed_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        speed_form.setSpacing(6)
+
+        speed_row = QHBoxLayout()
+        self._speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self._speed_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._speed_slider.setRange(int(round(MIN_CLIP_SPEED * 100)), int(round(MAX_CLIP_SPEED * 100)))
+        self._speed_spin = QDoubleSpinBox()
+        self._speed_spin.setRange(MIN_CLIP_SPEED, MAX_CLIP_SPEED)
+        self._speed_spin.setDecimals(2)
+        self._speed_spin.setSuffix("x")
+        self._speed_spin.setSingleStep(0.25)
+        self._speed_slider.valueChanged.connect(self._on_speed_slider)
+        self._speed_spin.valueChanged.connect(self._on_speed_spin)
+        speed_row.addWidget(self._speed_slider, 1)
+        speed_row.addWidget(self._speed_spin)
+        speed_form.addRow("Speed", speed_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        self._speed_preset_btns: list[QPushButton] = []
+        for mult in (0.5, 1.0, 2.0, 4.0):
+            btn_lbl = f"{mult:g}x"
+            pbtn = QPushButton(btn_lbl)
+            pbtn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            pbtn.clicked.connect(lambda _chk=False, m=mult: self._apply_speed(m))
+            preset_row.addWidget(pbtn)
+            self._speed_preset_btns.append(pbtn)
+        speed_form.addRow("Presets", preset_row)
+
+        self._smooth_combo = QComboBox()
+        self._smooth_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for label_txt, mode in (
+            ("Off (Nearest)", SmoothSlowMoMode.OFF),
+            ("Frame Blend", SmoothSlowMoMode.FRAME_BLEND),
+            ("Optical Flow", SmoothSlowMoMode.OPTICAL_FLOW),
+        ):
+            self._smooth_combo.addItem(label_txt, mode.value)
+        self._smooth_combo.currentIndexChanged.connect(self._on_smooth_combo_changed)
+        speed_form.addRow("Smooth Slow-Mo", self._smooth_combo)
+
+        rev_pitch_row = QHBoxLayout()
+        self._reverse_check = QCheckBox("Reverse Clip")
+        self._reverse_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._reverse_check.toggled.connect(self._on_reverse_toggled)
+        self._preserve_pitch_check = QCheckBox("Preserve Pitch")
+        self._preserve_pitch_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._preserve_pitch_check.setChecked(True)
+        self._preserve_pitch_check.toggled.connect(self._on_preserve_pitch_toggled)
+        rev_pitch_row.addWidget(self._reverse_check)
+        rev_pitch_row.addWidget(self._preserve_pitch_check)
+        rev_pitch_row.addStretch(1)
+        speed_form.addRow("Options", rev_pitch_row)
+
+        speed_layout.addLayout(speed_form)
+        body.addWidget(self._speed_card)
+
         # Color Grading card inside QScrollArea
         self._color_card = QFrame()
         self._color_card.setObjectName("colorCard")
@@ -691,6 +835,25 @@ class ClipInspectorWidget(QFrame):
         sat_row.addWidget(self._saturation_slider, 1)
         sat_row.addWidget(self._saturation_spin)
         color_form.addRow("Saturation", sat_row)
+
+        self._brightness_slider, self._brightness_spin = self._add_color_slider_row(
+            color_form, "Brightness", "brightness", -100, 100, "color_brightness", "Change clip brightness"
+        )
+        self._temperature_slider, self._temperature_spin = self._add_color_slider_row(
+            color_form, "Temperature", "temperature", -100, 100, "color_temperature", "Change clip temperature"
+        )
+        self._tint_slider, self._tint_spin = self._add_color_slider_row(
+            color_form, "Tint", "tint", -100, 100, "color_tint", "Change clip tint"
+        )
+        self._highlights_slider, self._highlights_spin = self._add_color_slider_row(
+            color_form, "Highlights", "highlights", -100, 100, "color_highlights", "Change clip highlights"
+        )
+        self._shadows_slider, self._shadows_spin = self._add_color_slider_row(
+            color_form, "Shadows", "shadows", -100, 100, "color_shadows", "Change clip shadows"
+        )
+        self._sharpness_slider, self._sharpness_spin = self._add_color_slider_row(
+            color_form, "Sharpness", "sharpness", 0, 100, "color_sharpness", "Change clip sharpness", suffix="%"
+        )
 
         vig_row = QHBoxLayout()
         self._vignette_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1525,6 +1688,11 @@ class ClipInspectorWidget(QFrame):
         self._volume_slider.setEnabled(bool(has_audio_controls))
         self._volume_spin.setEnabled(bool(has_audio_controls))
         self._mute_check.setEnabled(bool(has_clip))
+        self._sync_speed_controls(
+            has_clip=bool(has_clip),
+            is_video=bool(is_video),
+            has_audio=bool(has_audio_controls),
+        )
         self._sync_color_and_fx_controls(is_video=bool(is_video))
         self._sync_ai_controls(is_video=bool(is_video))
         self._sync_beat_controls(has_audio_clip=bool(has_audio_controls))
@@ -1577,6 +1745,11 @@ class ClipInspectorWidget(QFrame):
         self._mute_check.setChecked(clip.muted)
         _ = blockers
         self._refresh_motion_pins_ui()
+        self._sync_speed_controls(
+            has_clip=bool(has_clip),
+            is_video=bool(is_video),
+            has_audio=bool(has_audio_controls),
+        )
         self._sync_color_and_fx_controls(is_video=bool(is_video))
         self._sync_ai_controls(is_video=bool(is_video))
         self._sync_beat_controls(has_audio_clip=bool(has_audio_controls))
@@ -1977,14 +2150,225 @@ class ClipInspectorWidget(QFrame):
             self._beat_worker.wait(5000)
         self._beat_worker = None
 
+        self._retimed_debounce_timer.stop()
+        if self._retimed_worker is not None and self._retimed_worker.isRunning():
+            self._retimed_cancel_event.set()
+            self._retimed_worker.wait(5000)
+        self._retimed_worker = None
+
         for worker in list(self._retired_workers):
             if worker.isRunning():
                 worker.wait(5000)
         self._retired_workers.clear()
 
-    @property
-    def is_beat_detect_running(self) -> bool:
-        return self._beat_worker is not None and self._beat_worker.isRunning()
+    def set_retimed_preview_factory(self, factory: Callable[..., Any] | None) -> None:
+        """Override retimed preview generator (for deterministic tests)."""
+        self._retimed_preview_factory = factory
+
+    def _is_selected_clip_image(self) -> bool:
+        if self._clip is None:
+            return False
+        if self._media_info is not None:
+            return bool(self._media_info.is_image)
+        return Path(self._clip.source_path).suffix.lower() in IMAGE_EXTENSIONS
+
+    def schedule_retimed_preview_for_clip(self, clip: Clip | None) -> None:
+        """Debounced trigger for background <=540p reversed/minterpolated preview generation."""
+        if clip is None:
+            return
+        is_img = self._is_selected_clip_image()
+        if not needs_retimed_preview_cache(clip, is_image=is_img):
+            return
+        if self._retimed_worker is not None and self._retimed_worker.isRunning():
+            self._retimed_cancel_event.set()
+            old_w = self._retimed_worker
+            self._retired_workers.append(old_w)
+            old_w.finished.connect(
+                lambda w=old_w: self._retired_workers.remove(w)
+                if w in self._retired_workers
+                else None
+            )
+            self._retimed_worker = None
+        self._pending_retimed_clip_id = clip.id
+        self._retimed_debounce_timer.start()
+
+    def _start_pending_retimed_preview(self) -> None:
+        clip_id = self._pending_retimed_clip_id
+        self._pending_retimed_clip_id = None
+        if clip_id is None or self._project is None:
+            return
+        found = find_clip_and_track(self._project, clip_id)
+        if found is None:
+            return
+        track, clip = found
+        if track.kind is not TrackKind.VIDEO:
+            return
+        info = self._media_info if (self._clip is clip) else None
+        is_img = (
+            bool(info.is_image)
+            if info is not None
+            else (Path(clip.source_path).suffix.lower() in IMAGE_EXTENSIONS)
+        )
+        if not needs_retimed_preview_cache(clip, is_image=is_img):
+            return
+
+        if self._retimed_worker is not None and self._retimed_worker.isRunning():
+            self._retimed_cancel_event.set()
+            old_w = self._retimed_worker
+            self._retired_workers.append(old_w)
+            old_w.finished.connect(
+                lambda w=old_w: self._retired_workers.remove(w)
+                if w in self._retired_workers
+                else None
+            )
+            self._retimed_worker = None
+
+        self._retimed_cancel_event = threading.Event()
+        worker = RetimedPreviewWorker(
+            clip,
+            fps=self._project.fps,
+            media_info=info,
+            cancel_event=self._retimed_cancel_event,
+            generator_fn=self._retimed_preview_factory,
+            parent=self,
+        )
+        self._retimed_worker = worker
+        worker.proxyReady.connect(self._on_retimed_proxy_ready)
+        worker.proxyFailed.connect(self._on_retimed_proxy_failed)
+        worker.start()
+
+    def _on_retimed_proxy_ready(self, cache_key: object, proxy_path: str) -> None:
+        self.retimedProxyReady.emit(cache_key, proxy_path)
+
+    def _on_retimed_proxy_failed(self, _clip_id: str, detail: str) -> None:
+        self.statusMessage.emit(f"Retimed preview warning: {detail}")
+
+    def _add_color_slider_row(
+        self,
+        form: QFormLayout,
+        label: str,
+        field_name: str,
+        min_pct: int,
+        max_pct: int,
+        merge_key: str,
+        description: str,
+        *,
+        suffix: str = "",
+    ) -> tuple[QSlider, QDoubleSpinBox]:
+        row = QHBoxLayout()
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        slider.setRange(min_pct, max_pct)
+        spin = QDoubleSpinBox()
+        spin.setRange(float(min_pct), float(max_pct))
+        spin.setDecimals(0)
+        if suffix:
+            spin.setSuffix(suffix)
+        spin.setSingleStep(5.0)
+
+        def _on_slider(val: int) -> None:
+            blocker = QSignalBlocker(spin)
+            spin.setValue(float(val))
+            _ = blocker
+            self._apply_color_field_pct(field_name, float(min_pct) / 100.0, float(max_pct) / 100.0, float(val), merge_key, description)
+
+        def _on_spin(val: float) -> None:
+            blocker = QSignalBlocker(slider)
+            slider.setValue(min(max_pct, max(min_pct, int(round(val)))))
+            _ = blocker
+            self._apply_color_field_pct(field_name, float(min_pct) / 100.0, float(max_pct) / 100.0, float(val), merge_key, description)
+
+        slider.valueChanged.connect(_on_slider)
+        spin.valueChanged.connect(_on_spin)
+        row.addWidget(slider, 1)
+        row.addWidget(spin)
+        form.addRow(label, row)
+        return slider, spin
+
+    def _apply_color_field_pct(
+        self,
+        field_name: str,
+        lo: float,
+        hi: float,
+        pct: float,
+        merge_key: str,
+        description: str,
+    ) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None:
+            return
+        new_val = min(hi, max(lo, float(pct) / 100.0))
+        if abs(new_val - float(getattr(self._clip.color_grade, field_name))) < 1e-6:
+            return
+        setattr(self._clip.color_grade, field_name, new_val)
+        self._reset_color_btn.setEnabled(not self._clip.color_grade.is_identity)
+        self._emit_edit(before, merge_key, description)
+
+    def _sync_speed_controls(
+        self,
+        *,
+        has_clip: bool,
+        is_video: bool,
+        has_audio: bool,
+    ) -> None:
+        clip = self._clip if has_clip else None
+        is_image = self._is_selected_clip_image()
+        can_retime = bool(clip is not None and not is_image)
+
+        for w in (
+            self._speed_slider,
+            self._speed_spin,
+            self._reverse_check,
+            *self._speed_preset_btns,
+        ):
+            w.setEnabled(can_retime)
+
+        can_smooth = bool(can_retime and is_video and clip is not None and clip.speed < 1.0 - 1e-4)
+        self._smooth_combo.setEnabled(can_smooth)
+        self._preserve_pitch_check.setEnabled(bool(can_retime and has_audio))
+
+        is_default_speed = bool(
+            clip is None
+            or (
+                abs(clip.speed - 1.0) <= 1e-4
+                and not clip.reversed
+                and clip.smooth_slow_mo is SmoothSlowMoMode.OFF
+                and clip.preserve_pitch
+            )
+        )
+        self._reset_speed_btn.setEnabled(bool(can_retime and not is_default_speed))
+
+        if is_image and clip is not None:
+            self._speed_badge.setText("Image (Fixed)")
+        elif clip is not None:
+            prefix = "REV " if clip.reversed else ""
+            self._speed_badge.setText(f"{prefix}{clip.speed:.2f}x")
+        else:
+            self._speed_badge.setText("1.00x")
+
+        blockers = [
+            QSignalBlocker(self._speed_slider),
+            QSignalBlocker(self._speed_spin),
+            QSignalBlocker(self._reverse_check),
+            QSignalBlocker(self._preserve_pitch_check),
+            QSignalBlocker(self._smooth_combo),
+        ]
+        spd = clip.speed if clip is not None else 1.0
+        self._speed_slider.setValue(int(round(spd * 100.0)))
+        self._speed_spin.setValue(spd)
+        self._reverse_check.setChecked(bool(clip.reversed) if clip is not None else False)
+        self._preserve_pitch_check.setChecked(
+            bool(clip.preserve_pitch) if clip is not None else True
+        )
+        mode_val = (
+            clip.smooth_slow_mo.value
+            if clip is not None
+            else SmoothSlowMoMode.OFF.value
+        )
+        sm_idx = self._smooth_combo.findData(mode_val)
+        if sm_idx >= 0:
+            self._smooth_combo.setCurrentIndex(sm_idx)
+        _ = blockers
 
     def _sync_color_and_fx_controls(self, *, is_video: bool) -> None:
         clip = self._clip if is_video else None
@@ -1998,6 +2382,18 @@ class ClipInspectorWidget(QFrame):
             self._contrast_spin,
             self._saturation_slider,
             self._saturation_spin,
+            self._brightness_slider,
+            self._brightness_spin,
+            self._temperature_slider,
+            self._temperature_spin,
+            self._tint_slider,
+            self._tint_spin,
+            self._highlights_slider,
+            self._highlights_spin,
+            self._shadows_slider,
+            self._shadows_spin,
+            self._sharpness_slider,
+            self._sharpness_spin,
             self._vignette_slider,
             self._vignette_spin,
             self._rgb_split_slider,
@@ -2018,6 +2414,18 @@ class ClipInspectorWidget(QFrame):
             QSignalBlocker(self._contrast_spin),
             QSignalBlocker(self._saturation_slider),
             QSignalBlocker(self._saturation_spin),
+            QSignalBlocker(self._brightness_slider),
+            QSignalBlocker(self._brightness_spin),
+            QSignalBlocker(self._temperature_slider),
+            QSignalBlocker(self._temperature_spin),
+            QSignalBlocker(self._tint_slider),
+            QSignalBlocker(self._tint_spin),
+            QSignalBlocker(self._highlights_slider),
+            QSignalBlocker(self._highlights_spin),
+            QSignalBlocker(self._shadows_slider),
+            QSignalBlocker(self._shadows_spin),
+            QSignalBlocker(self._sharpness_slider),
+            QSignalBlocker(self._sharpness_spin),
             QSignalBlocker(self._vignette_slider),
             QSignalBlocker(self._vignette_spin),
             QSignalBlocker(self._rgb_split_slider),
@@ -2038,6 +2446,18 @@ class ClipInspectorWidget(QFrame):
         sat_val = cg.saturation * 100.0
         self._saturation_slider.setValue(int(round(sat_val)))
         self._saturation_spin.setValue(sat_val)
+
+        for slider, spin, raw in (
+            (self._brightness_slider, self._brightness_spin, cg.brightness),
+            (self._temperature_slider, self._temperature_spin, cg.temperature),
+            (self._tint_slider, self._tint_spin, cg.tint),
+            (self._highlights_slider, self._highlights_spin, cg.highlights),
+            (self._shadows_slider, self._shadows_spin, cg.shadows),
+            (self._sharpness_slider, self._sharpness_spin, cg.sharpness),
+        ):
+            pct = float(raw) * 100.0
+            slider.setValue(int(round(pct)))
+            spin.setValue(pct)
 
         vig_val = cg.vignette * 100.0
         self._vignette_slider.setValue(int(round(vig_val)))
@@ -2199,6 +2619,132 @@ class ClipInspectorWidget(QFrame):
         self._beat_error_text = f"Beat detection failed: {detail}"
         self._finish_beat_worker_ui()
         self.statusMessage.emit(f"Beat detection failed: {detail}")
+
+    @property
+    def is_beat_detect_running(self) -> bool:
+        return self._beat_worker is not None and self._beat_worker.isRunning()
+
+    def _apply_speed(self, speed_mult: float, *, merge_key: str = "") -> None:
+        before = self._snapshot()
+        if before is None or self._project is None or self._clip is None or self._is_selected_clip_image():
+            return
+        new_spd = min(MAX_CLIP_SPEED, max(MIN_CLIP_SPEED, float(speed_mult)))
+        if abs(new_spd - self._clip.speed) < 1e-4:
+            return
+        if not set_clip_speed(self._project, self._clip.id, new_spd, is_image=False):
+            return
+        is_video = self._track is not None and self._track.kind is TrackKind.VIDEO
+        has_audio = bool(
+            (self._track is not None and self._track.kind is TrackKind.AUDIO)
+            or self._clip.has_audio
+        )
+        self._clip_name_label.setText(
+            f"{Path(self._clip.source_path).name}  ({self._clip.duration:.2f}s)"
+        )
+        self._sync_speed_controls(has_clip=True, is_video=is_video, has_audio=has_audio)
+        self._refresh_motion_pins_ui()
+        self._emit_edit(before, merge_key, f"Change clip speed ({self._clip.speed:.2f}x)")
+        if is_video:
+            self.schedule_retimed_preview_for_clip(self._clip)
+
+    def _on_speed_slider(self, value: int) -> None:
+        spd = min(MAX_CLIP_SPEED, max(MIN_CLIP_SPEED, float(value) / 100.0))
+        blocker = QSignalBlocker(self._speed_spin)
+        self._speed_spin.setValue(spd)
+        _ = blocker
+        self._apply_speed(spd, merge_key="clip_speed")
+
+    def _on_speed_spin(self, value: float) -> None:
+        spd = min(MAX_CLIP_SPEED, max(MIN_CLIP_SPEED, float(value)))
+        blocker = QSignalBlocker(self._speed_slider)
+        self._speed_slider.setValue(int(round(spd * 100.0)))
+        _ = blocker
+        self._apply_speed(spd, merge_key="clip_speed")
+
+    def _on_reverse_toggled(self, checked: bool) -> None:
+        before = self._snapshot()
+        if before is None or self._project is None or self._clip is None or self._is_selected_clip_image():
+            return
+        if self._clip.reversed == bool(checked):
+            return
+        set_clip_reversed(self._project, self._clip.id, bool(checked), is_image=False)
+        is_video = self._track is not None and self._track.kind is TrackKind.VIDEO
+        has_audio = bool(
+            (self._track is not None and self._track.kind is TrackKind.AUDIO)
+            or self._clip.has_audio
+        )
+        self._sync_speed_controls(has_clip=True, is_video=is_video, has_audio=has_audio)
+        self._emit_edit(before, "", "Reverse clip" if checked else "Unreverse clip")
+        if is_video:
+            self.schedule_retimed_preview_for_clip(self._clip)
+
+    def _on_preserve_pitch_toggled(self, checked: bool) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None or self._is_selected_clip_image():
+            return
+        if self._clip.preserve_pitch == bool(checked):
+            return
+        self._clip.preserve_pitch = bool(checked)
+        is_video = self._track is not None and self._track.kind is TrackKind.VIDEO
+        has_audio = bool(
+            (self._track is not None and self._track.kind is TrackKind.AUDIO)
+            or self._clip.has_audio
+        )
+        self._sync_speed_controls(has_clip=True, is_video=is_video, has_audio=has_audio)
+        self._emit_edit(before, "", "Toggle preserve audio pitch")
+
+    def _on_smooth_combo_changed(self, idx: int) -> None:
+        before = self._snapshot()
+        if before is None or self._clip is None or self._is_selected_clip_image():
+            return
+        raw = self._smooth_combo.itemData(idx)
+        if raw is None:
+            return
+        mode = SmoothSlowMoMode(raw)
+        if self._clip.smooth_slow_mo is mode:
+            return
+        self._clip.smooth_slow_mo = mode
+        is_video = self._track is not None and self._track.kind is TrackKind.VIDEO
+        has_audio = bool(
+            (self._track is not None and self._track.kind is TrackKind.AUDIO)
+            or self._clip.has_audio
+        )
+        self._sync_speed_controls(has_clip=True, is_video=is_video, has_audio=has_audio)
+        self._emit_edit(before, "", f"Set smooth slow-mo ({mode.value})")
+        if is_video:
+            self.schedule_retimed_preview_for_clip(self._clip)
+
+    def _on_reset_speed(self) -> None:
+        before = self._snapshot()
+        if before is None or self._project is None or self._clip is None or self._is_selected_clip_image():
+            return
+        clip = self._clip
+        changed = False
+        if clip.reversed:
+            clip.reversed = False
+            changed = True
+        if clip.smooth_slow_mo is not SmoothSlowMoMode.OFF:
+            clip.smooth_slow_mo = SmoothSlowMoMode.OFF
+            changed = True
+        if not clip.preserve_pitch:
+            clip.preserve_pitch = True
+            changed = True
+        if abs(clip.speed - 1.0) > 1e-4:
+            set_clip_speed(self._project, clip.id, 1.0, is_image=False)
+            changed = True
+        if not changed:
+            return
+        is_video = self._track is not None and self._track.kind is TrackKind.VIDEO
+        has_audio = bool(
+            (self._track is not None and self._track.kind is TrackKind.AUDIO)
+            or clip.has_audio
+        )
+        self._clip_name_label.setText(
+            f"{Path(clip.source_path).name}  ({clip.duration:.2f}s)"
+        )
+        self._sync_speed_controls(has_clip=True, is_video=is_video, has_audio=has_audio)
+        self._refresh_motion_pins_ui()
+        self._emit_edit(before, "", "Reset clip speed & reverse")
 
     def _apply_exposure_pct(self, pct: float) -> None:
         before = self._snapshot()

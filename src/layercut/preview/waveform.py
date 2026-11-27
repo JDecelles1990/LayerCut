@@ -30,8 +30,11 @@ class WaveformPeaks:
         source_in: float,
         duration: float,
         num_columns: int,
+        *,
+        speed: float = 1.0,
+        reversed: bool = False,
     ) -> np.ndarray:
-        """Return a 1D float32 array of num_columns peak heights for [source_in, source_in + duration)."""
+        """Return a 1D float32 array of num_columns peak heights for [source_in, source_in + duration * speed)."""
         cols = max(0, int(num_columns))
         if cols == 0:
             return np.empty(0, dtype=np.float32)
@@ -39,7 +42,7 @@ class WaveformPeaks:
             return np.zeros(cols, dtype=np.float32)
 
         src_in = max(0.0, float(source_in))
-        dur = float(duration)
+        dur = float(duration) * max(0.01, float(speed))
         pps = float(self.peaks_per_second)
         n_peaks = int(self.peaks.size)
 
@@ -51,16 +54,18 @@ class WaveformPeaks:
         if int((b1 - b0).max()) <= 1:
             valid = (b0 >= 0) & (b0 < n_peaks)
             safe_idx = np.clip(b0, 0, n_peaks - 1)
-            return np.where(valid, self.peaks[safe_idx], 0.0).astype(np.float32)
-
-        lo_list = np.clip(b0, 0, n_peaks).tolist()
-        hi_list = np.clip(b1, 0, n_peaks).tolist()
-        peaks_arr = self.peaks
-        out = np.fromiter(
-            (float(peaks_arr[lo:hi].max()) if hi > lo else 0.0 for lo, hi in zip(lo_list, hi_list)),
-            dtype=np.float32,
-            count=cols,
-        )
+            out = np.where(valid, self.peaks[safe_idx], 0.0).astype(np.float32)
+        else:
+            lo_list = np.clip(b0, 0, n_peaks).tolist()
+            hi_list = np.clip(b1, 0, n_peaks).tolist()
+            peaks_arr = self.peaks
+            out = np.fromiter(
+                (float(peaks_arr[lo:hi].max()) if hi > lo else 0.0 for lo, hi in zip(lo_list, hi_list)),
+                dtype=np.float32,
+                count=cols,
+            )
+        if reversed:
+            return np.ascontiguousarray(out[::-1], dtype=np.float32)
         return out
 
 

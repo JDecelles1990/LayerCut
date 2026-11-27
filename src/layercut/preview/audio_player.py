@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,8 @@ from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
 from PySide6.QtWidgets import QApplication
 
 from layercut.core.media_probe import IMAGE_EXTENSIONS
-from layercut.core.models import Clip, Project, TrackKind
+from layercut.core.models import Clip, Project, TrackKind, clip_source_span
+from layercut.render.ffmpeg_builder import build_atempo_factors
 
 AUDIO_SAMPLE_RATE = 48000
 AUDIO_CHANNELS = 2
@@ -23,6 +24,7 @@ BYTES_PER_SAMPLE = 2
 BYTES_PER_FRAME = AUDIO_CHANNELS * BYTES_PER_SAMPLE
 CHUNK_FRAMES = 2048
 _MAX_PREBUFFER_CHUNKS = 12
+_MAX_RETIMED_AUDIO_BYTES = 64 * 1024 * 1024
 
 
 def audio_state_signature(project: Project | None) -> tuple[Any, ...]:
@@ -42,6 +44,9 @@ def audio_state_signature(project: Project | None) -> tuple[Any, ...]:
                     round(c.source_in, 6),
                     round(c.volume, 6),
                     bool(c.muted),
+                    round(c.speed, 6),
+                    bool(c.reversed),
+                    bool(c.preserve_pitch),
                 )
                 for c in sorted(track.clips, key=lambda x: (x.timeline_start, x.id))
                 if c.has_audio and Path(c.source_path).suffix.lower() not in IMAGE_EXTENSIONS
@@ -57,6 +62,9 @@ def audio_state_signature(project: Project | None) -> tuple[Any, ...]:
                     round(c.source_in, 6),
                     round(c.volume, 6),
                     bool(c.muted),
+                    round(c.speed, 6),
+                    bool(c.reversed),
+                    bool(c.preserve_pitch),
                 )
                 for c in sorted(track.clips, key=lambda x: (x.timeline_start, x.id))
             )
@@ -101,6 +109,189 @@ class ProjectAudioMixer:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._cursors: dict[tuple[str, str], _AudioCursor] = {}
+        self._retimed_pcm_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+        self._retimed_pcm_bytes: int = 0
+
+    @staticmethod
+    def _clip_is_retimed(clip: Clip) -> bool:
+        return bool(clip.reversed) or abs(float(clip.speed) - 1.0) > 1e-4
+
+    @staticmethod
+    def _retimed_pcm_key(clip: Clip) -> tuple[Any, ...] | None:
+        path = Path(clip.source_path)
+        try:
+            resolved = str(path.resolve())
+            st = path.stat()
+            fsize = int(st.st_size)
+            mtime_ns = int(st.st_mtime_ns)
+        except OSError:
+            return None
+        return (
+            resolved,
+            fsize,
+            mtime_ns,
+            round(float(clip.source_in), 6),
+            round(float(clip.duration), 6),
+            round(float(clip.speed), 6),
+            bool(clip.reversed),
+            bool(clip.preserve_pitch),
+        )
+
+    def _get_or_render_retimed_pcm(
+        self,
+        clip: Clip,
+        cancel_event: threading.Event | None = None,
+    ) -> np.ndarray:
+        expected_frames = max(1, int(round(clip.duration * AUDIO_SAMPLE_RATE)))
+        key = self._retimed_pcm_key(clip)
+        if key is None:
+            return np.zeros((2, expected_frames), dtype=np.float32)
+
+        with self._lock:
+            cached = self._retimed_pcm_cache.get(key)
+            if cached is not None:
+                self._retimed_pcm_cache.move_to_end(key)
+                return cached
+
+        pcm = self._render_retimed_pcm_via_graph(clip, expected_frames, cancel_event=cancel_event)
+        with self._lock:
+            if key not in self._retimed_pcm_cache and pcm.nbytes <= _MAX_RETIMED_AUDIO_BYTES:
+                while (
+                    self._retimed_pcm_cache
+                    and self._retimed_pcm_bytes + pcm.nbytes > _MAX_RETIMED_AUDIO_BYTES
+                ):
+                    _, evicted = self._retimed_pcm_cache.popitem(last=False)
+                    self._retimed_pcm_bytes = max(0, self._retimed_pcm_bytes - evicted.nbytes)
+                self._retimed_pcm_cache[key] = pcm
+                self._retimed_pcm_bytes += pcm.nbytes
+        return pcm
+
+    def _render_retimed_pcm_via_graph(
+        self,
+        clip: Clip,
+        expected_frames: int,
+        cancel_event: threading.Event | None = None,
+    ) -> np.ndarray:
+        """Render reversed/sped stereo 48kHz float32 PCM via av.filter.Graph with seek-before-trim."""
+        out = np.zeros((2, expected_frames), dtype=np.float32)
+        path = Path(clip.source_path)
+        if not path.is_file():
+            return out
+
+        span = clip_source_span(clip, is_image=False)
+        if span <= 1e-6:
+            return out
+
+        try:
+            container = av.open(str(path))
+        except av.AVError:
+            return out
+
+        try:
+            if not container.streams.audio:
+                return out
+            stream = container.streams.audio[0]
+            time_base = float(stream.time_base) if stream.time_base else (1.0 / AUDIO_SAMPLE_RATE)
+            start_pts = int(stream.start_time) if stream.start_time is not None else 0
+
+            # Seek close to source_in before decoding/trimming so long files stay fast.
+            if clip.source_in > 0.15:
+                seek_sec = max(0.0, clip.source_in - 0.15)
+                target_pts = start_pts + int(seek_sec / time_base)
+                try:
+                    container.seek(
+                        target_pts,
+                        backward=True,
+                        any_frame=False,
+                        stream=stream,
+                    )
+                except av.AVError:
+                    pass
+
+            graph = av.filter.Graph()
+            sample_rate = int(getattr(stream, "rate", None) or AUDIO_SAMPLE_RATE)
+            fmt_obj = getattr(stream, "format", None)
+            fmt_name = fmt_obj.name if fmt_obj is not None else "fltp"
+            layout_obj = getattr(stream, "layout", None)
+            layout_name = layout_obj.name if layout_obj is not None else "stereo"
+            tb_str = str(stream.time_base) if stream.time_base else f"1/{sample_rate}"
+            abuf = graph.add(
+                "abuffer",
+                f"time_base={tb_str}:sample_rate={sample_rate}:sample_fmt={fmt_name}:channel_layout={layout_name}",
+            )
+            prev = abuf
+
+            def _chain(flt_name: str, args: str | None = None) -> None:
+                nonlocal prev
+                node = graph.add(flt_name, args) if args is not None else graph.add(flt_name)
+                prev.link_to(node)
+                prev = node
+
+            _chain("aresample", str(AUDIO_SAMPLE_RATE))
+            _chain("aformat", f"sample_fmts=fltp:channel_layouts=stereo:sample_rates={AUDIO_SAMPLE_RATE}")
+            _chain("atrim", f"start={clip.source_in:.6f}:duration={span:.6f}")
+            _chain("asetpts", "PTS-STARTPTS")
+            if clip.reversed:
+                _chain("areverse")
+                _chain("asetpts", "PTS-STARTPTS")
+            if abs(clip.speed - 1.0) > 1e-6:
+                if clip.preserve_pitch:
+                    for fac in build_atempo_factors(clip.speed):
+                        _chain("atempo", f"{fac:.6f}")
+                else:
+                    rate_hz = max(4000, int(round(AUDIO_SAMPLE_RATE * float(clip.speed))))
+                    _chain("asetrate", str(rate_hz))
+                    _chain("aresample", str(AUDIO_SAMPLE_RATE))
+            _chain("atrim", f"duration={clip.duration:.6f}")
+            _chain("aformat", f"sample_fmts=fltp:channel_layouts=stereo:sample_rates={AUDIO_SAMPLE_RATE}")
+            sink = graph.add("abuffersink")
+            prev.link_to(sink)
+            graph.configure()
+
+            stop_pts_sec = clip.source_in + span + 0.5
+            for frame in container.decode(stream):
+                if cancel_event is not None and cancel_event.is_set():
+                    return out
+                if frame.pts is not None:
+                    norm_pts = int(frame.pts) - start_pts
+                    frame_sec = norm_pts * time_base
+                    if frame_sec > stop_pts_sec:
+                        break
+                    frame.pts = max(0, norm_pts)
+                try:
+                    abuf.push(frame)
+                except av.EOFError:
+                    break
+                except av.AVError:
+                    break
+            if cancel_event is None or not cancel_event.is_set():
+                try:
+                    abuf.push(None)
+                except (av.EOFError, av.AVError):
+                    pass
+
+            collected: list[av.AudioFrame] = []
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return out
+                try:
+                    out_frame = sink.pull()
+                except av.EOFError:
+                    break
+                except av.AVError:
+                    break
+                collected.append(out_frame)
+
+            arr = self._frames_to_stereo_float(collected)
+            take = min(expected_frames, int(arr.shape[1]))
+            if take > 0:
+                out[:, :take] = arr[:, :take]
+            return out
+        finally:
+            try:
+                container.close()
+            except av.AVError:
+                pass
 
     def _open_cursor(self, clip_id: str, path: Path) -> _AudioCursor | None:
         key = (clip_id, str(path.resolve()))
@@ -286,7 +477,11 @@ class ProjectAudioMixer:
         active_clips = _iter_active_audio_clips(project)
 
         with self._lock:
-            active_keys = {(c.id, str(Path(c.source_path).resolve())) for c in active_clips}
+            active_keys = {
+                (c.id, str(Path(c.source_path).resolve()))
+                for c in active_clips
+                if not self._clip_is_retimed(c)
+            }
             for stale_key in [k for k in self._cursors if k not in active_keys]:
                 self._drop_cursor(stale_key)
 
@@ -304,25 +499,34 @@ class ProjectAudioMixer:
                 if seg_frames <= 0:
                     continue
 
-                src_start_t = max(0.0, clip.source_in + (ov_start_t - clip.timeline_start))
-                src_sample0 = int(round(src_start_t * AUDIO_SAMPLE_RATE))
-                samples = self._read_clip_samples(
-                    clip,
-                    src_sample0,
-                    seg_frames,
-                    cancel_event=cancel_event,
-                )
-                mixed[:, dst0:dst1] += samples * float(clip.volume)
+                if self._clip_is_retimed(clip):
+                    pcm = self._get_or_render_retimed_pcm(clip, cancel_event=cancel_event)
+                    loc0 = max(0, int(round((ov_start_t - clip.timeline_start) * AUDIO_SAMPLE_RATE)))
+                    avail = max(0, min(seg_frames, int(pcm.shape[1]) - loc0))
+                    if avail > 0:
+                        mixed[:, dst0 : dst0 + avail] += pcm[:, loc0 : loc0 + avail] * float(clip.volume)
+                else:
+                    src_start_t = max(0.0, clip.source_in + (ov_start_t - clip.timeline_start))
+                    src_sample0 = int(round(src_start_t * AUDIO_SAMPLE_RATE))
+                    samples = self._read_clip_samples(
+                        clip,
+                        src_sample0,
+                        seg_frames,
+                        cancel_event=cancel_event,
+                    )
+                    mixed[:, dst0:dst1] += samples * float(clip.volume)
 
         clamped = np.clip(mixed, -1.0, 1.0)
         interleaved = np.rint(clamped.T * 32767.0).astype(np.int16)
         return np.ascontiguousarray(interleaved).tobytes()
 
     def close(self) -> None:
-        """Close all open PyAV audio containers."""
+        """Close all open PyAV audio containers and release retimed audio cache."""
         with self._lock:
             for key in list(self._cursors.keys()):
                 self._drop_cursor(key)
+            self._retimed_pcm_cache.clear()
+            self._retimed_pcm_bytes = 0
 
 
 class _AudioMixWorker(QThread):

@@ -18,7 +18,13 @@ from layercut.ai.hand_detector import HandDetection, HandDetector, OnnxHandDetec
 from layercut.ai.matte_engine import _apply_rotation_ccw, _resolve_frame_rotation_ccw
 from layercut.ai.model_manager import AiError, AiRuntimeUnavailableError
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
-from layercut.core.models import Clip, HandAnchor, HandSide, evaluate_clip_transform
+from layercut.core.models import (
+    Clip,
+    HandAnchor,
+    HandSide,
+    clip_timeline_to_source_time,
+    evaluate_clip_transform,
+)
 from layercut.core.tracking import TrackSample
 from layercut.preview.compositor import compute_layer_placement
 from layercut.preview.proxy_decoder import MAX_PREVIEW_HEIGHT, compute_proxy_dimensions
@@ -565,10 +571,7 @@ class OpenCvTrackerEngine:
 
     @staticmethod
     def _timeline_to_source_time(clip: Clip, timeline_t: float, *, is_image: bool) -> float:
-        if is_image:
-            return 0.0
-        local_offset = max(0.0, min(clip.duration, timeline_t - clip.timeline_start))
-        return max(0.0, clip.source_in + local_offset)
+        return clip_timeline_to_source_time(clip, timeline_t, is_image=is_image)
 
     def track_clip(
         self,
