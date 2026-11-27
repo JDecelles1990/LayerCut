@@ -14,6 +14,7 @@ from layercut.core.editing import (
     add_clip_to_track,
     add_marker,
     clamp_clip_move,
+    clear_callout_keyframes,
     compute_fill_frame_scale,
     create_default_project,
     delete_callout,
@@ -22,6 +23,7 @@ from layercut.core.editing import (
     ensure_standard_tracks,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    find_adjacent_callout_keyframe_time,
     find_adjacent_keyframe_time,
     find_adjacent_marker,
     find_callout,
@@ -29,6 +31,7 @@ from layercut.core.editing import (
     move_callout,
     move_clip,
     move_marker,
+    remove_callout_keyframe_at,
     remove_clip_keyframe_at,
     split_clip_at_playhead,
     trim_callout_left,
@@ -37,6 +40,7 @@ from layercut.core.editing import (
     trim_clip_right,
     update_callout,
     update_marker,
+    upsert_callout_keyframe,
     upsert_clip_keyframe,
 )
 from layercut.core.media_probe import MediaInfo
@@ -49,6 +53,8 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
 )
 from layercut.preview.compositor import compute_layer_placement
 from layercut.ui.timeline_scale import TimelineScale
@@ -377,3 +383,36 @@ def test_callout_editing_crud_detachment_and_snap_targets() -> None:
 
     assert delete_callout(project, c.id) is True
     assert find_callout(project, c.id) is None
+
+
+def test_callout_keyframe_crud_and_trim_continuity() -> None:
+    project = create_default_project()
+    c = add_callout(project, text="Tracked", timeline_start=1.0, duration=4.0, opacity=1.0)
+    upsert_callout_keyframe(c, 1.0, Transform(scale=0.8, offset_x=-200.0, offset_y=-40.0), opacity=0.4)
+    upsert_callout_keyframe(c, 5.0, Transform(scale=1.6, offset_x=200.0, offset_y=40.0), opacity=1.0)
+
+    assert find_adjacent_callout_keyframe_time(c, 3.0, -1) == pytest.approx(1.0)
+    assert find_adjacent_callout_keyframe_time(c, 3.0, 1) == pytest.approx(5.0)
+
+    # Left-trim from 1.0 to 2.0 preserves interpolated value at t=2.0 (-100, -20, 1.0, 0.55)
+    assert trim_callout_left(project, c.id, 2.0) is True
+    assert c.timeline_start == pytest.approx(2.0)
+    assert c.duration == pytest.approx(3.0)
+    tf_start = evaluate_callout_local_transform(c, 2.0)
+    assert tf_start.offset_x == pytest.approx(-100.0)
+    assert tf_start.scale == pytest.approx(1.0)
+    assert evaluate_callout_local_opacity(c, 2.0) == pytest.approx(0.55)
+
+    # Right-trim from 5.0 to 4.0 preserves interpolated value at t=4.0 (100, 20, 1.4, 0.85)
+    assert trim_callout_right(project, c.id, 4.0) is True
+    assert c.duration == pytest.approx(2.0)
+    tf_end = evaluate_callout_local_transform(c, 4.0)
+    assert tf_end.offset_x == pytest.approx(100.0)
+    assert tf_end.scale == pytest.approx(1.4)
+    assert evaluate_callout_local_opacity(c, 4.0) == pytest.approx(0.85)
+
+    assert remove_callout_keyframe_at(c, 2.0) is True
+    assert len(c.keyframes) == 1
+    assert clear_callout_keyframes(c, 3.0) is True
+    assert c.keyframes == []
+    assert c.offset_x == pytest.approx(100.0)

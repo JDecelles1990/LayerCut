@@ -105,9 +105,13 @@ dependencies = [
 [package.optional-dependencies]
 ai = [
     { name = "onnxruntime-directml" },
+    { name = "opencv-contrib-python-headless" },
 ]
 dev = [
     { name = "pytest" },
+]
+track = [
+    { name = "opencv-contrib-python-headless" },
 ]
 
 [package.dev-dependencies]
@@ -120,10 +124,12 @@ requires-dist = [
     { name = "av", specifier = ">=12.0" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "onnxruntime-directml", marker = "extra == 'ai'", specifier = ">=1.19" },
+    { name = "opencv-contrib-python-headless", marker = "extra == 'ai'", specifier = ">=4.9" },
+    { name = "opencv-contrib-python-headless", marker = "extra == 'track'", specifier = ">=4.9" },
     { name = "pyside6", specifier = ">=6.6" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
 ]
-provides-extras = ["ai", "dev"]
+provides-extras = ["ai", "track", "dev"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0" }]
@@ -312,6 +318,27 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl", hash = "sha256:f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614", size = 25111930, upload-time = "2026-03-17T21:47:18.419Z" },
     { url = "https://files.pythonhosted.org/packages/60/53/2bd2696fac19cf8ca55496a0bcfe431f3aff9579eabbb0e231dc238acf6f/onnxruntime_directml-1.24.4-cp313-cp313-win_amd64.whl", hash = "sha256:2f1031cb2281e5b27cca9efe0b9399317c7286e4d226f7a79d4ab79bbd94d19e", size = 25112253, upload-time = "2026-03-17T21:47:22.043Z" },
     { url = "https://files.pythonhosted.org/packages/b7/04/816932a3ade867a687e406716ca76e0774c6b921545b45818e3ebfcc54ce/onnxruntime_directml-1.24.4-cp314-cp314-win_amd64.whl", hash = "sha256:51d86bb949488e572b00422f344990a4a81d982416d73b6c0e4ced2bcd423d19", size = 25571098, upload-time = "2026-03-17T21:47:25.461Z" },
+]
+
+[[package]]
+name = "opencv-contrib-python-headless"
+version = "5.1.0.95"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/76/f7/52d9f0730e1e067461e6e91926d666b57ec8659ff530bf9e8a0bce309109/opencv_contrib_python_headless-5.1.0.95.tar.gz", hash = "sha256:5044818ec42c92175611f04c789927e6d99eab2d3fccbd413aae3f7747b5eb42", size = 155754799, upload-time = "2026-11-17T18:18:41.481Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e9/fc/e93b0ea2e7e2120b996ec77cfa536ffcfc844ffd7c28c670804a8507c535/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-macosx_15_0_arm64.whl", hash = "sha256:7cb7167f661efceeaafb608374996281d8b7612e74fb137ee9d046f539b19cbf", size = 34536966, upload-time = "2026-11-17T17:41:04.802Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/7a/52669cb05c3a0027d0240e13daf3d00a846b6cab64e1e9b4fb6c010df066/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-macosx_15_0_x86_64.whl", hash = "sha256:ebef6ac52f4514c04192492b090608788e565eb9cd1dac2c003a3cbf6042ae0c", size = 56439355, upload-time = "2026-11-17T17:41:07.724Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/bc/6f16292a1e073edec51494ac15c7c903ef766860c3a54269bf5af2423a32/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:54c5a0d5f0120cce99f5b99d9703a57c2243d463c23864ee3e946d8e1e41db38", size = 44525300, upload-time = "2026-11-17T18:15:37.389Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/9b/0f640c00fb155b1e604ba6a6875c261f35cd2b1add7c8c9d44ed39a02e45/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ec275b897ba02a39fcf586e562225fdfa0e3829467667b369c1563d1c10db8cf", size = 67301035, upload-time = "2026-11-17T18:15:51.478Z" },
+    { url = "https://files.pythonhosted.org/packages/27/ea/d1eec1ead97d37d3edf97dfa775df71f8b5701ad522a723ec715a3dc347d/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fcacc50aa6901e649aa865e318cb15e17f312972957467fb6d75c8350411d17b", size = 48917066, upload-time = "2026-11-17T18:16:02.843Z" },
+    { url = "https://files.pythonhosted.org/packages/df/68/cb642eb7e439d7fe7bc8a3576cfc27f9270a06ea6c5a008322438c7122fa/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:199a389eddab2e49f544378ab37cd927d24cd0f1b13e0600b65c87b334aa5585", size = 73441942, upload-time = "2026-11-17T18:16:15.205Z" },
+    { url = "https://files.pythonhosted.org/packages/65/35/f9e24f7486b63d1b2c0fcf870d5bdb0bf3f90fed8cc14eefec7be53c5017/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-win32.whl", hash = "sha256:f8b25563a4a859de84ed337a2c287ced0770f478c588cf2be794f3fa9318a49a", size = 47299622, upload-time = "2026-11-17T14:37:54.37Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/d6/5b8a1bc12548f42c6a2922c84b49d2afed735f39b27f14483a33736e7d61/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-win_amd64.whl", hash = "sha256:9d9c1f0592c70377d510d436ec246432177cb02f4eee1c6d09fc89661bb133a9", size = 59085595, upload-time = "2026-11-17T14:37:49.17Z" },
+    { url = "https://files.pythonhosted.org/packages/40/b4/54984e822cdbe9dc2b7415416c64f079d97d30a7de04ee6de231ba38f652/opencv_contrib_python_headless-5.1.0.95-cp37-abi3-win_arm64.whl", hash = "sha256:e54171a1e31768f15e904b26892ee8b5860c2fba061732422c0256e048b28918", size = 26993609, upload-time = "2026-11-17T14:37:43.498Z" },
 ]
 
 [[package]]

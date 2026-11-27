@@ -360,3 +360,96 @@ def test_rvm_engine_directml_and_rotated_phone_clip_and_still(
         arr = next(container.decode(video=0)).to_ndarray(format="gray")
     assert arr.shape == (120, 200)
     assert int(arr[60, 100]) == 255
+
+
+def test_rvm_engine_vfr_burst_pts_windows_part_cleanup_and_dml_fallback_log(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ort = pytest.importorskip("onnxruntime")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    from fractions import Fraction
+
+    model_path = tmp_path / "mini_rvm.onnx"
+    model_path.write_bytes(_build_minimal_rvm_signature_onnx())
+
+    # 1) Create a synthetic VFR clip with duplicate initial PTS and 60-120fps bursts.
+    vfr_mp4 = tmp_path / "vfr_burst.mp4"
+    tb = Fraction(1, 1000)
+    with av.open(str(vfr_mp4), mode="w") as c:
+        s = c.add_stream("libx264", rate=Fraction(28, 1))
+        s.width = 160
+        s.height = 120
+        s.pix_fmt = "yuv420p"
+        s.time_base = tb
+        s.codec_context.time_base = tb
+        vfr_times_ms = [0, 0, 50, 100, 140, 180, 220, 250] + [250 + i * 8 for i in range(1, 30)]
+        img = np.zeros((120, 160, 3), dtype=np.uint8)
+        img[20:100, 40:120] = 255
+        last_pts = -1
+        for ms in vfr_times_ms:
+            pts = ms if ms > last_pts else last_pts + 1
+            last_pts = pts
+            vf = av.VideoFrame.from_ndarray(img, format="rgb24").reformat(format="yuv420p")
+            vf.pts = pts
+            vf.time_base = tb
+            for pkt in s.encode(vf):
+                c.mux(pkt)
+        for pkt in s.encode(None):
+            c.mux(pkt)
+
+    engine = RvmOnnxMatteEngine(model_path=model_path, prefer_directml=False)
+    out_matte = tmp_path / "vfr_matte.mp4"
+    res = engine.generate_matte(vfr_mp4, out_matte)
+    assert res == out_matte and out_matte.is_file()
+    with av.open(str(out_matte)) as mc:
+        decoded_frames = list(mc.decode(video=0))
+    assert len(decoded_frames) == len(vfr_times_ms)
+
+    # 2) Mid-clip failure after out_container opens must raise the real AiError (not WinError 32)
+    #    and must never leave a .part.mp4 file behind on Windows.
+    fail_engine = RvmOnnxMatteEngine(model_path=model_path, prefer_directml=False)
+    orig_run_step = fail_engine._run_step
+    step_calls = {"n": 0}
+
+    def _fail_at_frame_5(src_tensor, states, ds_arr):
+        step_calls["n"] += 1
+        if step_calls["n"] == 5:
+            raise RuntimeError("injected frame-5 failure")
+        return orig_run_step(src_tensor, states, ds_arr)
+
+    monkeypatch.setattr(fail_engine, "_run_step", _fail_at_frame_5)
+    fail_out = tmp_path / "fail_mid.mp4"
+    with pytest.raises(RuntimeError, match="injected frame-5 failure"):
+        fail_engine.generate_matte(vfr_mp4, fail_out)
+    assert not fail_out.exists()
+    assert not fail_out.with_name(f"{fail_out.stem}.part{fail_out.suffix}").exists()
+
+    # 3) DirectML session.run() failure falls back cleanly to CPU and logs traceback to ai_cutout.log.
+    fallback_engine = RvmOnnxMatteEngine(model_path=model_path, prefer_directml=True)
+
+    class _DmlRunFailSession:
+        def get_providers(self):
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, *_args, **_kwargs):
+            raise RuntimeError("DirectML Resize op failure")
+
+    orig_create = fallback_engine._create_session
+
+    def _patched_create(*, force_cpu: bool = False):
+        if not force_cpu:
+            fallback_engine._provider_label = "GPU (DirectML)"
+            return _DmlRunFailSession()
+        return orig_create(force_cpu=True)
+
+    monkeypatch.setattr(fallback_engine, "_create_session", _patched_create)
+    fallback_out = tmp_path / "dml_fallback_matte.mp4"
+    fallback_engine.generate_matte(vfr_mp4, fallback_out)
+    assert fallback_out.is_file()
+    assert fallback_engine.active_provider_label == "CPU"
+    log_file = tmp_path / "localappdata" / "LayerCut" / "logs" / "ai_cutout.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "DirectML Resize op failure" in log_text
+    assert ort is not None

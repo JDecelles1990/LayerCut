@@ -22,15 +22,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from layercut.ai import TrackSelection
 from layercut.core.editing import (
     add_callout,
+    apply_tracked_path_to_callout,
+    apply_tracked_path_to_clip,
+    clear_callout_keyframes,
+    clear_clip_keyframes,
     create_default_project,
     ensure_standard_tracks,
     find_callout,
     find_clip_and_track,
 )
 from layercut.core.media_probe import MediaInfo
-from layercut.core.models import Project, ResolutionPreset
+from layercut.core.models import Project, ResolutionPreset, TrackKind
+from layercut.preview.viewport_math import hit_test_layers
 from layercut.ui.demo_project import DemoSynthesisWorker
 from layercut.ui.export_dialog import ExportDialog
 from layercut.ui.inspector import ClipInspectorWidget
@@ -221,6 +227,8 @@ class MainWindow(QMainWindow):
         self._preview_panel.calloutSelected.connect(self._on_preview_callout_selected)
         self._preview_panel.calloutDropRequested.connect(self._on_callout_drop_requested)
         self._preview_panel.calloutDropArmedChanged.connect(self._on_callout_drop_armed_changed)
+        self._preview_panel.trackPickRequested.connect(self._on_track_pick_requested)
+        self._preview_panel.trackPickArmedChanged.connect(self._on_track_pick_armed_changed)
         self._preview_panel.liveTransformChanged.connect(self._on_preview_live_transform_changed)
         self._preview_panel.transformDragCommitted.connect(self._on_timeline_project_mutated)
 
@@ -235,6 +243,9 @@ class MainWindow(QMainWindow):
         self._inspector.cutoutGenerated.connect(self._on_inspector_cutout_generated)
         self._inspector.calloutEdited.connect(self._on_inspector_callout_edited)
         self._inspector.calloutDeleteRequested.connect(self._timeline.delete_callout_by_id)
+        self._inspector.trackPickToggled.connect(self._on_track_pick_toggled)
+        self._inspector.trackCompleted.connect(self._on_inspector_track_completed)
+        self._inspector.clearTrackPinsRequested.connect(self._on_inspector_clear_track_pins)
         self._inspector.playheadJumpRequested.connect(self._on_inspector_playhead_jump)
         self._inspector.statusMessage.connect(self.statusBar().showMessage)
 
@@ -267,6 +278,10 @@ class MainWindow(QMainWindow):
                     return True
                 if key == Qt.Key.Key_P:
                     self._preview_panel.toggle_callout_drop_armed()
+                    return True
+                if key == Qt.Key.Key_Escape and self._preview_panel.is_track_pick_armed:
+                    self._preview_panel.set_track_pick_armed(False)
+                    self.statusBar().showMessage("Smart tracking cancelled")
                     return True
                 if key == Qt.Key.Key_Escape and self._preview_panel.is_callout_drop_armed:
                     self._preview_panel.set_callout_drop_armed(False)
@@ -363,12 +378,16 @@ class MainWindow(QMainWindow):
         self._inspector.set_playhead(seconds)
 
     def _on_selection_changed(self, clip_id: object) -> None:
+        if self._preview_panel.is_track_pick_armed:
+            self._preview_panel.set_track_pick_armed(False)
         sel = clip_id if isinstance(clip_id, str) else None
         if sel is not None or self._timeline.selected_callout_id is None:
             self._preview_panel.set_selected_clip(sel)
         self._refresh_inspector()
 
     def _on_callout_selection_changed(self, callout_id: object) -> None:
+        if self._preview_panel.is_track_pick_armed:
+            self._preview_panel.set_track_pick_armed(False)
         sel = callout_id if isinstance(callout_id, str) else None
         self._preview_panel.set_selected_callout(sel)
         self._refresh_inspector()
@@ -388,6 +407,201 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Click anywhere on the video frame to drop a Callout Pin (Esc to cancel)")
         else:
             self.statusBar().showMessage("Ready")
+
+    def _on_track_pick_toggled(self, armed: bool) -> None:
+        if armed:
+            self._preview_panel.pause()
+        self._preview_panel.set_track_pick_armed(armed)
+
+    def _on_track_pick_armed_changed(self, armed: bool) -> None:
+        self._inspector.set_track_pick_checked(armed)
+        if armed:
+            self.statusBar().showMessage(
+                "Click or drag a box around the moving subject on the video — Esc to cancel"
+            )
+        else:
+            self.statusBar().showMessage("Ready")
+
+    def _on_track_pick_requested(
+        self,
+        cx: float,
+        cy: float,
+        box_w: float,
+        box_h: float,
+    ) -> None:
+        self._preview_panel.pause()
+        playhead = self._preview_panel.playhead_seconds
+
+        sel_callout = self._timeline.selected_callout_id
+        sel_clip = self._timeline.selected_clip_id
+        target_kind: str | None = None
+        target_id: str | None = None
+        exclude_clip_id: str | None = None
+        below_track_id: str | None = None
+
+        if sel_callout is not None and find_callout(self._project, sel_callout) is not None:
+            target_kind = "callout"
+            target_id = sel_callout
+        elif sel_clip is not None:
+            found = find_clip_and_track(self._project, sel_clip)
+            if found is not None and found[0].kind is TrackKind.VIDEO:
+                target_kind = "clip"
+                target_id = sel_clip
+                exclude_clip_id = sel_clip
+                below_track_id = found[0].id
+
+        if target_kind is None or target_id is None:
+            self._preview_panel.set_track_pick_armed(False)
+            self.statusBar().showMessage("Select an overlay clip (V2–V4) or Callout Pin before tracking")
+            return
+
+        media_dims = {
+            k: (int(info.width), int(info.height))
+            for k, info in self._media_bin.media_catalog.items()
+            if info.width > 0 and info.height > 0
+        }
+        hit = hit_test_layers(
+            cx,
+            cy,
+            self._project,
+            playhead,
+            media_dims,
+            exclude_clip_id=exclude_clip_id,
+            below_track_id=below_track_id,
+        )
+        self._preview_panel.set_track_pick_armed(False)
+
+        # Safeguard #3: Clear empty-canvas feedback when no reference clip lies under the pick.
+        if hit is None:
+            self.statusBar().showMessage(
+                "No active background video clip under that point at current playhead — "
+                "move over a visible reference clip and try again"
+            )
+            return
+
+        ref_track, ref_clip, _rect = hit
+        selection = TrackSelection(
+            anchor_time=playhead,
+            canvas_x=cx,
+            canvas_y=cy,
+            canvas_box_w=box_w,
+            canvas_box_h=box_h,
+        )
+        ref_info = self._media_bin.lookup(ref_clip.source_path)
+        started = self._inspector.start_object_tracking(
+            target_kind=target_kind,
+            target_id=target_id,
+            ref_clip=ref_clip,
+            selection=selection,
+            canvas_size=self._project.resolution.dimensions,
+            media_info=ref_info,
+        )
+        if started:
+            self.statusBar().showMessage(
+                f"Tracking subject on {ref_track.name} ({Path(ref_clip.source_path).name})..."
+            )
+
+    def _on_inspector_track_completed(
+        self,
+        target_kind: str,
+        target_id: str,
+        samples: list[Any],
+        anchor_time: float,
+        track_scale: bool,
+    ) -> None:
+        """Apply smoothed + RDP-simplified tracked keyframes strictly by target ID."""
+        if not samples:
+            self.statusBar().showMessage("Object tracking returned no samples")
+            return
+
+        before_dict = self._project.to_dict()
+        before_sel = self._current_selection_id()
+        if target_kind == "callout":
+            callout = find_callout(self._project, target_id)
+            if callout is None:
+                return
+            kfs = apply_tracked_path_to_callout(
+                callout,
+                samples,
+                anchor_time=anchor_time,
+                track_scale=track_scale,
+                clear_existing=True,
+                project=self._project,
+            )
+            desc = "Smart track callout"
+            label = callout.text or "Callout"
+        elif target_kind == "clip":
+            found = find_clip_and_track(self._project, target_id)
+            if found is None:
+                return
+            _track, clip = found
+            kfs = apply_tracked_path_to_clip(
+                clip,
+                samples,
+                anchor_time=anchor_time,
+                track_scale=track_scale,
+                clear_existing=True,
+            )
+            desc = "Smart track clip"
+            label = Path(clip.source_path).name
+        else:
+            return
+
+        after_dict = self._project.to_dict()
+        after_sel = before_sel
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before_dict,
+                after_dict,
+                before_sel,
+                after_sel,
+                desc,
+                already_applied=True,
+            )
+        )
+        self._refresh_inspector()
+        self._timeline._canvas.update()
+        self._preview_panel.overlay.update()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+        self.statusBar().showMessage(f"Tracked {label}: {len(kfs)} motion pins applied")
+
+    def _on_inspector_clear_track_pins(self, target_kind: str, target_id: str) -> None:
+        before_dict = self._project.to_dict()
+        before_sel = self._current_selection_id()
+        playhead = self._preview_panel.playhead_seconds
+        if target_kind == "callout":
+            callout = find_callout(self._project, target_id)
+            if callout is None or not clear_callout_keyframes(callout, playhead):
+                return
+            desc = "Clear callout track pins"
+        elif target_kind == "clip":
+            found = find_clip_and_track(self._project, target_id)
+            if found is None or not clear_clip_keyframes(found[1], playhead):
+                return
+            desc = "Clear clip track pins"
+        else:
+            return
+
+        after_dict = self._project.to_dict()
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before_dict,
+                after_dict,
+                before_sel,
+                before_sel,
+                desc,
+                already_applied=True,
+            )
+        )
+        self._refresh_inspector()
+        self._timeline._canvas.update()
+        self._preview_panel.overlay.update()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+        self.statusBar().showMessage("Cleared track pins")
 
     def _on_callout_drop_requested(self, offset_x: float, offset_y: float) -> None:
         before = self._project.to_dict()

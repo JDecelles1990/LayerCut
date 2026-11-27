@@ -670,3 +670,91 @@ def test_export_9x16_keyframed_cutout_and_still_image_png_matte(
     assert int(cyan.sum()) > 500
     _ys, xs = np.where(cyan)
     assert float((xs.min() + xs.max()) * 0.5) > 410.0
+
+
+def test_export_65_keyframe_tracked_callout_with_balanced_tree_and_spill_parity(
+    make_color_clip,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bg_clip = make_color_clip("track_bg.mp4", "#0F172A", duration=2.0, width=1280, height=720)
+    # 65 keyframes spanning [0.2s .. 1.8s] (non-zero timeline_start=0.2s) moving left-to-right & down.
+    kfs = [
+        TransformKeyframe(
+            time_offset=(1.6 * i) / 64.0,
+            offset_x=-320.0 + (640.0 * i) / 64.0,
+            offset_y=-140.0 + (280.0 * i) / 64.0,
+            scale=0.85 + (0.3 * i) / 64.0,
+            opacity=1.0,
+        )
+        for i in range(65)
+    ]
+    callout = CanvasCallout(
+        id="tracked-pill",
+        text="Tracked 65",
+        timeline_start=0.2,
+        duration=1.6,
+        blend_mode=BlendMode.NORMAL,
+        style=CalloutStyle.STORY_PILL,
+        color="#f59e0b",
+        text_color="#ffffff",
+        font_size=28,
+        keyframes=kfs,
+    )
+    project = Project(
+        name="Tracked Callout 65 KF",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(bg_clip), timeline_start=0.0, duration=2.0)],
+            )
+        ],
+        callouts=[callout],
+    )
+    callout_pngs = export_callout_pngs(project, tmp_path / "callout_pngs")
+    out_mp4 = tmp_path / "export_tracked_65.mp4"
+
+    # Force spill path during real FFmpeg 9.1 encode and confirm cleanup afterward.
+    monkeypatch.setattr("layercut.render.exporter.FILTER_COMPLEX_SPILL_CHARS", 1000)
+    res = export_project(
+        project,
+        out_mp4,
+        prefer_nvenc=False,
+        callout_images=callout_pngs,
+    )
+    assert res.output_path == out_mp4 and out_mp4.is_file()
+    assert list(tmp_path.glob("*.fc.txt")) == []
+
+    decoder = ProxyDecoder(max_height=540, use_disk_cache=False)
+    try:
+        exp_xs: list[float] = []
+        exp_ys: list[float] = []
+        for t in (0.3, 1.0, 1.7):
+            exp_rgb = _decode_midpoint_rgb(out_mp4, t)
+            layers = decoder.decode_project_layers(project, t) + build_callout_layer_frames(project, t)
+            cpu_rgb = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(
+                np.float32
+            )
+            exp_pill = (exp_rgb[..., 0] - exp_rgb[..., 2]) > 60.0
+            cpu_pill = (cpu_rgb[..., 0] - cpu_rgb[..., 2]) > 60.0
+            assert exp_pill.any() and cpu_pill.any(), f"Missing tracked callout at t={t}"
+            ey, ex = np.where(exp_pill)
+            cy, cx = np.where(cpu_pill)
+            exp_cx = float((ex.min() + ex.max()) * 0.5)
+            exp_cy = float((ey.min() + ey.max()) * 0.5)
+            cpu_cx = float((cx.min() + cx.max()) * 0.5)
+            cpu_cy = float((cy.min() + cy.max()) * 0.5)
+            assert exp_cx == pytest.approx(cpu_cx, abs=8.0)
+            assert exp_cy == pytest.approx(cpu_cy, abs=8.0)
+            exp_xs.append(exp_cx)
+            exp_ys.append(exp_cy)
+
+        assert exp_xs[0] < exp_xs[1] < exp_xs[2]
+        assert exp_ys[0] < exp_ys[1] < exp_ys[2]
+        assert exp_xs[2] - exp_xs[0] > 450.0
+        assert exp_ys[2] - exp_ys[0] > 180.0
+    finally:
+        decoder.close()

@@ -73,7 +73,7 @@ uniform sampler2D u_top_tex;
 uniform sampler2D u_matte_tex;
 uniform vec2 u_rect_min;
 uniform vec2 u_rect_size;
-uniform float u_matte_lo;
+uniform vec2 u_matte_params;
 
 void main() {
     vec2 canvas_td = vec2(v_uv.x, 1.0 - v_uv.y);
@@ -84,7 +84,7 @@ void main() {
     }
     float src_a = texture(u_top_tex, clip_uv).a;
     float m = texture(u_matte_tex, clip_uv).r;
-    float subj_a = clamp((m - u_matte_lo) * 5.0, 0.0, 1.0) * src_a;
+    float subj_a = clamp((m - u_matte_params.x) * 5.0, 0.0, 1.0) * src_a;
     fragColor = vec4(subj_a, subj_a, subj_a, 1.0);
 }
 """
@@ -122,12 +122,13 @@ out vec4 fragColor;
 uniform sampler2D u_mask_tex;
 uniform vec2 u_step_uv;
 uniform int u_radius;
-uniform float u_sigma;
+uniform vec2 u_blur_params;
 
 void main() {
     vec2 uv_min = 0.5 * abs(u_step_uv);
     vec2 uv_max = vec2(1.0) - uv_min;
-    float s2 = max(1e-4, u_sigma * u_sigma);
+    float sigma = u_blur_params.x;
+    float s2 = max(1e-4, sigma * sigma);
     float sum_w = 0.0;
     float sum_v = 0.0;
     for (int i = -48; i <= 48; ++i) {
@@ -385,7 +386,10 @@ class GLCompositorRenderer:
             QVector2D(step_x, step_y),
         )
         self._blur_prog.setUniformValue(self._blur_prog.uniformLocation("u_radius"), int(radius))
-        self._blur_prog.setUniformValue(self._blur_prog.uniformLocation("u_sigma"), float(sigma))
+        self._blur_prog.setUniformValue(
+            self._blur_prog.uniformLocation("u_blur_params"),
+            QVector2D(float(sigma), 0.0),
+        )
         gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         gl.glBindTexture(_GL_TEXTURE_2D, 0)
         self._blur_prog.release()
@@ -444,8 +448,8 @@ class GLCompositorRenderer:
             QVector2D(placement.u_size, placement.v_size),
         )
         self._matte_place_prog.setUniformValue(
-            self._matte_place_prog.uniformLocation("u_matte_lo"),
-            float(matte_lo),
+            self._matte_place_prog.uniformLocation("u_matte_params"),
+            QVector2D(float(matte_lo), 0.0),
         )
         gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         matte_tex.release(1)

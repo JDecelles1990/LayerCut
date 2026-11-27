@@ -22,9 +22,18 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
+)
+from layercut.core.tracking import (
+    TrackSample,
+    apply_tracked_path_to_callout,
+    apply_tracked_path_to_clip,
+    simplify_track_keyframes,
+    smooth_track_samples,
 )
 
 EPSILON = 1e-6
@@ -255,41 +264,15 @@ def trim_clip_left(
     new_duration = max(min_duration, old_end - new_start)
 
     if clip.keyframes:
-        boundary_tf = evaluate_clip_transform(clip, new_start)
-        boundary_op = evaluate_clip_opacity(clip, new_start)
-        orig_kfs = list(clip.keyframes)
-        kept = [
-            TransformKeyframe(
-                time_offset=min(new_duration, max(0.0, kf.time_offset - delta)),
-                offset_x=kf.offset_x,
-                offset_y=kf.offset_y,
-                scale=kf.scale,
-                opacity=kf.opacity,
-            )
-            for kf in orig_kfs
-            if -EPSILON <= (kf.time_offset - delta) <= new_duration + EPSILON
-        ]
-        if (
-            delta > EPSILON
-            and orig_kfs[0].time_offset < delta - EPSILON
-            and orig_kfs[-1].time_offset > delta + EPSILON
-            and not any(kf.time_offset <= EPSILON for kf in kept)
-        ):
-            kept.insert(
-                0,
-                TransformKeyframe(
-                    time_offset=0.0,
-                    offset_x=boundary_tf.offset_x,
-                    offset_y=boundary_tf.offset_y,
-                    scale=boundary_tf.scale,
-                    opacity=boundary_op,
-                ),
-            )
-        if not kept:
-            clip.transform = boundary_tf
-            clip.opacity = boundary_op
-        kept.sort(key=lambda k: k.time_offset)
-        clip.keyframes = kept
+        clip.keyframes = _trim_keyframes_left(
+            clip.keyframes,
+            clip.timeline_start,
+            new_start,
+            new_duration,
+            evaluate_clip_transform,
+            evaluate_clip_opacity,
+            clip,
+        )
 
     clip.timeline_start = new_start
     clip.duration = new_duration
@@ -335,39 +318,14 @@ def trim_clip_right(
     new_duration = max(min_duration, new_end - clip.timeline_start)
 
     if clip.keyframes and new_duration < clip.duration - EPSILON:
-        boundary_tf = evaluate_clip_transform(clip, clip.timeline_start + new_duration)
-        boundary_op = evaluate_clip_opacity(clip, clip.timeline_start + new_duration)
-        orig_kfs = list(clip.keyframes)
-        kept = [
-            TransformKeyframe(
-                time_offset=min(new_duration, kf.time_offset),
-                offset_x=kf.offset_x,
-                offset_y=kf.offset_y,
-                scale=kf.scale,
-                opacity=kf.opacity,
-            )
-            for kf in orig_kfs
-            if kf.time_offset <= new_duration + EPSILON
-        ]
-        if (
-            orig_kfs[0].time_offset < new_duration - EPSILON
-            and orig_kfs[-1].time_offset > new_duration + EPSILON
-            and not any(abs(kf.time_offset - new_duration) <= EPSILON for kf in kept)
-        ):
-            kept.append(
-                TransformKeyframe(
-                    time_offset=new_duration,
-                    offset_x=boundary_tf.offset_x,
-                    offset_y=boundary_tf.offset_y,
-                    scale=boundary_tf.scale,
-                    opacity=boundary_op,
-                )
-            )
-        if not kept:
-            clip.transform = boundary_tf
-            clip.opacity = boundary_op
-        kept.sort(key=lambda k: k.time_offset)
-        clip.keyframes = kept
+        clip.keyframes = _trim_keyframes_right(
+            clip.keyframes,
+            clip.timeline_start,
+            new_duration,
+            evaluate_clip_transform,
+            evaluate_clip_opacity,
+            clip,
+        )
 
     clip.duration = new_duration
     return True
@@ -762,6 +720,244 @@ def add_callout(
     return callout
 
 
+def _trim_keyframes_left(
+    keyframes: list[TransformKeyframe],
+    timeline_start: float,
+    new_start: float,
+    new_duration: float,
+    evaluate_tf: Any,
+    evaluate_op: Any,
+    target: Any,
+) -> list[TransformKeyframe]:
+    delta = new_start - timeline_start
+    boundary_tf = evaluate_tf(target, new_start)
+    boundary_op = evaluate_op(target, new_start)
+    orig_kfs = list(keyframes)
+    kept = [
+        TransformKeyframe(
+            time_offset=min(new_duration, max(0.0, kf.time_offset - delta)),
+            offset_x=kf.offset_x,
+            offset_y=kf.offset_y,
+            scale=kf.scale,
+            opacity=kf.opacity,
+        )
+        for kf in orig_kfs
+        if -EPSILON <= (kf.time_offset - delta) <= new_duration + EPSILON
+    ]
+    if (
+        delta > EPSILON
+        and orig_kfs[0].time_offset < delta - EPSILON
+        and orig_kfs[-1].time_offset > delta + EPSILON
+        and not any(kf.time_offset <= EPSILON for kf in kept)
+    ):
+        kept.insert(
+            0,
+            TransformKeyframe(
+                time_offset=0.0,
+                offset_x=boundary_tf.offset_x,
+                offset_y=boundary_tf.offset_y,
+                scale=boundary_tf.scale,
+                opacity=boundary_op,
+            ),
+        )
+    if not kept:
+        if hasattr(target, "transform"):
+            target.transform = boundary_tf
+        else:
+            target.offset_x = boundary_tf.offset_x
+            target.offset_y = boundary_tf.offset_y
+            target.scale = boundary_tf.scale
+        target.opacity = boundary_op
+    kept.sort(key=lambda k: k.time_offset)
+    return kept
+
+
+def _trim_keyframes_right(
+    keyframes: list[TransformKeyframe],
+    timeline_start: float,
+    new_duration: float,
+    evaluate_tf: Any,
+    evaluate_op: Any,
+    target: Any,
+) -> list[TransformKeyframe]:
+    boundary_tf = evaluate_tf(target, timeline_start + new_duration)
+    boundary_op = evaluate_op(target, timeline_start + new_duration)
+    orig_kfs = list(keyframes)
+    kept = [
+        TransformKeyframe(
+            time_offset=min(new_duration, kf.time_offset),
+            offset_x=kf.offset_x,
+            offset_y=kf.offset_y,
+            scale=kf.scale,
+            opacity=kf.opacity,
+        )
+        for kf in orig_kfs
+        if kf.time_offset <= new_duration + EPSILON
+    ]
+    if (
+        orig_kfs[0].time_offset < new_duration - EPSILON
+        and orig_kfs[-1].time_offset > new_duration + EPSILON
+        and not any(abs(kf.time_offset - new_duration) <= EPSILON for kf in kept)
+    ):
+        kept.append(
+            TransformKeyframe(
+                time_offset=new_duration,
+                offset_x=boundary_tf.offset_x,
+                offset_y=boundary_tf.offset_y,
+                scale=boundary_tf.scale,
+                opacity=boundary_op,
+            )
+        )
+    if not kept:
+        if hasattr(target, "transform"):
+            target.transform = boundary_tf
+        else:
+            target.offset_x = boundary_tf.offset_x
+            target.offset_y = boundary_tf.offset_y
+            target.scale = boundary_tf.scale
+        target.opacity = boundary_op
+    kept.sort(key=lambda k: k.time_offset)
+    return kept
+
+
+def find_callout_keyframe_at(
+    callout: CanvasCallout,
+    timeline_time: float,
+    *,
+    tolerance_sec: float = 0.02,
+) -> TransformKeyframe | None:
+    """Return the callout keyframe closest to timeline_time within tolerance_sec, or None."""
+    t = float(timeline_time)
+    if t < callout.timeline_start - tolerance_sec or t > callout.timeline_end + tolerance_sec:
+        return None
+    local_t = t - callout.timeline_start
+    best: TransformKeyframe | None = None
+    best_dist = float("inf")
+    for kf in callout.keyframes:
+        dist = abs(kf.time_offset - local_t)
+        if dist <= tolerance_sec and dist < best_dist:
+            best_dist = dist
+            best = kf
+    return best
+
+
+def upsert_callout_keyframe(
+    callout: CanvasCallout,
+    timeline_time: float,
+    transform: Transform | None = None,
+    *,
+    opacity: float | None = None,
+    tolerance_sec: float = 1e-3,
+) -> TransformKeyframe:
+    """Insert or update a callout animation pin at timeline_time clamped to [0, callout.duration]."""
+    tf = (
+        Transform(scale=transform.scale, offset_x=transform.offset_x, offset_y=transform.offset_y)
+        if transform is not None
+        else evaluate_callout_local_transform(callout, timeline_time)
+    )
+    op = (
+        min(1.0, max(0.0, float(opacity)))
+        if opacity is not None
+        else evaluate_callout_local_opacity(callout, timeline_time)
+    )
+    local_t = min(callout.duration, max(0.0, float(timeline_time) - callout.timeline_start))
+    callout.offset_x = tf.offset_x
+    callout.offset_y = tf.offset_y
+    callout.scale = tf.scale
+    callout.opacity = op
+
+    existing = find_callout_keyframe_at(
+        callout,
+        callout.timeline_start + local_t,
+        tolerance_sec=max(0.0, float(tolerance_sec)),
+    )
+    if existing is not None:
+        existing.scale = tf.scale
+        existing.offset_x = tf.offset_x
+        existing.offset_y = tf.offset_y
+        existing.opacity = op
+        return existing
+
+    created = TransformKeyframe(
+        time_offset=local_t,
+        offset_x=tf.offset_x,
+        offset_y=tf.offset_y,
+        scale=tf.scale,
+        opacity=op,
+    )
+    callout.keyframes.append(created)
+    callout.keyframes.sort(key=lambda k: k.time_offset)
+    return created
+
+
+def remove_callout_keyframe_at(
+    callout: CanvasCallout,
+    timeline_time: float,
+    *,
+    tolerance_sec: float = 0.02,
+) -> bool:
+    """Remove the callout keyframe near timeline_time while preserving evaluated state if emptied."""
+    target = find_callout_keyframe_at(callout, timeline_time, tolerance_sec=tolerance_sec)
+    if target is None:
+        return False
+    current_tf = evaluate_callout_local_transform(callout, timeline_time)
+    current_op = evaluate_callout_local_opacity(callout, timeline_time)
+    callout.keyframes = [kf for kf in callout.keyframes if kf is not target]
+    if not callout.keyframes:
+        callout.offset_x = current_tf.offset_x
+        callout.offset_y = current_tf.offset_y
+        callout.scale = current_tf.scale
+        callout.opacity = current_op
+    return True
+
+
+def find_adjacent_callout_keyframe_time(
+    callout: CanvasCallout,
+    timeline_time: float,
+    direction: int,
+) -> float | None:
+    """Return the timeline timestamp of the adjacent callout keyframe before or after timeline_time."""
+    if not callout.keyframes:
+        return None
+    t = float(timeline_time)
+    times = [callout.timeline_start + kf.time_offset for kf in callout.keyframes]
+    if direction < 0:
+        for kt in reversed(times):
+            if kt < t - 1e-4:
+                return kt
+        return None
+    for kt in times:
+        if kt > t + 1e-4:
+            return kt
+    return None
+
+
+def clear_clip_keyframes(clip: Clip, timeline_time: float) -> bool:
+    """Clear all keyframes on clip while preserving its evaluated Transform and opacity."""
+    if not clip.keyframes:
+        return False
+    tf = evaluate_clip_transform(clip, timeline_time)
+    op = evaluate_clip_opacity(clip, timeline_time)
+    clip.keyframes = []
+    clip.transform = tf
+    clip.opacity = op
+    return True
+
+
+def clear_callout_keyframes(callout: CanvasCallout, timeline_time: float) -> bool:
+    """Clear all keyframes on callout while preserving its evaluated local Transform and opacity."""
+    if not callout.keyframes:
+        return False
+    tf = evaluate_callout_local_transform(callout, timeline_time)
+    op = evaluate_callout_local_opacity(callout, timeline_time)
+    callout.keyframes = []
+    callout.offset_x = tf.offset_x
+    callout.offset_y = tf.offset_y
+    callout.scale = tf.scale
+    callout.opacity = op
+    return True
+
+
 def update_callout(
     project: Project,
     callout_id: str,
@@ -792,6 +988,15 @@ def update_callout(
         new_dur = float(duration)
         if new_dur <= 0.0:
             raise ValueError(f"CanvasCallout.duration must be > 0, got {new_dur}")
+        if callout.keyframes and new_dur < callout.duration - EPSILON:
+            callout.keyframes = _trim_keyframes_right(
+                callout.keyframes,
+                callout.timeline_start,
+                new_dur,
+                evaluate_callout_local_transform,
+                evaluate_callout_local_opacity,
+                callout,
+            )
         callout.duration = new_dur
     if offset_x is not None:
         callout.offset_x = float(offset_x)
@@ -835,7 +1040,7 @@ def trim_callout_left(
     *,
     min_duration: float = 1.0 / 30.0,
 ) -> bool:
-    """Trim a callout's left edge while preserving its timeline_end and min_duration."""
+    """Trim a callout's left edge while preserving keyframe continuity, timeline_end, and min_duration."""
     callout = find_callout(project, callout_id)
     if callout is None:
         return False
@@ -844,8 +1049,19 @@ def trim_callout_left(
     if max_start < -EPSILON:
         return False
     new_start = min(max(0.0, float(desired_start)), max(0.0, max_start))
+    new_duration = max(float(min_duration), old_end - new_start)
+    if callout.keyframes:
+        callout.keyframes = _trim_keyframes_left(
+            callout.keyframes,
+            callout.timeline_start,
+            new_start,
+            new_duration,
+            evaluate_callout_local_transform,
+            evaluate_callout_local_opacity,
+            callout,
+        )
     callout.timeline_start = new_start
-    callout.duration = max(float(min_duration), old_end - new_start)
+    callout.duration = new_duration
     return True
 
 
@@ -856,14 +1072,24 @@ def trim_callout_right(
     *,
     min_duration: float = 1.0 / 30.0,
 ) -> bool:
-    """Trim a callout's right edge while preserving timeline_start and min_duration."""
+    """Trim a callout's right edge while preserving keyframe continuity, timeline_start, and min_duration."""
     callout = find_callout(project, callout_id)
     if callout is None:
         return False
     min_dur = max(EPSILON, float(min_duration))
     min_end = callout.timeline_start + min_dur
     new_end = max(min_end, float(desired_end))
-    callout.duration = max(min_dur, new_end - callout.timeline_start)
+    new_duration = max(min_dur, new_end - callout.timeline_start)
+    if callout.keyframes and new_duration < callout.duration - EPSILON:
+        callout.keyframes = _trim_keyframes_right(
+            callout.keyframes,
+            callout.timeline_start,
+            new_duration,
+            evaluate_callout_local_transform,
+            evaluate_callout_local_opacity,
+            callout,
+        )
+    callout.duration = new_duration
     return True
 
 

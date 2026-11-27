@@ -42,6 +42,7 @@ from layercut.core.editing import (
     move_callout,
     move_clip,
     move_marker,
+    remove_callout_keyframe_at,
     remove_clip_keyframe_at,
     split_clip_at_playhead,
     trim_callout_left,
@@ -360,6 +361,65 @@ class _TimelineCanvas(QWidget):
                 best_t = t_kf
         return best_t
 
+    def _callout_diamond_center(
+        self,
+        callout: CanvasCallout,
+        rect: QRectF,
+        kf: TransformKeyframe,
+    ) -> tuple[float, float]:
+        raw_x = self._scale.time_to_x(callout.timeline_start + kf.time_offset)
+        if rect.width() >= 14.0:
+            kx = max(rect.left() + 5.5, min(rect.right() - 5.5, raw_x))
+        else:
+            kx = max(rect.left() + 2.0, min(rect.right() - 2.0, raw_x))
+        ky = rect.bottom() - 5.5
+        return kx, ky
+
+    def _hit_test_callout_diamond(
+        self,
+        x_px: float,
+        y_px: float,
+    ) -> tuple[CanvasCallout, TransformKeyframe, float] | None:
+        if x_px < self._scale.header_width_px or y_px < RULER_HEIGHT_PX:
+            return None
+        project = self._owner.project
+        if project is None or not project.callouts:
+            return None
+        top, bottom = self._callout_lane_y_bounds()
+        if not (top <= y_px <= bottom):
+            return None
+        for callout in reversed(project.callouts):
+            if not callout.keyframes:
+                continue
+            rect = self._callout_rect(callout, top)
+            if not rect.adjusted(-4.0, 0.0, 4.0, 0.0).contains(x_px, y_px):
+                continue
+            best: tuple[CanvasCallout, TransformKeyframe, float] | None = None
+            best_dist = float("inf")
+            for kf in callout.keyframes:
+                kx, ky = self._callout_diamond_center(callout, rect, kf)
+                dx = abs(x_px - kx)
+                dy = abs(y_px - ky)
+                if dx <= 7.5 and dy <= 7.5:
+                    dist = dx + dy
+                    if dist < best_dist:
+                        best_dist = dist
+                        best = (callout, kf, callout.timeline_start + kf.time_offset)
+            if best is not None:
+                return best
+        return None
+
+    def _hit_test_callout_keyframe(self, callout: CanvasCallout, x_px: float) -> float | None:
+        best_t: float | None = None
+        best_dist = float("inf")
+        for kf in callout.keyframes:
+            t_kf = callout.timeline_start + kf.time_offset
+            dist = abs(x_px - self._scale.time_to_x(t_kf))
+            if dist <= 7.5 and dist < best_dist:
+                best_dist = dist
+                best_t = t_kf
+        return best_t
+
     def _media_flags(self, source_path: str) -> tuple[bool, float | None]:
         info = self._owner.lookup_media(source_path)
         if info is not None:
@@ -448,11 +508,38 @@ class _TimelineCanvas(QWidget):
                         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
                         painter.setPen(QColor("#ffffff"))
                         prefix = "📎 " if callout.attached_clip_id else "📍 "
+                        ctext_rect = (
+                            crect.adjusted(6.0, 1.0, -6.0, -7.0)
+                            if callout.keyframes
+                            else crect.adjusted(6.0, 0.0, -6.0, 0.0)
+                        )
                         painter.drawText(
-                            crect.adjusted(6.0, 0.0, -6.0, 0.0),
+                            ctext_rect,
                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                             f"{prefix}{callout.text}",
                         )
+
+                        if callout.keyframes:
+                            for kf in callout.keyframes:
+                                kx, ky = self._callout_diamond_center(callout, crect, kf)
+                                if kx < header_w - 6.0 or kx > w + 6.0:
+                                    continue
+                                on_pin = (
+                                    abs((callout.timeline_start + kf.time_offset) - self._owner.playhead_seconds)
+                                    <= pin_tol
+                                )
+                                radius = 5.0 if on_pin else 4.3
+                                painter.setBrush(QColor("#fde047") if on_pin else QColor("#fbbf24"))
+                                painter.setPen(QPen(QColor("#0f172a"), 1.5))
+                                diamond = QPolygonF(
+                                    [
+                                        QPointF(kx, ky - radius),
+                                        QPointF(kx + radius, ky),
+                                        QPointF(kx, ky + radius),
+                                        QPointF(kx - radius, ky),
+                                    ]
+                                )
+                                painter.drawPolygon(diamond)
                     painter.restore()
         for idx, track in enumerate(tracks):
             top, bottom = self._track_y_bounds(idx)
@@ -748,6 +835,19 @@ class _TimelineCanvas(QWidget):
             self._did_exceed_click_slop = False
             return
 
+        callout_diamond = self._hit_test_callout_diamond(x, y)
+        if callout_diamond is not None:
+            callout, _kf, kf_time = callout_diamond
+            self._owner.select_callout(callout.id)
+            self._owner.set_playhead(kf_time, emit_signal=True)
+            self._drag_mode = None
+            self._drag_clip_id = None
+            self._drag_callout_id = None
+            self._drag_marker_id = None
+            self._drag_before_dict = None
+            self._did_exceed_click_slop = False
+            return
+
         callout_hit = self._hit_test_callout(x, y)
         if callout_hit is not None:
             callout, mode = callout_hit
@@ -934,7 +1034,7 @@ class _TimelineCanvas(QWidget):
         if y <= RULER_HEIGHT_PX and self._hit_test_marker(x, y) is not None:
             self.setCursor(Qt.CursorShape.SizeHorCursor)
             return
-        if self._hit_test_clip_diamond(x, y) is not None:
+        if self._hit_test_clip_diamond(x, y) is not None or self._hit_test_callout_diamond(x, y) is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             return
 
@@ -968,10 +1068,20 @@ class _TimelineCanvas(QWidget):
                     if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
                         target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
                 self._owner.set_playhead(target_t, emit_signal=True)
-        elif self._drag_mode == "move_callout" and not self._did_exceed_click_slop:
-            target_t = self._scale.x_to_time(x)
-            if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
-                target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
+        elif (
+            self._drag_mode == "move_callout"
+            and not self._did_exceed_click_slop
+            and self._drag_callout_id is not None
+            and self._owner.project is not None
+        ):
+            callout = find_callout(self._owner.project, self._drag_callout_id)
+            kf_t = self._hit_test_callout_keyframe(callout, x) if callout is not None else None
+            if kf_t is not None:
+                target_t = kf_t
+            else:
+                target_t = self._scale.x_to_time(x)
+                if self._owner.snap_enabled and not (event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                    target_t = self._scale.snap_time(target_t, self._snap_targets(include_playhead=False))
             self._owner.set_playhead(target_t, emit_signal=True)
         elif self._drag_mode == "scrub_empty" and not self._did_exceed_click_slop:
             self._owner.select_clip(None)
@@ -1050,6 +1160,20 @@ class _TimelineCanvas(QWidget):
                 self._owner.delete_marker_by_id(marker.id)
             elif chosen in color_actions:
                 self._owner.set_marker_color(marker.id, color_actions[chosen])
+            return
+
+        callout_diamond = self._hit_test_callout_diamond(x, y)
+        if callout_diamond is not None:
+            callout, _kf, kf_time = callout_diamond
+            menu = QMenu(self)
+            jump_act = menu.addAction("Jump to Pin")
+            delete_pin_act = menu.addAction("Delete Pin")
+            chosen = menu.exec(event.globalPos())
+            if chosen is jump_act:
+                self._owner.select_callout(callout.id)
+                self._owner.set_playhead(kf_time, emit_signal=True)
+            elif chosen is delete_pin_act:
+                self._owner.delete_callout_keyframe_at_time(callout.id, kf_time)
             return
 
         callout_hit = self._hit_test_callout(x, y)
@@ -1480,6 +1604,31 @@ class TimelineWidget(QFrame):
         )
         tc_str = format_timecode(timeline_time, self._project.fps)
         self.statusMessage.emit(f"Deleted pin on {track.name} @ {tc_str}")
+        return True
+
+    def delete_callout_keyframe_at_time(self, callout_id: str, timeline_time: float) -> bool:
+        """Delete the motion pin near timeline_time on callout_id as an undoable action."""
+        if self._project is None:
+            return False
+        callout = find_callout(self._project, callout_id)
+        if callout is None:
+            return False
+        before = self._project.to_dict()
+        before_sel = self._selected_callout_id or self._selected_clip_id
+        tol = max(1e-3, 0.5 / float(max(1, self._project.fps)))
+        if not remove_callout_keyframe_at(callout, timeline_time, tolerance_sec=tol):
+            return False
+        after = self._project.to_dict()
+        self.select_callout(callout.id)
+        self.commit_live_mutation(
+            before,
+            after,
+            before_sel,
+            callout.id,
+            "Delete callout motion pin",
+        )
+        tc_str = format_timecode(timeline_time, self._project.fps)
+        self.statusMessage.emit(f"Deleted callout pin @ {tc_str}")
         return True
 
     def lookup_media(self, source_path: str) -> MediaInfo | None:

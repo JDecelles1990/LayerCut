@@ -213,6 +213,7 @@ class CanvasCallout:
     text_color: str = "#ffffff"
     font_size: int = 28
     attached_clip_id: str | None = None
+    keyframes: list[TransformKeyframe] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.id = str(self.id) if self.id else uuid.uuid4().hex
@@ -251,6 +252,17 @@ class CanvasCallout:
                 f"CanvasCallout.font_size must be in [8, 200], got {self.font_size}"
             )
 
+        for kf in self.keyframes:
+            if kf.time_offset < -1e-6 or kf.time_offset > self.duration + 1e-6:
+                raise ValueError(
+                    f"TransformKeyframe.time_offset {kf.time_offset} outside [0, {self.duration}]"
+                )
+            if kf.time_offset < 0.0:
+                kf.time_offset = 0.0
+            elif kf.time_offset > self.duration:
+                kf.time_offset = self.duration
+        self.keyframes.sort(key=lambda k: k.time_offset)
+
     @property
     def timeline_end(self) -> float:
         return self.timeline_start + self.duration
@@ -271,11 +283,14 @@ class CanvasCallout:
             "text_color": self.text_color,
             "font_size": self.font_size,
             "attached_clip_id": self.attached_clip_id,
+            "keyframes": [kf.to_dict() for kf in self.keyframes],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CanvasCallout:
         raw_attached = data.get("attached_clip_id")
+        callout_opacity = float(data.get("opacity", 1.0))
+        keyframes_raw = data.get("keyframes", [])
         return cls(
             id=str(data["id"]) if data.get("id") else uuid.uuid4().hex,
             text=str(data.get("text", "Pin Label")),
@@ -284,13 +299,18 @@ class CanvasCallout:
             offset_x=float(data.get("offset_x", 0.0)),
             offset_y=float(data.get("offset_y", 0.0)),
             scale=float(data.get("scale", 1.0)),
-            opacity=float(data.get("opacity", 1.0)),
+            opacity=callout_opacity,
             blend_mode=BlendMode(data.get("blend_mode", BlendMode.NORMAL.value)),
             style=CalloutStyle(data.get("style", CalloutStyle.PIN_BADGE.value)),
             color=str(data.get("color", "#f59e0b")),
             text_color=str(data.get("text_color", "#ffffff")),
             font_size=int(data.get("font_size", 28)),
             attached_clip_id=str(raw_attached) if raw_attached else None,
+            keyframes=[
+                TransformKeyframe.from_dict(item, default_opacity=callout_opacity)
+                for item in keyframes_raw
+                if isinstance(item, dict)
+            ],
         )
 
 
@@ -493,27 +513,31 @@ class Clip:
         )
 
 
-def evaluate_clip_transform(clip: Clip, timeline_time: float) -> Transform:
-    """Evaluate a clip's Transform at timeline_time via piecewise-linear keyframe interpolation."""
-    if not clip.keyframes:
+def _evaluate_keyframes_transform(
+    keyframes: Sequence[TransformKeyframe],
+    base_transform: Transform,
+    timeline_start: float,
+    timeline_time: float,
+) -> Transform:
+    """Evaluate a Transform at timeline_time via piecewise-linear keyframe interpolation."""
+    if not keyframes:
         return Transform(
-            scale=clip.transform.scale,
-            offset_x=clip.transform.offset_x,
-            offset_y=clip.transform.offset_y,
+            scale=base_transform.scale,
+            offset_x=base_transform.offset_x,
+            offset_y=base_transform.offset_y,
         )
 
-    local_t = float(timeline_time) - clip.timeline_start
-    kfs = clip.keyframes
-    if len(kfs) == 1 or local_t <= kfs[0].time_offset:
-        first = kfs[0]
+    local_t = float(timeline_time) - timeline_start
+    if len(keyframes) == 1 or local_t <= keyframes[0].time_offset:
+        first = keyframes[0]
         return Transform(scale=first.scale, offset_x=first.offset_x, offset_y=first.offset_y)
-    if local_t >= kfs[-1].time_offset:
-        last = kfs[-1]
+    if local_t >= keyframes[-1].time_offset:
+        last = keyframes[-1]
         return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
 
-    for idx in range(len(kfs) - 1):
-        k0 = kfs[idx]
-        k1 = kfs[idx + 1]
+    for idx in range(len(keyframes) - 1):
+        k0 = keyframes[idx]
+        k1 = keyframes[idx + 1]
         if k0.time_offset <= local_t <= k1.time_offset:
             dt = k1.time_offset - k0.time_offset
             if dt <= 1e-9:
@@ -525,25 +549,29 @@ def evaluate_clip_transform(clip: Clip, timeline_time: float) -> Transform:
                 offset_y=k0.offset_y + (k1.offset_y - k0.offset_y) * alpha,
             )
 
-    last = kfs[-1]
+    last = keyframes[-1]
     return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
 
 
-def evaluate_clip_opacity(clip: Clip, timeline_time: float) -> float:
-    """Evaluate a clip's opacity at timeline_time via piecewise-linear keyframe interpolation."""
-    if not clip.keyframes:
-        return float(clip.opacity)
+def _evaluate_keyframes_opacity(
+    keyframes: Sequence[TransformKeyframe],
+    base_opacity: float,
+    timeline_start: float,
+    timeline_time: float,
+) -> float:
+    """Evaluate opacity at timeline_time via piecewise-linear keyframe interpolation."""
+    if not keyframes:
+        return float(base_opacity)
 
-    local_t = float(timeline_time) - clip.timeline_start
-    kfs = clip.keyframes
-    if len(kfs) == 1 or local_t <= kfs[0].time_offset:
-        return min(1.0, max(0.0, float(kfs[0].opacity)))
-    if local_t >= kfs[-1].time_offset:
-        return min(1.0, max(0.0, float(kfs[-1].opacity)))
+    local_t = float(timeline_time) - timeline_start
+    if len(keyframes) == 1 or local_t <= keyframes[0].time_offset:
+        return min(1.0, max(0.0, float(keyframes[0].opacity)))
+    if local_t >= keyframes[-1].time_offset:
+        return min(1.0, max(0.0, float(keyframes[-1].opacity)))
 
-    for idx in range(len(kfs) - 1):
-        k0 = kfs[idx]
-        k1 = kfs[idx + 1]
+    for idx in range(len(keyframes) - 1):
+        k0 = keyframes[idx]
+        k1 = keyframes[idx + 1]
         if k0.time_offset <= local_t <= k1.time_offset:
             dt = k1.time_offset - k0.time_offset
             if dt <= 1e-9:
@@ -551,7 +579,47 @@ def evaluate_clip_opacity(clip: Clip, timeline_time: float) -> float:
             alpha = (local_t - k0.time_offset) / dt
             return min(1.0, max(0.0, k0.opacity + (k1.opacity - k0.opacity) * alpha))
 
-    return min(1.0, max(0.0, float(kfs[-1].opacity)))
+    return min(1.0, max(0.0, float(keyframes[-1].opacity)))
+
+
+def evaluate_clip_transform(clip: Clip, timeline_time: float) -> Transform:
+    """Evaluate a clip's Transform at timeline_time via piecewise-linear keyframe interpolation."""
+    return _evaluate_keyframes_transform(
+        clip.keyframes,
+        clip.transform,
+        clip.timeline_start,
+        timeline_time,
+    )
+
+
+def evaluate_clip_opacity(clip: Clip, timeline_time: float) -> float:
+    """Evaluate a clip's opacity at timeline_time via piecewise-linear keyframe interpolation."""
+    return _evaluate_keyframes_opacity(
+        clip.keyframes,
+        clip.opacity,
+        clip.timeline_start,
+        timeline_time,
+    )
+
+
+def evaluate_callout_local_transform(callout: CanvasCallout, timeline_time: float) -> Transform:
+    """Evaluate a callout's local Transform at timeline_time via piecewise-linear keyframes."""
+    return _evaluate_keyframes_transform(
+        callout.keyframes,
+        Transform(scale=callout.scale, offset_x=callout.offset_x, offset_y=callout.offset_y),
+        callout.timeline_start,
+        timeline_time,
+    )
+
+
+def evaluate_callout_local_opacity(callout: CanvasCallout, timeline_time: float) -> float:
+    """Evaluate a callout's local opacity at timeline_time via piecewise-linear keyframes."""
+    return _evaluate_keyframes_opacity(
+        callout.keyframes,
+        callout.opacity,
+        callout.timeline_start,
+        timeline_time,
+    )
 
 
 def is_clip_active_at_time(
@@ -606,24 +674,26 @@ def evaluate_callout_state(
     if not is_callout_active_at_time(callout, timeline_time):
         return None
 
+    local_tf = evaluate_callout_local_transform(callout, timeline_time)
+    local_op = evaluate_callout_local_opacity(callout, timeline_time)
     resolved = resolve_callout_attachment(callout, project)
     if resolved is None:
         return EvaluatedCallout(
             callout=callout,
-            offset_x=callout.offset_x,
-            offset_y=callout.offset_y,
-            scale=callout.scale,
-            opacity=callout.opacity,
+            offset_x=local_tf.offset_x,
+            offset_y=local_tf.offset_y,
+            scale=local_tf.scale,
+            opacity=local_op,
             attached=False,
         )
 
     _track, clip = resolved
     clip_tf = evaluate_clip_transform(clip, timeline_time)
     clip_op = evaluate_clip_opacity(clip, timeline_time)
-    world_x = clip_tf.offset_x + callout.offset_x * clip_tf.scale
-    world_y = clip_tf.offset_y + callout.offset_y * clip_tf.scale
-    eff_scale = max(1e-4, callout.scale * clip_tf.scale)
-    eff_opacity = min(1.0, max(0.0, callout.opacity * clip_op))
+    world_x = clip_tf.offset_x + local_tf.offset_x * clip_tf.scale
+    world_y = clip_tf.offset_y + local_tf.offset_y * clip_tf.scale
+    eff_scale = max(1e-4, local_tf.scale * clip_tf.scale)
+    eff_opacity = min(1.0, max(0.0, local_op * clip_op))
     return EvaluatedCallout(
         callout=callout,
         offset_x=world_x,

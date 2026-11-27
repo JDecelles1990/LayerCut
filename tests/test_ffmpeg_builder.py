@@ -18,7 +18,13 @@ from layercut.core.models import (
     Transform,
     TransformKeyframe,
 )
-from layercut.render.ffmpeg_builder import FFMPEG_BLEND_MODES, build_export_command, build_filter_complex
+from layercut.render.exporter import _prepare_filter_complex_spill, _run_ffmpeg_encode
+from layercut.render.ffmpeg_builder import (
+    FFMPEG_BLEND_MODES,
+    _build_piecewise_linear_expr,
+    build_export_command,
+    build_filter_complex,
+)
 
 
 def test_blend_mode_mapping_covers_all_enum_members() -> None:
@@ -553,3 +559,105 @@ def test_cutout_and_neon_outline_filter_graphs_and_still_matte_loop() -> None:
     )
     spec_img_mp4 = build_filter_complex(proj_img_mp4)
     assert "-stream_loop" in spec_img_mp4.input_args
+
+
+def test_balanced_tree_expr_65_keyframes_callout_modes_and_filter_spill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _max_paren_depth(expr: str) -> int:
+        depth = 0
+        max_d = 0
+        for ch in expr:
+            if ch == "(":
+                depth += 1
+                max_d = max(max_d, depth)
+            elif ch == ")":
+                depth -= 1
+        return max_d
+
+    pts = [(i * 0.03, -200.0 + i * 6.5) for i in range(68)]
+    tree_expr = _build_piecewise_linear_expr(pts, time_var="t")
+    # Balanced binary tree depth for 68 points must remain tiny (<= 12) vs 68+ linear nesting.
+    assert _max_paren_depth(tree_expr) <= 12
+
+    # Unattached keyframed CanvasCallouts with 65 keyframes across NORMAL and SCREEN (gbrp) modes.
+    kfs = [
+        TransformKeyframe(
+            time_offset=i * 0.03,
+            offset_x=-180.0 + i * 5.0,
+            offset_y=-60.0 + (i % 7) * 15.0,
+            scale=0.85 + 0.005 * i,
+            opacity=0.6 + 0.005 * i,
+        )
+        for i in range(65)
+    ]
+    c_norm = CanvasCallout(
+        id="c_norm",
+        text="NormTrack",
+        timeline_start=0.2,
+        duration=2.0,
+        blend_mode=BlendMode.NORMAL,
+        keyframes=list(kfs),
+    )
+    c_scr = CanvasCallout(
+        id="c_scr",
+        text="ScreenTrack",
+        timeline_start=0.2,
+        duration=2.0,
+        blend_mode=BlendMode.SCREEN,
+        keyframes=list(kfs),
+    )
+    proj = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path="base.mp4", timeline_start=0.0, duration=2.5)],
+            )
+        ],
+        callouts=[c_norm, c_scr],
+    )
+    cmd = build_export_command(
+        proj,
+        tmp_path / "out.mp4",
+        callout_images={"c_norm": "c_norm.png", "c_scr": "c_scr.png"},
+        ffmpeg_bin="ffmpeg",
+    )
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "blend=all_mode=screen" in fc
+    assert "flags=bilinear:eval=frame" in fc
+    assert "enable='gte(t,0.200000)*lt(t,2.200000)'" in fc
+
+    # Safeguard #4: Spill triggers cleanly above threshold, writes plain UTF-8 without BOM,
+    # passes -/filter_complex, and deletes the temporary script file in finally: on success & error.
+    out_mp4 = tmp_path / "spill_test.mp4"
+    exec_cmd, spill_path = _prepare_filter_complex_spill(cmd, out_mp4, threshold_chars=100)
+    assert spill_path is not None and spill_path.is_file()
+    assert "-filter_complex" not in exec_cmd
+    assert "-/filter_complex" in exec_cmd
+    raw_bytes = spill_path.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+    assert raw_bytes.decode("utf-8") == fc
+    spill_path.unlink(missing_ok=True)
+
+    # Verify _run_ffmpeg_encode cleans up spill file even when subprocess.Popen fails.
+    monkeypatch.setattr("layercut.render.exporter.FILTER_COMPLEX_SPILL_CHARS", 100)
+
+    def _boom_popen(*_args, **_kwargs):
+        raise OSError("Simulated Popen failure")
+
+    monkeypatch.setattr("layercut.render.exporter.subprocess.Popen", _boom_popen)
+    with pytest.raises(OSError, match="Simulated Popen failure"):
+        _run_ffmpeg_encode(
+            cmd=cmd,
+            output_file=out_mp4,
+            total_duration=2.5,
+            encoder="libx264",
+            start_wall=0.0,
+            on_progress=None,
+            cancel_event=None,
+        )
+    assert list(tmp_path.glob("*.fc.txt")) == []

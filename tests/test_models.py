@@ -23,6 +23,8 @@ from layercut.core.models import (
     TrackKind,
     Transform,
     TransformKeyframe,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
     evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
@@ -124,6 +126,10 @@ def test_project_json_round_trip(tmp_path: Path) -> None:
                 text_color="#ffffff",
                 font_size=32,
                 attached_clip_id="clip-1",
+                keyframes=[
+                    TransformKeyframe(time_offset=0.0, offset_x=10.0, offset_y=-20.0, scale=1.0, opacity=0.9),
+                    TransformKeyframe(time_offset=2.0, offset_x=60.0, offset_y=15.0, scale=1.2, opacity=0.5),
+                ],
             )
         ],
     )
@@ -182,6 +188,19 @@ def test_resolution_presets_9x16_and_m1_backwards_compat(
     assert loaded.resolution is preset
     assert loaded.resolution.dimensions == expected_dims
 
+    # Backwards compatibility: legacy callout JSON without "keyframes" loads cleanly with []
+    legacy_callout = CanvasCallout.from_dict(
+        {
+            "id": "legacy-cal",
+            "text": "Old Pin",
+            "timeline_start": 0.25,
+            "duration": 1.5,
+            "opacity": 0.75,
+        }
+    )
+    assert legacy_callout.keyframes == []
+    assert legacy_callout.opacity == pytest.approx(0.75)
+
 
 def test_project_rejects_bad_schema_version(tmp_path: Path) -> None:
     bad_file = tmp_path / "bad.lcut.json"
@@ -219,11 +238,12 @@ def test_core_and_render_never_import_pyside6() -> None:
     check_code = (
         "import sys; "
         "import layercut.paths, layercut.core, layercut.core.models, layercut.core.media_probe, "
-        "layercut.core.editing, layercut.render, layercut.render.ffmpeg_builder, layercut.render.exporter, "
+        "layercut.core.editing, layercut.core.tracking, layercut.render, layercut.render.ffmpeg_builder, layercut.render.exporter, "
         "layercut.preview, layercut.preview.compositor, layercut.preview.viewport_math, layercut.preview.waveform, "
-        "layercut.ai, layercut.ai.model_manager, layercut.ai.matte_engine; "
+        "layercut.ai, layercut.ai.model_manager, layercut.ai.matte_engine, layercut.ai.tracker_engine; "
         "assert 'PySide6' not in sys.modules, 'PySide6 imported in core/render/preview/ai pure modules!'; "
-        "assert 'onnxruntime' not in sys.modules, 'onnxruntime eagerly imported at module import time!'"
+        "assert 'onnxruntime' not in sys.modules, 'onnxruntime eagerly imported at module import time!'; "
+        "assert 'cv2' not in sys.modules, 'cv2 eagerly imported at module import time!'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", check_code],
@@ -386,3 +406,26 @@ def test_callout_validation_and_evaluate_callout_state() -> None:
     assert st_hidden is not None and st_hidden.attached is False
     assert st_hidden.offset_x == pytest.approx(40.0)
     assert st_hidden.scale == pytest.approx(0.8)
+
+    # Unattached keyframed callout interpolates local transform and opacity across time
+    kf_callout = CanvasCallout(
+        id="c-kf",
+        timeline_start=1.0,
+        duration=2.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=-100.0, offset_y=-40.0, scale=0.8, opacity=0.4),
+            TransformKeyframe(time_offset=2.0, offset_x=100.0, offset_y=40.0, scale=1.6, opacity=1.0),
+        ],
+    )
+    project.callouts.append(kf_callout)
+    st_kf_mid = evaluate_callout_state(kf_callout, project, 2.0)
+    assert st_kf_mid is not None and st_kf_mid.attached is False
+    assert st_kf_mid.offset_x == pytest.approx(0.0)
+    assert st_kf_mid.offset_y == pytest.approx(0.0)
+    assert st_kf_mid.scale == pytest.approx(1.2)
+    assert st_kf_mid.opacity == pytest.approx(0.7)
+    local_tf = evaluate_callout_local_transform(kf_callout, 2.0)
+    assert local_tf.scale == pytest.approx(1.2)
+    assert local_tf.offset_x == pytest.approx(0.0)
+    assert local_tf.offset_y == pytest.approx(0.0)
+    assert evaluate_callout_local_opacity(kf_callout, 2.0) == pytest.approx(0.7)

@@ -14,6 +14,8 @@ from layercut.core.models import (
     Clip,
     Project,
     TrackKind,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
     evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
@@ -77,12 +79,17 @@ def _offset_expr(axis_expr: str, offset: float) -> str:
     return f"{axis_expr}{offset:+g}"
 
 
+def _fmt_expr_float(val: float) -> str:
+    s = f"{float(val):.6f}".rstrip("0").rstrip(".")
+    return s if s and s != "-0" else "0"
+
+
 def _build_piecewise_linear_expr(
     points: Sequence[tuple[float, float]],
     *,
     time_var: str = "t",
 ) -> str:
-    """Compile sorted (timeline_sec, value) points into an FFmpeg piecewise-linear expression."""
+    """Compile sorted (timeline_sec, value) points into a balanced-tree FFmpeg expression."""
     deduped: list[tuple[float, float]] = []
     for t_val, y_val in points:
         t_f = float(t_val)
@@ -97,20 +104,37 @@ def _build_piecewise_linear_expr(
     if len(deduped) == 1:
         return f"{deduped[0][1]:.6f}"
 
-    expr = f"{deduped[-1][1]:.6f}"
-    for idx in range(len(deduped) - 2, -1, -1):
+    seg_exprs: list[str] = []
+    for idx in range(len(deduped) - 1):
         t0, v0 = deduped[idx]
         t1, v1 = deduped[idx + 1]
         dt = t1 - t0
         if dt <= 1e-6 or abs(v1 - v0) < 1e-9:
-            seg = f"{v0:.6f}"
+            seg_exprs.append(_fmt_expr_float(v0))
         else:
             slope = (v1 - v0) / dt
-            seg = f"{v0:.6f}{slope:+.6f}*({time_var}-{t0:.6f})"
-        expr = f"if(lte({time_var},{t1:.6f}),{seg},{expr})"
+            slope_s = _fmt_expr_float(slope)
+            if slope_s == "0":
+                seg_exprs.append(_fmt_expr_float(v0))
+            else:
+                sign = "" if slope_s.startswith("-") else "+"
+                seg_exprs.append(
+                    f"{_fmt_expr_float(v0)}{sign}{slope_s}*({time_var}-{_fmt_expr_float(t0)})"
+                )
 
-    t_first, v_first = deduped[0]
-    return f"if(lte({time_var},{t_first:.6f}),{v_first:.6f},{expr})"
+    def _build_tree(lo: int, hi: int) -> str:
+        if lo == hi:
+            return seg_exprs[lo]
+        mid = (lo + hi) // 2
+        t_split = _fmt_expr_float(deduped[mid + 1][0])
+        return f"if(lte({time_var},{t_split}),{_build_tree(lo, mid)},{_build_tree(mid + 1, hi)})"
+
+    core = _build_tree(0, len(seg_exprs) - 1)
+    t_first = _fmt_expr_float(deduped[0][0])
+    v_first = _fmt_expr_float(deduped[0][1])
+    t_last = _fmt_expr_float(deduped[-1][0])
+    v_last = _fmt_expr_float(deduped[-1][1])
+    return f"if(lte({time_var},{t_first}),{v_first},if(gte({time_var},{t_last}),{v_last},{core}))"
 
 
 @dataclass(frozen=True)
@@ -496,9 +520,12 @@ def _resolve_callout_motion_exprs(
     callout: CanvasCallout,
     project: Project,
 ) -> _CalloutMotionSpec:
-    """Return scale, overlay, and opacity expressions for fixed or clip-attached callouts."""
+    """Return scale, overlay, and opacity expressions for static, keyframed, or attached callouts."""
     resolved = resolve_callout_attachment(callout, project)
-    if resolved is None or len(resolved[1].keyframes) <= 1:
+    clip_has_motion = resolved is not None and len(resolved[1].keyframes) > 1
+    callout_has_motion = len(callout.keyframes) > 1
+
+    if not clip_has_motion and not callout_has_motion:
         st = evaluate_callout_state(callout, project, callout.timeline_start)
         assert st is not None
         return _CalloutMotionSpec(
@@ -513,12 +540,40 @@ def _resolve_callout_motion_exprs(
             op_expr_T=None,
         )
 
-    _track, clip = resolved
-    kfs = clip.keyframes
-    scales = [max(1e-4, callout.scale * kf.scale) for kf in kfs]
-    xs = [kf.offset_x + callout.offset_x * kf.scale for kf in kfs]
-    ys = [kf.offset_y + callout.offset_y * kf.scale for kf in kfs]
-    ops = [min(1.0, max(0.0, callout.opacity * kf.opacity)) for kf in kfs]
+    knot_times: list[float] = []
+    if callout_has_motion:
+        knot_times.extend(callout.timeline_start + kf.time_offset for kf in callout.keyframes)
+    if clip_has_motion and resolved is not None:
+        clip = resolved[1]
+        knot_times.extend(clip.timeline_start + kf.time_offset for kf in clip.keyframes)
+    knot_times.sort()
+
+    dedup_times: list[float] = []
+    for kt in knot_times:
+        if dedup_times and abs(kt - dedup_times[-1]) <= 1e-6:
+            continue
+        dedup_times.append(kt)
+
+    scales: list[float] = []
+    xs: list[float] = []
+    ys: list[float] = []
+    ops: list[float] = []
+    for kt in dedup_times:
+        local_tf = evaluate_callout_local_transform(callout, kt)
+        local_op = evaluate_callout_local_opacity(callout, kt)
+        if resolved is not None:
+            _track, clip = resolved
+            clip_tf = evaluate_clip_transform(clip, kt)
+            clip_op = evaluate_clip_opacity(clip, kt)
+            scales.append(max(1e-4, local_tf.scale * clip_tf.scale))
+            xs.append(clip_tf.offset_x + local_tf.offset_x * clip_tf.scale)
+            ys.append(clip_tf.offset_y + local_tf.offset_y * clip_tf.scale)
+            ops.append(min(1.0, max(0.0, local_op * clip_op)))
+        else:
+            scales.append(max(1e-4, local_tf.scale))
+            xs.append(local_tf.offset_x)
+            ys.append(local_tf.offset_y)
+            ops.append(min(1.0, max(0.0, local_op)))
 
     dynamic_scale = (max(scales) - min(scales)) >= 1e-6
     dynamic_x = (max(xs) - min(xs)) >= 1e-6
@@ -529,7 +584,7 @@ def _resolve_callout_motion_exprs(
     h_expr: str | None = None
     if dynamic_scale:
         s_expr = _build_piecewise_linear_expr(
-            [(clip.timeline_start + kf.time_offset, s) for kf, s in zip(kfs, scales)],
+            list(zip(dedup_times, scales)),
             time_var="t",
         )
         w_expr = f"max(2,round(iw*({s_expr})))"
@@ -537,7 +592,7 @@ def _resolve_callout_motion_exprs(
 
     if dynamic_x:
         ox_expr = _build_piecewise_linear_expr(
-            [(clip.timeline_start + kf.time_offset, x_val) for kf, x_val in zip(kfs, xs)],
+            list(zip(dedup_times, xs)),
             time_var="t",
         )
         x_expr = f"'((W-w)/2+({ox_expr}))'"
@@ -546,7 +601,7 @@ def _resolve_callout_motion_exprs(
 
     if dynamic_y:
         oy_expr = _build_piecewise_linear_expr(
-            [(clip.timeline_start + kf.time_offset, y_val) for kf, y_val in zip(kfs, ys)],
+            list(zip(dedup_times, ys)),
             time_var="t",
         )
         y_expr = f"'((H-h)/2+({oy_expr}))'"
@@ -555,7 +610,7 @@ def _resolve_callout_motion_exprs(
 
     op_expr_T = (
         _build_piecewise_linear_expr(
-            [(clip.timeline_start + kf.time_offset, op_val) for kf, op_val in zip(kfs, ops)],
+            list(zip(dedup_times, ops)),
             time_var="T",
         )
         if dynamic_opacity

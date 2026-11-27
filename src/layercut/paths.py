@@ -70,6 +70,14 @@ def ai_masks_dir(*, ensure_exists: bool = False) -> Path:
     return path
 
 
+def logs_dir(*, ensure_exists: bool = False) -> Path:
+    """Return the writable application logs directory (%LOCALAPPDATA%\\LayerCut\\logs)."""
+    path = user_data_dir(ensure_exists=ensure_exists) / "logs"
+    if ensure_exists:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def subprocess_creationflags() -> int:
     """Return Windows CREATE_NO_WINDOW flag so background subprocesses never flash consoles."""
     if sys.platform == "win32":

@@ -202,14 +202,31 @@ def hit_test_layers(
     project: Project,
     playhead_sec: float,
     media_dimensions: Mapping[str, tuple[int, int]] | None = None,
+    *,
+    exclude_clip_id: str | None = None,
+    below_track_id: str | None = None,
 ) -> tuple[Track, Clip, ViewportRect] | None:
     """Hit-test visible video tracks top-down (V4 -> V1) at canvas point (cx, cy)."""
     canvas_w, canvas_h = project.resolution.dimensions
     t = max(0.0, float(playhead_sec))
 
     video_tracks = [tr for tr in project.tracks if tr.kind is TrackKind.VIDEO and tr.visible]
+    below_cap: int | None = None
+    if below_track_id is not None:
+        all_video = [tr for tr in project.tracks if tr.kind is TrackKind.VIDEO]
+        for idx, tr in enumerate(all_video):
+            if tr.id == below_track_id:
+                below_cap = idx
+                break
+        video_tracks = [
+            tr for tr in video_tracks
+            if below_cap is None or all_video.index(tr) < below_cap
+        ]
+
     for track in reversed(video_tracks):
         for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id), reverse=True):
+            if exclude_clip_id is not None and clip.id == exclude_clip_id:
+                continue
             if not is_clip_active_at_time(clip, t, track.clips):
                 continue
             if evaluate_clip_opacity(clip, t) <= 0.0:

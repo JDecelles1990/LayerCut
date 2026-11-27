@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import functools
 import hashlib
 import struct
 import threading
 import time
+import traceback
 import zlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -24,7 +26,24 @@ from layercut.ai.model_manager import (
     resolve_rvm_model_path,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo, normalize_rotation_ccw
-from layercut.paths import ai_masks_dir
+from layercut.paths import ai_masks_dir, logs_dir
+
+_AI_CUTOUT_LOG_LOCK = threading.Lock()
+
+
+def append_ai_cutout_log(message: str) -> Path | None:
+    """Append a timestamped diagnostic entry to %LOCALAPPDATA%\\LayerCut\\logs\\ai_cutout.log."""
+    try:
+        log_path = logs_dir(ensure_exists=True) / "ai_cutout.log"
+        stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        text = str(message).rstrip()
+        entry = f"[{stamp}] {text}\n"
+        with _AI_CUTOUT_LOG_LOCK:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(entry)
+        return log_path
+    except OSError:
+        return None
 
 
 def _import_ort() -> Any:
@@ -309,6 +328,10 @@ class RvmOnnxMatteEngine:
         except Exception:
             if providers == ["CPUExecutionProvider"]:
                 raise
+            append_ai_cutout_log(
+                f"DmlExecutionProvider InferenceSession failed; falling back to CPU:\n"
+                f"{traceback.format_exc()}"
+            )
             sess = ort.InferenceSession(
                 str(model_file),
                 sess_options=sess_opts,
@@ -365,6 +388,10 @@ class RvmOnnxMatteEngine:
         except Exception:
             if self._provider_label == "CPU":
                 raise
+            append_ai_cutout_log(
+                f"DmlExecutionProvider sess.run() failed; falling back to CPU:\n"
+                f"{traceback.format_exc()}"
+            )
             with self._lock:
                 self._session = self._create_session(force_cpu=True)
                 sess = self._session
@@ -457,6 +484,22 @@ class RvmOnnxMatteEngine:
         part_path.unlink(missing_ok=True)
         out_container = None
         in_container = None
+
+        def _close_containers() -> None:
+            nonlocal out_container, in_container
+            if out_container is not None:
+                try:
+                    out_container.close()
+                except Exception:
+                    pass
+                out_container = None
+            if in_container is not None:
+                try:
+                    in_container.close()
+                except Exception:
+                    pass
+                in_container = None
+
         try:
             in_container = av.open(str(src_file))
             if not in_container.streams.video:
@@ -477,7 +520,10 @@ class RvmOnnxMatteEngine:
             states = self._initial_recurrent_states()
             ds_arr: np.ndarray | None = None
             out_stream: Any = None
-            out_time_base = Fraction(1, max(1, int(round(fps_float * 1000))))
+            # Standard MP4 90kHz timebase applied to both stream and codec_context prevents
+            # codec_context.time_base = 1/rate rounding VFR burst frames to duplicate PTS.
+            out_time_base = Fraction(1, 90000)
+            last_pts = -1
             start_pts = int(in_stream.start_time) if in_stream.start_time is not None else 0
             in_tb = in_stream.time_base or Fraction(1, 30)
 
@@ -507,6 +553,7 @@ class RvmOnnxMatteEngine:
                     out_stream.height = eh
                     out_stream.pix_fmt = "yuvj420p"
                     out_stream.time_base = out_time_base
+                    out_stream.codec_context.time_base = out_time_base
                     out_stream.options = {
                         "preset": "veryfast",
                         "crf": "10",
@@ -518,9 +565,13 @@ class RvmOnnxMatteEngine:
                 )
                 if frame.pts is not None:
                     pts_sec = max(0.0, float((frame.pts - start_pts) * in_tb))
-                    vf.pts = int(round(pts_sec / float(out_time_base)))
                 else:
-                    vf.pts = int(round((frame_idx / fps_float) / float(out_time_base)))
+                    pts_sec = frame_idx / fps_float
+                pts_ticks = int(round(pts_sec * 90000.0))
+                if pts_ticks <= last_pts:
+                    pts_ticks = last_pts + 1
+                last_pts = pts_ticks
+                vf.pts = pts_ticks
                 vf.time_base = out_time_base
 
                 for pkt in out_stream.encode(vf):
@@ -558,10 +609,7 @@ class RvmOnnxMatteEngine:
 
             for pkt in out_stream.encode(None):
                 out_container.mux(pkt)
-            out_container.close()
-            out_container = None
-            in_container.close()
-            in_container = None
+            _close_containers()
 
             part_path.replace(out_file)
             elapsed_total = max(1e-4, time.monotonic() - t_start)
@@ -579,21 +627,14 @@ class RvmOnnxMatteEngine:
                 )
             return out_file
         except MatteCancelledError:
+            _close_containers()
             part_path.unlink(missing_ok=True)
             raise
         except Exception as exc:
+            _close_containers()
             part_path.unlink(missing_ok=True)
             if isinstance(exc, AiError):
                 raise
             raise AiError(f"AI matte generation failed: {exc}") from exc
         finally:
-            if out_container is not None:
-                try:
-                    out_container.close()
-                except Exception:
-                    pass
-            if in_container is not None:
-                try:
-                    in_container.close()
-                except Exception:
-                    pass
+            _close_containers()

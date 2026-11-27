@@ -86,6 +86,8 @@ class PreviewPanel(QFrame):
     calloutSelected = Signal(object)
     calloutDropRequested = Signal(float, float)
     calloutDropArmedChanged = Signal(bool)
+    trackPickRequested = Signal(float, float, float, float)
+    trackPickArmedChanged = Signal(bool)
     liveTransformChanged = Signal()
     transformDragCommitted = Signal(dict, dict, object, object, str)
 
@@ -101,6 +103,7 @@ class PreviewPanel(QFrame):
         self._generation_id: int = 0
         self._in_tick_advance: bool = False
         self._last_audio_sig: tuple[Any, ...] = ()
+        self._track_pick_armed: bool = False
         self._use_cpu_fallback: bool = not probe_opengl_33_available()
 
         layout = QVBoxLayout(self)
@@ -137,6 +140,7 @@ class PreviewPanel(QFrame):
         self._overlay.clipSelected.connect(self.clipSelected.emit)
         self._overlay.calloutSelected.connect(self.calloutSelected.emit)
         self._overlay.calloutDropRequested.connect(self.calloutDropRequested.emit)
+        self._overlay.trackPickRequested.connect(self.trackPickRequested.emit)
         self._overlay.liveTransformChanged.connect(self.liveTransformChanged.emit)
         self._overlay.transformDragCommitted.connect(self.transformDragCommitted.emit)
         self._viewport_container = _ViewportContainer(self._stack, self._overlay, self)
@@ -210,8 +214,14 @@ class PreviewPanel(QFrame):
     def is_callout_drop_armed(self) -> bool:
         return self._callout_pin_btn.isChecked()
 
+    @property
+    def is_track_pick_armed(self) -> bool:
+        return self._track_pick_armed
+
     def set_callout_drop_armed(self, armed: bool) -> None:
         flag = bool(armed)
+        if flag and self._track_pick_armed:
+            self.set_track_pick_armed(False)
         if self._callout_pin_btn.isChecked() != flag:
             blocker = QSignalBlocker(self._callout_pin_btn)
             self._callout_pin_btn.setChecked(flag)
@@ -225,8 +235,20 @@ class PreviewPanel(QFrame):
         self.set_callout_drop_armed(not self.is_callout_drop_armed)
 
     def _on_callout_pin_toggled(self, checked: bool) -> None:
+        if checked and self._track_pick_armed:
+            self.set_track_pick_armed(False)
         self._overlay.set_callout_drop_armed(checked)
         self.calloutDropArmedChanged.emit(checked)
+
+    def set_track_pick_armed(self, armed: bool) -> None:
+        flag = bool(armed)
+        if flag and self.is_callout_drop_armed:
+            self.set_callout_drop_armed(False)
+        changed = self._track_pick_armed != flag
+        self._track_pick_armed = flag
+        self._overlay.set_track_pick_armed(flag)
+        if changed:
+            self.trackPickArmedChanged.emit(flag)
 
     def set_selected_clip(self, clip_id: str | None) -> None:
         self._overlay.set_selected_clip(clip_id)

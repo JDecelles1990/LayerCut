@@ -6,6 +6,7 @@ import functools
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,8 @@ from pathlib import Path
 from layercut.core.models import Project
 from layercut.paths import find_ffmpeg, subprocess_creationflags
 from layercut.render.ffmpeg_builder import build_export_command
+
+FILTER_COMPLEX_SPILL_CHARS = 20_000
 
 
 class ExportError(RuntimeError):
@@ -98,6 +101,28 @@ def _terminate_process(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _prepare_filter_complex_spill(
+    cmd: list[str],
+    output_file: Path,
+    *,
+    threshold_chars: int = FILTER_COMPLEX_SPILL_CHARS,
+) -> tuple[list[str], Path | None]:
+    """Spill long -filter_complex args to a plain UTF-8 script file using FFmpeg -/filter_complex."""
+    if "-filter_complex" not in cmd:
+        return cmd, None
+    total_chars = sum(len(arg) + 1 for arg in cmd)
+    if total_chars < int(threshold_chars):
+        return cmd, None
+    fc_idx = cmd.index("-filter_complex")
+    if fc_idx + 1 >= len(cmd):
+        return cmd, None
+    spill_path = output_file.with_name(f"{output_file.stem}.{uuid.uuid4().hex[:8]}.fc.txt")
+    spill_path.parent.mkdir(parents=True, exist_ok=True)
+    spill_path.write_text(cmd[fc_idx + 1], encoding="utf-8")
+    exec_cmd = [*cmd[:fc_idx], "-/filter_complex", str(spill_path), *cmd[fc_idx + 2 :]]
+    return exec_cmd, spill_path
+
+
 def _run_ffmpeg_encode(
     cmd: list[str],
     output_file: Path,
@@ -108,16 +133,22 @@ def _run_ffmpeg_encode(
     cancel_event: threading.Event | None,
 ) -> tuple[int, str]:
     """Execute one FFmpeg encode invocation with live progress parsing and cancellation."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=subprocess_creationflags(),
-    )
+    exec_cmd, spill_path = _prepare_filter_complex_spill(cmd, output_file)
+    try:
+        proc = subprocess.Popen(
+            exec_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=subprocess_creationflags(),
+        )
+    except Exception:
+        if spill_path is not None:
+            spill_path.unlink(missing_ok=True)
+        raise
 
     stderr_chunks: list[str] = []
 
@@ -198,6 +229,8 @@ def _run_ffmpeg_encode(
         if cancel_thread is not None:
             cancel_thread.join(timeout=1.0)
         stderr_thread.join(timeout=1.0)
+        if spill_path is not None:
+            spill_path.unlink(missing_ok=True)
 
     if cancelled or (cancel_event is not None and cancel_event.is_set()):
         output_file.unlink(missing_ok=True)

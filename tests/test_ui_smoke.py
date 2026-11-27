@@ -982,3 +982,324 @@ def test_ai_cutout_worker_target_safety_cache_reuse_undo_and_live_neon_gl_previe
         expected_cache_cleanup = locals().get("expected_cache")
         if expected_cache_cleanup is not None:
             expected_cache_cleanup.unlink(missing_ok=True)
+
+
+def test_smart_object_tracking_ui_pick_target_safety_undo_and_gl_preview(
+    tmp_path: Path,
+    make_color_clip,
+) -> None:
+    import threading
+    from layercut.ai import TrackProgress, TrackSample
+    from layercut.core.editing import add_callout, create_default_project
+    from layercut.core.media_probe import probe_media
+    from layercut.core.models import Clip
+
+    app = _get_app()
+    bg_path = make_color_clip("dark_bg.mp4", "#0F172A", duration=3.0, width=1280, height=720)
+    bg_info = probe_media(bg_path)
+    project = create_default_project(name="M5 Track UI", resolution=ResolutionPreset.HD_720P, fps=30)
+    v1_clip = Clip(source_path=str(bg_path), timeline_start=0.0, duration=3.0, has_audio=True)
+    project.tracks[0].clips.append(v1_clip)
+    media_list = [bg_info]
+    callout = add_callout(
+        project,
+        text="Subject Pin",
+        timeline_start=0.0,
+        duration=3.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        style=CalloutStyle.STORY_PILL,
+        color="#f59e0b",
+    )
+
+    worker_started = threading.Event()
+    allow_finish = threading.Event()
+    recorded: dict[str, object] = {}
+
+    class _MockTrackerEngine:
+        def track_clip(
+            self,
+            clip,
+            selection,
+            canvas_size,
+            *,
+            media_info=None,
+            bidirectional=True,
+            sample_fps=15.0,
+            on_progress=None,
+            cancel_event=None,
+        ):
+            del media_info, bidirectional, sample_fps, cancel_event
+            recorded["ref_clip_id"] = clip.id
+            recorded["selection"] = selection
+            recorded["canvas_size"] = canvas_size
+            worker_started.set()
+            allow_finish.wait(timeout=4.0)
+            if on_progress is not None:
+                on_progress(TrackProgress("done", 10, 10, 1.0, 60.0, "done"))
+            cw, ch = canvas_size
+            # Linear diagonal subject motion from (-240, -120) at t=0.0 to (+240, +120) at t=3.0.
+            return [
+                TrackSample(
+                    timeline_time=t,
+                    canvas_x=cw * 0.5 + (-240.0 + 160.0 * t),
+                    canvas_y=ch * 0.5 + (-120.0 + 80.0 * t),
+                    box_w=80.0,
+                    box_h=80.0,
+                )
+                for t in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0)
+            ]
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        # Guardrail #8: 1280x720 height budget and Animation Pins visible.
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, media_list)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        # Verify NoFocus on new tracking controls.
+        for w in (
+            win.inspector._track_pick_btn,
+            win.inspector._track_clear_btn,
+            win.inspector._track_scale_check,
+            win.inspector._track_mode_combo,
+            win.inspector._track_cancel_btn,
+        ):
+            assert w.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+        # Safeguard #3: V1 base clip disables Track Object button with clear tooltip.
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        assert win.inspector._track_pick_btn.isEnabled() is False
+        assert "v2" in win.inspector._track_pick_btn.toolTip().lower()
+
+        # Select callout, arm pick mode, verify CrossCursor & Esc cancellation.
+        win.inspector.set_tracker_engine_factory(_MockTrackerEngine)
+        win.timeline.select_callout(callout.id)
+        app.processEvents()
+        assert win.inspector._track_pick_btn.isEnabled() is True
+
+        win.inspector._track_pick_btn.click()
+        app.processEvents()
+        assert win.preview_panel.is_track_pick_armed is True
+        overlay = win.preview_panel.overlay
+        assert overlay.cursor().shape() == Qt.CursorShape.CrossCursor
+
+        assert win.eventFilter(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)) is True
+        app.processEvents()
+        assert win.preview_panel.is_track_pick_armed is False
+        assert win.inspector._track_pick_btn.isChecked() is False
+
+        # Safeguard #3: Clicking empty letterbox space while armed emits clear status-bar feedback.
+        win.inspector._track_pick_btn.click()
+        app.processEvents()
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, QPointF(2.0, 2.0))
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonRelease, QPointF(2.0, 2.0), buttons=Qt.MouseButton.NoButton)
+        app.processEvents()
+        assert win.preview_panel.is_track_pick_armed is False
+        assert "no active background video clip" in win.statusBar().currentMessage().lower()
+
+        # Re-arm and drag-box over center of preview; switch selection to V1 mid-flight (target-ID safety!).
+        win.timeline.set_playhead(0.0, emit_signal=True)
+        app.processEvents()
+        win.inspector._track_pick_btn.click()
+        app.processEvents()
+        cw, ch = win.project.resolution.dimensions
+        p0 = QPointF(*canvas_to_widget(cw * 0.5 - 40.0, ch * 0.5 - 40.0, overlay.width(), overlay.height(), cw, ch))
+        p1 = QPointF(*canvas_to_widget(cw * 0.5 + 40.0, ch * 0.5 + 40.0, overlay.width(), overlay.height(), cw, ch))
+
+        undo_before = win.undo_stack.count()
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, p0)
+        _send_overlay_mouse(overlay, QEvent.Type.MouseMove, p1)
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonRelease, p1, buttons=Qt.MouseButton.NoButton)
+        app.processEvents()
+        assert worker_started.wait(timeout=3.0)
+
+        # Switch selection to V1 mid-flight while worker runs!
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        allow_finish.set()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if len(win.project.callouts[0].keyframes) >= 2:
+                break
+            time.sleep(0.01)
+
+        live_callout = win.project.callouts[0]
+        assert len(live_callout.keyframes) >= 2
+        assert win.project.tracks[0].clips[0].keyframes == []  # V1 stayed untouched
+        assert win.undo_stack.count() == undo_before + 1
+
+        # Paint callout diamonds cleanly in TimelineWidget.
+        win.timeline._canvas.repaint()
+
+        # Verify GLPreviewWidget moves tracked callout across timestamps (0.4s -> 1.2s -> 2.0s).
+        centers_x: list[float] = []
+        for ts in (0.4, 1.2, 2.0):
+            win.timeline.set_playhead(ts, emit_signal=True)
+            app.processEvents()
+            _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+            rgb = _grab_preview_rgb(win, app)
+            amber = (rgb[..., 0] - rgb[..., 2]) > 55.0
+            assert amber.any(), f"Missing tracked amber callout in GLPreviewWidget at t={ts}"
+            _ys, xs = np.where(amber)
+            centers_x.append(float((xs.min() + xs.max()) * 0.5))
+        assert centers_x[0] < centers_x[1] < centers_x[2]
+
+        # Single Ctrl+Z undoes tracking pins cleanly and Redo restores them; zero audio resync during playback.
+        win.preview_panel.play()
+        resyncs = win.preview_panel._audio_player.resync_count
+        win.undo_stack.undo()
+        app.processEvents()
+        assert win.project.callouts[0].keyframes == []
+        assert win.preview_panel._audio_player.resync_count == resyncs
+        win.undo_stack.redo()
+        app.processEvents()
+        assert len(win.project.callouts[0].keyframes) >= 2
+        win.preview_panel.pause()
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_ai_cutout_vfr_failure_banner_log_prematte_gating_and_gl_neon_glow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make_color_clip,
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from layercut.ai import write_grayscale_mp4
+    from layercut.core.editing import create_default_project
+    from layercut.core.media_probe import probe_media
+    from layercut.core.models import Clip, CutoutEffect
+
+    app = _get_app()
+    bg_path = make_color_clip("mag_bg.mp4", "#aa0055", duration=1.0, width=1280, height=720)
+    fg_path = make_color_clip("slate_fg.mp4", "#101828", duration=1.0, width=1280, height=720)
+    bg_info = probe_media(bg_path)
+    fg_info = probe_media(fg_path)
+
+    project = create_default_project(name="AI Cutout Error & Glow", resolution=ResolutionPreset.HD_720P, fps=30)
+    v1 = Clip(source_path=str(bg_path), timeline_start=0.0, duration=1.0)
+    v2 = Clip(source_path=str(fg_path), timeline_start=0.0, duration=1.0, blend_mode=BlendMode.NORMAL)
+    project.tracks[0].clips.append(v1)
+    project.tracks[1].clips.append(v2)
+
+    class _FailAtFivePercentEngine:
+        @property
+        def active_provider_label(self) -> str:
+            return "GPU (DirectML)"
+
+        def generate_matte(self, source_path, output_matte_path, *, media_info=None, on_progress=None, cancel_event=None):
+            del source_path, output_matte_path, media_info, cancel_event
+            if on_progress is not None:
+                from layercut.ai import MatteProgress
+                on_progress(MatteProgress("inferring", 1, 20, 0.05, 10.0, 1.9, "GPU (DirectML)"))
+            raise RuntimeError("simulated 5% encoder error")
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        assert win.minimumSizeHint().height() <= 700
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, [bg_info, fg_info])
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        # Select V2 with no matte yet: toggles must be disabled and inline hint visible.
+        win.timeline.select_clip(v2.id)
+        app.processEvents()
+        assert win.inspector._ai_hint_label.isVisible() is True
+        assert "generate ai cutout first" in win.inspector._ai_hint_label.text().lower()
+        assert win.inspector._remove_bg_check.isEnabled() is False
+        assert win.inspector._outline_enabled_check.isEnabled() is False
+
+        # Trigger a 5% failure: error label becomes visible and traceback lands in ai_cutout.log.
+        win.inspector.set_matte_engine_factory(_FailAtFivePercentEngine)
+        win.inspector._ai_generate_btn.click()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if win.inspector._ai_error_label.isVisible():
+                break
+            time.sleep(0.01)
+
+        assert win.inspector._ai_error_label.isVisible() is True
+        assert "simulated 5% encoder error" in win.inspector._ai_error_label.text()
+        assert win.inspector._ai_progress_box.isVisible() is False
+        assert win.inspector._ai_generate_btn.isEnabled() is True
+        log_path = tmp_path / "localappdata" / "LayerCut" / "logs" / "ai_cutout.log"
+        assert log_path.is_file()
+        assert "simulated 5% encoder error" in log_path.read_text(encoding="utf-8")
+
+        # Attach a valid matte MP4, verify glGetError()==0, background removal, cyan outline,
+        # keep-background outline, and outer Gaussian glow > 0 vs 0 glow!
+        matte_file = tmp_path / "subj_matte.mp4"
+        gray = np.zeros((720, 1280), dtype=np.uint8)
+        gray[160:560, 440:840] = 255
+        write_grayscale_mp4(matte_file, [gray] * 15, fps=30.0)
+
+        live_v2 = win.project.tracks[1].clips[0]
+        live_v2.cutout = CutoutEffect(
+            enabled=True,
+            remove_background=True,
+            outline_enabled=True,
+            outline_color="#00f5ff",
+            outline_thickness=8,
+            outline_glow=24,
+            matte_path=str(matte_file),
+        )
+        win._refresh_inspector()
+        win.preview_panel.request_refresh()
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        assert win.inspector._ai_hint_label.isVisible() is False
+        assert win.inspector._remove_bg_check.isEnabled() is True
+        assert win.inspector._outline_enabled_check.isEnabled() is True
+
+        glw = win.preview_panel.findChild(QOpenGLWidget)
+        assert glw is not None
+        rgb_glow24 = _grab_preview_rgb(win, app)
+        glw.makeCurrent()
+        gl_err_glow24 = glw.context().functions().glGetError()
+        glw.doneCurrent()
+        assert gl_err_glow24 == 0
+
+        # Both magenta V1 background and bright cyan neon outline/halo must appear.
+        mag_bg_px = int(((rgb_glow24[..., 0] > 130) & (rgb_glow24[..., 2] > 60) & (rgb_glow24[..., 1] < 40)).sum())
+        cyan_glow24_px = int(((rgb_glow24[..., 1] > 120) & (rgb_glow24[..., 2] > 140) & (rgb_glow24[..., 0] < 110)).sum())
+        assert mag_bg_px > 5000
+        assert cyan_glow24_px > 1500
+
+        # Turning off glow (outline_glow=0) noticeably reduces outer cyan halo pixels!
+        win.inspector._outline_glow_spin.setValue(0)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        rgb_glow0 = _grab_preview_rgb(win, app)
+        cyan_glow0_px = int(((rgb_glow0[..., 1] > 120) & (rgb_glow0[..., 2] > 140) & (rgb_glow0[..., 0] < 110)).sum())
+        halo_diff_px = int(((rgb_glow24[..., 1] - rgb_glow0[..., 1]) > 15.0).sum())
+        assert cyan_glow24_px > cyan_glow0_px + 150
+        assert halo_diff_px > 2000
+
+        # Toggling remove_background=False still renders bright cyan neon outline over foreground bg!
+        win.inspector._remove_bg_check.setChecked(False)
+        win.inspector._outline_glow_spin.setValue(18)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        rgb_keepbg = _grab_preview_rgb(win, app)
+        cyan_keepbg_px = int(((rgb_keepbg[..., 1] > 120) & (rgb_keepbg[..., 2] > 140) & (rgb_keepbg[..., 0] < 110)).sum())
+        assert cyan_keepbg_px > 1200
+    finally:
+        win.close()
+        app.processEvents()

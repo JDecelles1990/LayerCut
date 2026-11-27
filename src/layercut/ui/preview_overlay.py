@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from layercut.core.editing import find_callout, find_clip_and_track, upsert_clip_keyframe
+from layercut.core.editing import (
+    find_callout,
+    find_clip_and_track,
+    upsert_callout_keyframe,
+    upsert_clip_keyframe,
+)
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
     CanvasCallout,
@@ -19,6 +25,8 @@ from layercut.core.models import (
     Track,
     TrackKind,
     Transform,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
     evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
@@ -50,6 +58,7 @@ class PreviewOverlayWidget(QWidget):
     clipSelected = Signal(object)
     calloutSelected = Signal(object)
     calloutDropRequested = Signal(float, float)
+    trackPickRequested = Signal(float, float, float, float)
     liveTransformChanged = Signal()
     transformDragCommitted = Signal(dict, dict, object, object, str)
 
@@ -65,6 +74,10 @@ class PreviewOverlayWidget(QWidget):
         self._selected_clip_id: str | None = None
         self._selected_callout_id: str | None = None
         self._callout_drop_armed: bool = False
+        self._track_pick_armed: bool = False
+        self._track_pick_dragging: bool = False
+        self._track_pick_start_wpt: tuple[float, float] = (0.0, 0.0)
+        self._track_pick_curr_wpt: tuple[float, float] = (0.0, 0.0)
         self._playhead_sec: float = 0.0
 
         self._drag_mode: str | None = None
@@ -116,7 +129,24 @@ class PreviewOverlayWidget(QWidget):
         flag = bool(armed)
         if self._callout_drop_armed != flag:
             self._callout_drop_armed = flag
-            self.setCursor(Qt.CursorShape.CrossCursor if flag else Qt.CursorShape.ArrowCursor)
+            self.setCursor(
+                Qt.CursorShape.CrossCursor
+                if (self._callout_drop_armed or self._track_pick_armed)
+                else Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+
+    def set_track_pick_armed(self, armed: bool) -> None:
+        flag = bool(armed)
+        if self._track_pick_armed != flag or not flag:
+            self._track_pick_armed = flag
+            if not flag:
+                self._track_pick_dragging = False
+            self.setCursor(
+                Qt.CursorShape.CrossCursor
+                if (self._callout_drop_armed or self._track_pick_armed)
+                else Qt.CursorShape.ArrowCursor
+            )
             self.update()
 
     def set_playhead(self, seconds: float) -> None:
@@ -215,6 +245,28 @@ class PreviewOverlayWidget(QWidget):
         else:
             clip.transform = new_tf
 
+    def _apply_live_callout_transform(
+        self,
+        callout: CanvasCallout,
+        *,
+        offset_x: float,
+        offset_y: float,
+        scale: float,
+    ) -> None:
+        if callout.keyframes and self._project is not None:
+            tol = 0.5 / float(max(1, self._project.fps))
+            upsert_callout_keyframe(
+                callout,
+                self._playhead_sec,
+                Transform(scale=scale, offset_x=offset_x, offset_y=offset_y),
+                opacity=evaluate_callout_local_opacity(callout, self._playhead_sec),
+                tolerance_sec=tol,
+            )
+        else:
+            callout.offset_x = offset_x
+            callout.offset_y = offset_y
+            callout.scale = scale
+
     def _cursor_for_corner(self, corner: CornerHandle) -> Qt.CursorShape:
         if corner in (CornerHandle.TOP_LEFT, CornerHandle.BOTTOM_RIGHT):
             return Qt.CursorShape.SizeFDiagCursor
@@ -230,6 +282,36 @@ class PreviewOverlayWidget(QWidget):
 
         canvas_w, canvas_h = self._project.resolution.dimensions
         vp = compute_canvas_viewport(max(1, self.width()), max(1, self.height()), canvas_w, canvas_h)
+
+        if self._track_pick_armed:
+            banner_w = min(max(220.0, vp.width - 20.0), 470.0)
+            banner_x = vp.x + (vp.width - banner_w) * 0.5
+            banner_rect = QRectF(banner_x, vp.y + 10.0, banner_w, 26.0)
+            painter.setBrush(QColor(15, 23, 42, 220))
+            painter.setPen(QPen(QColor("#06b6d4"), 1.3))
+            painter.drawRoundedRect(banner_rect, 6.0, 6.0)
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+            painter.setPen(QColor("#ecfeff"))
+            painter.drawText(
+                banner_rect,
+                Qt.AlignmentFlag.AlignCenter,
+                "Click or drag a box around the moving subject — Esc to cancel",
+            )
+
+            if self._track_pick_dragging:
+                x0, y0 = self._track_pick_start_wpt
+                x1, y1 = self._track_pick_curr_wpt
+                rx0, rx1 = min(x0, x1), max(x0, x1)
+                ry0, ry1 = min(y0, y1), max(y0, y1)
+                box_rect = QRectF(rx0, ry0, max(2.0, rx1 - rx0), max(2.0, ry1 - ry0))
+                painter.setBrush(QColor(6, 182, 212, 40))
+                painter.setPen(QPen(QColor("#22d3ee"), 1.8, Qt.PenStyle.DashLine))
+                painter.drawRect(box_rect)
+                cx_w, cy_w = box_rect.center().x(), box_rect.center().y()
+                painter.setPen(QPen(QColor("#fde047"), 1.5))
+                painter.drawLine(QPointF(cx_w - 6.0, cy_w), QPointF(cx_w + 6.0, cy_w))
+                painter.drawLine(QPointF(cx_w, cy_w - 6.0), QPointF(cx_w, cy_w + 6.0))
+            return
 
         if self._snap_x_active or self._snap_y_active:
             guide_pen = QPen(QColor(245, 158, 11, 210), 1.0, Qt.PenStyle.DashLine)
@@ -287,6 +369,14 @@ class PreviewOverlayWidget(QWidget):
         canvas_w, canvas_h = self._project.resolution.dimensions
         cx, cy = widget_to_canvas(wx, wy, ww, wh, canvas_w, canvas_h)
 
+        if self._track_pick_armed:
+            self._track_pick_dragging = True
+            self._track_pick_start_wpt = (wx, wy)
+            self._track_pick_curr_wpt = (wx, wy)
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            self.update()
+            return
+
         if self._callout_drop_armed:
             clamped_cx = min(float(canvas_w), max(0.0, cx))
             clamped_cy = min(float(canvas_h), max(0.0, cy))
@@ -299,6 +389,7 @@ class PreviewOverlayWidget(QWidget):
         active_callout = self._active_selected_callout()
         if active_callout is not None:
             sel_callout, sel_state, sel_crect = active_callout
+            local_tf = evaluate_callout_local_transform(sel_callout, self._playhead_sec)
             corner = hit_test_corner_handle(wx, wy, sel_crect, hit_radius_px=8.0)
             if corner is not None:
                 self._drag_mode = "callout_scale"
@@ -307,9 +398,9 @@ class PreviewOverlayWidget(QWidget):
                 self._drag_before_dict = self._project.to_dict()
                 self._drag_before_sel = self._current_selection_id()
                 self._start_callout_local = (
-                    sel_callout.offset_x,
-                    sel_callout.offset_y,
-                    sel_callout.scale,
+                    local_tf.offset_x,
+                    local_tf.offset_y,
+                    local_tf.scale,
                 )
                 self._start_callout_world = (sel_state.offset_x, sel_state.offset_y)
                 self._start_canvas_pt = (cx, cy)
@@ -341,14 +432,15 @@ class PreviewOverlayWidget(QWidget):
                 > self._project.callouts.index(sel_callout)
             )
             if sel_crect.contains(wx, wy) and not hit_higher_callout:
+                local_tf = evaluate_callout_local_transform(sel_callout, self._playhead_sec)
                 self._drag_before_dict = self._project.to_dict()
                 self._drag_before_sel = self._current_selection_id()
                 self._drag_callout_id = sel_callout.id
                 self._drag_mode = "callout_move"
                 self._start_callout_local = (
-                    sel_callout.offset_x,
-                    sel_callout.offset_y,
-                    sel_callout.scale,
+                    local_tf.offset_x,
+                    local_tf.offset_y,
+                    local_tf.scale,
                 )
                 self._start_callout_world = (sel_state.offset_x, sel_state.offset_y)
                 self._start_canvas_pt = (cx, cy)
@@ -358,12 +450,13 @@ class PreviewOverlayWidget(QWidget):
 
         if callout_hit is not None:
             callout, state, _rect = callout_hit
+            local_tf = evaluate_callout_local_transform(callout, self._playhead_sec)
             prev_sel = self._current_selection_id()
             self._drag_before_dict = self._project.to_dict()
             self._drag_before_sel = prev_sel
             self._drag_callout_id = callout.id
             self._drag_mode = "callout_move"
-            self._start_callout_local = (callout.offset_x, callout.offset_y, callout.scale)
+            self._start_callout_local = (local_tf.offset_x, local_tf.offset_y, local_tf.scale)
             self._start_callout_world = (state.offset_x, state.offset_y)
             self._start_canvas_pt = (cx, cy)
             if self._selected_callout_id != callout.id:
@@ -428,6 +521,13 @@ class PreviewOverlayWidget(QWidget):
         if self._project is None:
             return
 
+        if self._track_pick_armed:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            if self._track_pick_dragging:
+                self._track_pick_curr_wpt = (float(event.position().x()), float(event.position().y()))
+                self.update()
+            return
+
         if self._callout_drop_armed:
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
@@ -466,7 +566,7 @@ class PreviewOverlayWidget(QWidget):
                 clip_tf = evaluate_clip_transform(resolved[1], self._playhead_sec)
                 eff_dx = sx - self._start_callout_world[0]
                 eff_dy = sy - self._start_callout_world[1]
-                callout.offset_x, callout.offset_y = canvas_delta_to_callout_local_offset(
+                new_ox, new_oy = canvas_delta_to_callout_local_offset(
                     self._start_callout_local[0],
                     self._start_callout_local[1],
                     eff_dx,
@@ -474,8 +574,14 @@ class PreviewOverlayWidget(QWidget):
                     clip_tf.scale,
                 )
             else:
-                callout.offset_x = sx
-                callout.offset_y = sy
+                new_ox = sx
+                new_oy = sy
+            self._apply_live_callout_transform(
+                callout,
+                offset_x=new_ox,
+                offset_y=new_oy,
+                scale=self._start_callout_local[2],
+            )
             self.update()
             self.liveTransformChanged.emit()
             return
@@ -491,7 +597,7 @@ class PreviewOverlayWidget(QWidget):
                 return
             center_cx = canvas_w * 0.5 + self._start_callout_world[0]
             center_cy = canvas_h * 0.5 + self._start_callout_world[1]
-            callout.scale = compute_corner_scale(
+            new_scale = compute_corner_scale(
                 cx,
                 cy,
                 self._start_canvas_pt[0],
@@ -501,6 +607,12 @@ class PreviewOverlayWidget(QWidget):
                 self._start_callout_local[2],
                 min_scale=0.1,
                 max_scale=5.0,
+            )
+            self._apply_live_callout_transform(
+                callout,
+                offset_x=self._start_callout_local[0],
+                offset_y=self._start_callout_local[1],
+                scale=new_scale,
             )
             self.update()
             self.liveTransformChanged.emit()
@@ -596,6 +708,28 @@ class PreviewOverlayWidget(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: Any) -> None:
+        if self._track_pick_armed and self._track_pick_dragging and self._project is not None:
+            wx0, wy0 = self._track_pick_start_wpt
+            wx1 = float(event.position().x())
+            wy1 = float(event.position().y())
+            self._track_pick_dragging = False
+            ww = max(1, self.width())
+            wh = max(1, self.height())
+            canvas_w, canvas_h = self._project.resolution.dimensions
+            cx0, cy0 = widget_to_canvas(wx0, wy0, ww, wh, canvas_w, canvas_h)
+            cx1, cy1 = widget_to_canvas(wx1, wy1, ww, wh, canvas_w, canvas_h)
+            self.update()
+            if math.hypot(wx1 - wx0, wy1 - wy0) < 6.0:
+                self.trackPickRequested.emit(cx1, cy1, 0.0, 0.0)
+            else:
+                self.trackPickRequested.emit(
+                    0.5 * (cx0 + cx1),
+                    0.5 * (cy0 + cy1),
+                    abs(cx1 - cx0),
+                    abs(cy1 - cy0),
+                )
+            return
+
         del event
         self._snap_x_active = False
         self._snap_y_active = False

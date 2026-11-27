@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -32,16 +33,24 @@ from layercut.ai import (
     MatteCancelledError,
     MatteEngine,
     MatteProgress,
+    ObjectTrackerEngine,
+    OpenCvTrackerEngine,
     RvmOnnxMatteEngine,
+    TrackingCancelledError,
+    TrackProgress,
+    TrackSelection,
+    append_ai_cutout_log,
     ensure_rvm_model,
     matte_cache_path,
     probe_ai_provider_label,
+    probe_tracker_available,
 )
 from layercut.core.editing import (
     compute_fill_frame_scale,
     find_adjacent_keyframe_time,
     find_clip_keyframe_at,
     remove_clip_keyframe_at,
+    upsert_callout_keyframe,
     upsert_clip_keyframe,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
@@ -54,6 +63,8 @@ from layercut.core.models import (
     Track,
     TrackKind,
     Transform,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     resolve_callout_attachment,
@@ -147,6 +158,10 @@ class CutoutWorker(QThread):
             self.matteCancelled.emit(self._clip_id)
             return
         except Exception as exc:
+            tb = traceback.format_exc()
+            append_ai_cutout_log(
+                f"CutoutWorker failed (clip_id={self._clip_id}, source={self._source_path}):\n{tb}"
+            )
             self.matteFailed.emit(self._clip_id, str(exc))
             return
 
@@ -158,6 +173,74 @@ class CutoutWorker(QThread):
         )
 
 
+class TrackWorker(QThread):
+    """Background worker running OpenCV CSRT / Optical Flow tracking off the Qt UI thread."""
+
+    progressChanged = Signal(str, str, object)
+    trackReady = Signal(str, str, list, float, bool)
+    trackCancelled = Signal(str, str)
+    trackFailed = Signal(str, str, str)
+
+    def __init__(
+        self,
+        target_kind: str,
+        target_id: str,
+        ref_clip: Clip,
+        selection: TrackSelection,
+        canvas_size: tuple[int, int],
+        media_info: MediaInfo | None,
+        bidirectional: bool,
+        track_scale: bool,
+        cancel_event: threading.Event,
+        engine_factory: Callable[[], ObjectTrackerEngine] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._target_kind = target_kind
+        self._target_id = target_id
+        self._ref_clip = Clip.from_dict(ref_clip.to_dict())
+        self._selection = selection
+        self._canvas_size = (int(canvas_size[0]), int(canvas_size[1]))
+        self._media_info = media_info
+        self._bidirectional = bool(bidirectional)
+        self._track_scale = bool(track_scale)
+        self._cancel_event = cancel_event
+        self._engine_factory = engine_factory
+
+    def run(self) -> None:
+        try:
+            engine = (
+                self._engine_factory()
+                if self._engine_factory is not None
+                else OpenCvTrackerEngine()
+            )
+            samples = engine.track_clip(
+                self._ref_clip,
+                self._selection,
+                self._canvas_size,
+                media_info=self._media_info,
+                bidirectional=self._bidirectional,
+                on_progress=lambda p: self.progressChanged.emit(
+                    self._target_kind, self._target_id, p
+                ),
+                cancel_event=self._cancel_event,
+            )
+        except TrackingCancelledError:
+            self.trackCancelled.emit(self._target_kind, self._target_id)
+            return
+        except Exception as exc:
+            self.trackFailed.emit(self._target_kind, self._target_id, str(exc))
+            return
+
+        self.trackReady.emit(
+            self._target_kind,
+            self._target_id,
+            list(samples),
+            float(self._selection.anchor_time),
+            self._track_scale,
+        )
+
+
 class ClipInspectorWidget(QFrame):
     """Top-right Inspector editing selected Clip or CanvasCallout properties."""
 
@@ -165,6 +248,9 @@ class ClipInspectorWidget(QFrame):
     cutoutGenerated = Signal(str, str, str, str)
     calloutEdited = Signal(dict, str, str)
     calloutDeleteRequested = Signal(str)
+    trackPickToggled = Signal(bool)
+    trackCompleted = Signal(str, str, list, float, bool)
+    clearTrackPinsRequested = Signal(str, str)
     playheadJumpRequested = Signal(float)
     statusMessage = Signal(str)
 
@@ -183,6 +269,12 @@ class ClipInspectorWidget(QFrame):
         self._cutout_worker: CutoutWorker | None = None
         self._cutout_cancel_event = threading.Event()
         self._active_worker_clip_id: str | None = None
+        self._ai_error_clip_id: str | None = None
+        self._ai_error_text: str = ""
+        self._tracker_engine_factory: Callable[[], ObjectTrackerEngine] | None = None
+        self._track_worker: TrackWorker | None = None
+        self._track_cancel_event = threading.Event()
+        self._retired_workers: list[QThread] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -406,6 +498,21 @@ class ClipInspectorWidget(QFrame):
         ai_prog_layout.addWidget(self._ai_progress_label)
         self._ai_progress_box.setVisible(False)
         ai_layout.addWidget(self._ai_progress_box)
+
+        self._ai_error_label = QLabel("")
+        self._ai_error_label.setWordWrap(True)
+        self._ai_error_label.setStyleSheet(
+            "color: #fca5a5; background-color: #450a0a; border: 1px solid #dc2626; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px;"
+        )
+        self._ai_error_label.setVisible(False)
+        ai_layout.addWidget(self._ai_error_label)
+
+        self._ai_hint_label = QLabel("Generate AI Cutout first to enable cutout & neon glow")
+        self._ai_hint_label.setWordWrap(True)
+        self._ai_hint_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self._ai_hint_label.setVisible(False)
+        ai_layout.addWidget(self._ai_hint_label)
 
         ai_checks_row = QHBoxLayout()
         ai_checks_row.setSpacing(8)
@@ -645,6 +752,78 @@ class ClipInspectorWidget(QFrame):
         self._callout_delete_btn.clicked.connect(self._on_delete_callout_clicked)
         cbody.addWidget(self._callout_delete_btn)
 
+        # Shared Smart Motion Tracking card inside QScrollArea (V2-V4 overlay clips & CanvasCallouts)
+        self._track_card = QFrame(content)
+        self._track_card.setObjectName("trackCard")
+        track_layout = QVBoxLayout(self._track_card)
+        track_layout.setContentsMargins(8, 8, 8, 8)
+        track_layout.setSpacing(6)
+
+        track_header = QHBoxLayout()
+        track_title = QLabel("Smart Motion Tracking")
+        track_title.setStyleSheet("color: #f8fafc; font-weight: 600; font-size: 11px;")
+        track_header.addWidget(track_title)
+        track_header.addStretch(1)
+        self._track_badge = QLabel("Ready" if probe_tracker_available() else "No OpenCV")
+        self._track_badge.setObjectName("badgeLabel")
+        track_header.addWidget(self._track_badge)
+        track_layout.addLayout(track_header)
+
+        track_btn_row = QHBoxLayout()
+        track_btn_row.setSpacing(6)
+        self._track_pick_btn = QPushButton("🎯 Track Object on Video")
+        self._track_pick_btn.setObjectName("trackActionButton")
+        self._track_pick_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._track_pick_btn.setCheckable(True)
+        self._track_pick_btn.toggled.connect(self._on_track_pick_btn_toggled)
+        track_btn_row.addWidget(self._track_pick_btn, 1)
+
+        self._track_clear_btn = QPushButton("Clear Track Pins")
+        self._track_clear_btn.setObjectName("dangerSubtleButton")
+        self._track_clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._track_clear_btn.setToolTip("Clear tracked motion keyframes while preserving current position")
+        self._track_clear_btn.clicked.connect(self._on_clear_track_pins_clicked)
+        track_btn_row.addWidget(self._track_clear_btn)
+        track_layout.addLayout(track_btn_row)
+
+        track_opts_row = QHBoxLayout()
+        track_opts_row.setSpacing(8)
+        self._track_scale_check = QCheckBox("Track Scale")
+        self._track_scale_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._track_scale_check.setChecked(False)
+        track_opts_row.addWidget(self._track_scale_check)
+
+        self._track_mode_combo = QComboBox()
+        self._track_mode_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._track_mode_combo.addItem("Full Clip (Bidirectional)", "bidirectional")
+        self._track_mode_combo.addItem("Forward Only", "forward")
+        track_opts_row.addWidget(self._track_mode_combo, 1)
+        track_layout.addLayout(track_opts_row)
+
+        self._track_progress_box = QWidget(self._track_card)
+        tp_layout = QVBoxLayout(self._track_progress_box)
+        tp_layout.setContentsMargins(0, 0, 0, 0)
+        tp_layout.setSpacing(4)
+        tp_top = QHBoxLayout()
+        tp_top.setSpacing(6)
+        self._track_progress_bar = QProgressBar()
+        self._track_progress_bar.setRange(0, 100)
+        self._track_progress_bar.setValue(0)
+        tp_top.addWidget(self._track_progress_bar, 1)
+        self._track_cancel_btn = QPushButton("Cancel")
+        self._track_cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._track_cancel_btn.clicked.connect(self._on_cancel_track_clicked)
+        tp_top.addWidget(self._track_cancel_btn)
+        tp_layout.addLayout(tp_top)
+        self._track_progress_label = QLabel("")
+        self._track_progress_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        tp_layout.addWidget(self._track_progress_label)
+        self._track_progress_box.setVisible(False)
+        track_layout.addWidget(self._track_progress_box)
+
+        self._track_card.setVisible(False)
+        outer_body.addWidget(self._track_card)
+
         outer_body.addStretch(1)
         self.set_clip(None, None, None)
 
@@ -736,6 +915,15 @@ class ClipInspectorWidget(QFrame):
         )
         self._fill_frame_btn.setEnabled(can_fill)
 
+    def _is_playhead_on_callout(self) -> bool:
+        if self._callout is None:
+            return False
+        return (
+            self._callout.timeline_start - 1e-6
+            <= self._playhead_sec
+            <= self._callout.timeline_end + 1e-6
+        )
+
     def set_playhead(self, seconds: float) -> None:
         """Update current playhead timestamp and refresh evaluated animation widgets."""
         self._playhead_sec = max(0.0, float(seconds))
@@ -766,6 +954,32 @@ class ClipInspectorWidget(QFrame):
                 self._offset_y_spin.setValue(eval_tf.offset_y)
                 _ = blockers
             self._refresh_motion_pins_ui()
+            self._sync_track_controls()
+            return
+
+        if self._project is not None and self._callout is not None:
+            if self._callout.keyframes:
+                eval_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
+                eval_op = evaluate_callout_local_opacity(self._callout, self._playhead_sec)
+                blockers = [
+                    QSignalBlocker(self._callout_opacity_slider),
+                    QSignalBlocker(self._callout_opacity_spin),
+                    QSignalBlocker(self._callout_scale_slider),
+                    QSignalBlocker(self._callout_scale_spin),
+                    QSignalBlocker(self._callout_offset_x_spin),
+                    QSignalBlocker(self._callout_offset_y_spin),
+                ]
+                op_pct = eval_op * 100.0
+                self._callout_opacity_slider.setValue(int(round(op_pct)))
+                self._callout_opacity_spin.setValue(op_pct)
+                sc_pct = eval_tf.scale * 100.0
+                self._callout_scale_slider.setValue(min(400, max(10, int(round(sc_pct)))))
+                self._callout_scale_spin.setValue(sc_pct)
+                self._callout_offset_x_spin.setValue(eval_tf.offset_x)
+                self._callout_offset_y_spin.setValue(eval_tf.offset_y)
+                _ = blockers
+            self._sync_callout_animated_enabled()
+            self._sync_track_controls()
 
     def set_clip(
         self,
@@ -824,6 +1038,7 @@ class ClipInspectorWidget(QFrame):
             self._track_badge.setText("No Selection")
             self._clip_name_label.setText("Select a clip on the timeline")
             self._refresh_motion_pins_ui()
+            self._sync_track_controls()
             return
 
         self._track_badge.setText(track.name)
@@ -868,6 +1083,7 @@ class ClipInspectorWidget(QFrame):
         _ = blockers
         self._refresh_motion_pins_ui()
         self._sync_ai_controls(is_video=bool(is_video))
+        self._sync_track_controls()
 
     def set_matte_engine_factory(
         self,
@@ -876,13 +1092,227 @@ class ClipInspectorWidget(QFrame):
         """Inject a custom/mock MatteEngine factory (used in automated UI tests)."""
         self._matte_engine_factory = factory
 
+    def set_tracker_engine_factory(
+        self,
+        factory: Callable[[], ObjectTrackerEngine] | None,
+    ) -> None:
+        """Inject a custom/mock ObjectTrackerEngine factory (used in automated UI tests)."""
+        self._tracker_engine_factory = factory
+        self._sync_track_controls()
+
+    def set_track_pick_checked(self, checked: bool) -> None:
+        """Sync Track Object toggle button without re-emitting trackPickToggled."""
+        blocker = QSignalBlocker(self._track_pick_btn)
+        self._track_pick_btn.setChecked(bool(checked))
+        _ = blocker
+
+    @property
+    def is_track_scale_enabled(self) -> bool:
+        return self._track_scale_check.isChecked()
+
+    @property
+    def is_track_bidirectional(self) -> bool:
+        raw_mode = self._track_mode_combo.currentData()
+        return str(raw_mode) != "forward"
+
+    def _is_bottommost_video_track(self) -> bool:
+        if self._project is None or self._track is None or self._track.kind is not TrackKind.VIDEO:
+            return False
+        video_tracks = [t for t in self._project.tracks if t.kind is TrackKind.VIDEO]
+        return bool(video_tracks and video_tracks[0].id == self._track.id)
+
+    def _sync_track_controls(self) -> None:
+        worker_running = self._track_worker is not None and self._track_worker.isRunning()
+        tracker_ok = probe_tracker_available() or (self._tracker_engine_factory is not None)
+
+        if self._callout is not None and self._project is not None:
+            self._track_card.setVisible(True)
+            k_count = len(self._callout.keyframes)
+            self._track_badge.setText(
+                "Tracking..."
+                if worker_running
+                else (f"{k_count} Pins" if k_count else ("Ready" if tracker_ok else "No OpenCV"))
+            )
+            self._track_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
+            self._track_pick_btn.setToolTip(
+                "Click or drag a box around a moving subject on the preview video"
+                if tracker_ok
+                else "Install opencv-contrib-python-headless (uv sync --extra track)"
+            )
+            self._track_clear_btn.setEnabled(bool(k_count > 0 and not worker_running))
+            self._track_scale_check.setEnabled(not worker_running)
+            self._track_mode_combo.setEnabled(not worker_running)
+            return
+
+        is_video = bool(
+            self._project is not None
+            and self._track is not None
+            and self._clip is not None
+            and self._track.kind is TrackKind.VIDEO
+        )
+        if not is_video or self._clip is None:
+            self._track_card.setVisible(False)
+            return
+
+        self._track_card.setVisible(True)
+        k_count = len(self._clip.keyframes)
+        is_base_v1 = self._is_bottommost_video_track()
+        if worker_running:
+            self._track_badge.setText("Tracking...")
+        elif is_base_v1:
+            self._track_badge.setText("V1 Base")
+        elif k_count > 0:
+            self._track_badge.setText(f"{k_count} Pins")
+        else:
+            self._track_badge.setText("Ready" if tracker_ok else "No OpenCV")
+
+        # Safeguard #3: Disable Track Object on V1 with clear tooltip pointing to V2-V4 or Callouts.
+        if is_base_v1:
+            self._track_pick_btn.setEnabled(False)
+            self._track_pick_btn.setToolTip(
+                "Select an overlay clip (V2–V4) or Callout Pin to track onto a background video layer"
+            )
+        else:
+            self._track_pick_btn.setEnabled(bool(tracker_ok and not worker_running))
+            self._track_pick_btn.setToolTip(
+                "Click or drag a box around a moving subject on the preview video"
+                if tracker_ok
+                else "Install opencv-contrib-python-headless (uv sync --extra track)"
+            )
+        self._track_clear_btn.setEnabled(bool(k_count > 0 and not worker_running))
+        self._track_scale_check.setEnabled(not worker_running)
+        self._track_mode_combo.setEnabled(not worker_running)
+
+    def _on_track_pick_btn_toggled(self, checked: bool) -> None:
+        self.trackPickToggled.emit(bool(checked))
+
+    def _on_clear_track_pins_clicked(self) -> None:
+        if self._callout is not None:
+            self.clearTrackPinsRequested.emit("callout", self._callout.id)
+        elif self._clip is not None:
+            self.clearTrackPinsRequested.emit("clip", self._clip.id)
+
+    def start_object_tracking(
+        self,
+        *,
+        target_kind: str,
+        target_id: str,
+        ref_clip: Clip,
+        selection: TrackSelection,
+        canvas_size: tuple[int, int],
+        media_info: MediaInfo | None = None,
+    ) -> bool:
+        """Start off-thread OpenCV tracking on ref_clip for target_kind/target_id."""
+        if self._track_worker is not None and self._track_worker.isRunning():
+            return False
+
+        self._track_cancel_event.clear()
+        self._track_progress_bar.setValue(0)
+        self._track_progress_label.setText("Initializing motion tracker...")
+        self._track_progress_box.setVisible(True)
+        self._track_cancel_btn.setEnabled(True)
+
+        worker = TrackWorker(
+            target_kind=target_kind,
+            target_id=target_id,
+            ref_clip=ref_clip,
+            selection=selection,
+            canvas_size=canvas_size,
+            media_info=media_info,
+            bidirectional=self.is_track_bidirectional,
+            track_scale=self.is_track_scale_enabled,
+            cancel_event=self._track_cancel_event,
+            engine_factory=self._tracker_engine_factory,
+            parent=self,
+        )
+        worker.progressChanged.connect(self._on_track_progress)
+        worker.trackReady.connect(self._on_track_ready)
+        worker.trackCancelled.connect(self._on_track_cancelled)
+        worker.trackFailed.connect(self._on_track_failed)
+        self._track_worker = worker
+        self._sync_track_controls()
+        worker.start()
+        return True
+
+    def _on_cancel_track_clicked(self) -> None:
+        if self._track_worker is not None and self._track_worker.isRunning():
+            self._track_cancel_event.set()
+            self._track_cancel_btn.setEnabled(False)
+            self._track_progress_label.setText("Cancelling motion tracking...")
+
+    def _on_track_progress(
+        self,
+        _target_kind: str,
+        _target_id: str,
+        progress: object,
+    ) -> None:
+        if not isinstance(progress, TrackProgress):
+            return
+        pct = min(100, max(0, int(round(progress.fraction * 100.0))))
+        self._track_progress_bar.setValue(pct)
+        dir_lbl = "Reverse" if progress.direction == "backward" else "Forward"
+        self._track_progress_label.setText(
+            f"{dir_lbl}: {progress.completed_steps}/{progress.total_steps} ({progress.fps:.1f} fps)"
+        )
+
+    def _retire_worker(self, worker: QThread | None) -> None:
+        """Retain a finishing QThread reference until its C++ finished signal arrives."""
+        if worker is None:
+            return
+        if worker.isFinished():
+            return
+        self._retired_workers.append(worker)
+        worker.finished.connect(
+            lambda w=worker: (
+                self._retired_workers.remove(w)
+                if w in self._retired_workers
+                else None
+            )
+        )
+
+    def _finish_track_worker_ui(self) -> None:
+        self._retire_worker(self._track_worker)
+        self._track_worker = None
+        self._track_progress_box.setVisible(False)
+        self._track_cancel_btn.setEnabled(True)
+        self._sync_track_controls()
+
+    def _on_track_ready(
+        self,
+        target_kind: str,
+        target_id: str,
+        samples: list[Any],
+        anchor_time: float,
+        track_scale: bool,
+    ) -> None:
+        self._finish_track_worker_ui()
+        self.trackCompleted.emit(target_kind, target_id, samples, anchor_time, track_scale)
+
+    def _on_track_cancelled(self, _target_kind: str, _target_id: str) -> None:
+        self._finish_track_worker_ui()
+        self.statusMessage.emit("Object tracking cancelled")
+
+    def _on_track_failed(self, _target_kind: str, _target_id: str, detail: str) -> None:
+        self._finish_track_worker_ui()
+        self.statusMessage.emit(f"Object tracking failed: {detail}")
+
     def shutdown(self) -> None:
-        """Cancel and join any running AI cutout worker thread cleanly."""
+        """Cancel and join any running AI cutout or object-tracking worker threads cleanly."""
         if self._cutout_worker is not None and self._cutout_worker.isRunning():
             self._cutout_cancel_event.set()
             self._cutout_worker.wait(5000)
         self._cutout_worker = None
         self._active_worker_clip_id = None
+
+        if self._track_worker is not None and self._track_worker.isRunning():
+            self._track_cancel_event.set()
+            self._track_worker.wait(5000)
+        self._track_worker = None
+
+        for worker in list(self._retired_workers):
+            if worker.isRunning():
+                worker.wait(5000)
+        self._retired_workers.clear()
 
     def _has_valid_matte(self, clip: Clip | None) -> bool:
         if clip is None:
@@ -912,7 +1342,17 @@ class ClipInspectorWidget(QFrame):
             self._matte_threshold_spin,
             *self._outline_color_btns,
         ):
-            w.setEnabled(bool(is_video))
+            w.setEnabled(bool(is_video and has_matte))
+
+        show_error = bool(
+            self._ai_error_text
+            and (clip is None or self._ai_error_clip_id == clip.id)
+        )
+        self._ai_error_label.setText(self._ai_error_text if show_error else "")
+        self._ai_error_label.setVisible(show_error)
+
+        show_hint = bool(is_video and clip is not None and not has_matte and not worker_running)
+        self._ai_hint_label.setVisible(show_hint)
 
         if clip is None:
             self._ai_provider_badge.setText(probe_ai_provider_label())
@@ -987,6 +1427,8 @@ class ClipInspectorWidget(QFrame):
             and target_cache.stat().st_size > 0
             and (not clip.cutout.enabled or clip.cutout.matte_path != str(target_cache))
         ):
+            self._ai_error_clip_id = None
+            self._ai_error_text = ""
             before = self._snapshot()
             if before is not None:
                 clip.cutout.matte_path = str(target_cache)
@@ -996,6 +1438,10 @@ class ClipInspectorWidget(QFrame):
                 self.statusMessage.emit(f"Applied cached AI cutout: {src_path.name}")
             return
 
+        self._ai_error_clip_id = None
+        self._ai_error_text = ""
+        self._ai_error_label.setVisible(False)
+        self._ai_hint_label.setVisible(False)
         self._cutout_cancel_event.clear()
         self._active_worker_clip_id = clip.id
         self._ai_progress_bar.setValue(0)
@@ -1044,6 +1490,7 @@ class ClipInspectorWidget(QFrame):
         self._ai_progress_label.setText(msg)
 
     def _finish_cutout_worker_ui(self) -> None:
+        self._retire_worker(self._cutout_worker)
         self._cutout_worker = None
         self._active_worker_clip_id = None
         self._ai_progress_box.setVisible(False)
@@ -1058,6 +1505,9 @@ class ClipInspectorWidget(QFrame):
         matte_path: str,
         provider_label: str,
     ) -> None:
+        if self._ai_error_clip_id == clip_id:
+            self._ai_error_clip_id = None
+            self._ai_error_text = ""
         self._finish_cutout_worker_ui()
         self.cutoutGenerated.emit(clip_id, source_path, matte_path, provider_label)
 
@@ -1065,7 +1515,9 @@ class ClipInspectorWidget(QFrame):
         self._finish_cutout_worker_ui()
         self.statusMessage.emit("AI cutout cancelled")
 
-    def _on_cutout_failed(self, _clip_id: str, detail: str) -> None:
+    def _on_cutout_failed(self, clip_id: str, detail: str) -> None:
+        self._ai_error_clip_id = clip_id
+        self._ai_error_text = f"Cutout failed: {detail} (details in ai_cutout.log)"
         self._finish_cutout_worker_ui()
         self.statusMessage.emit(f"AI cutout failed: {detail}")
 
@@ -1085,18 +1537,34 @@ class ClipInspectorWidget(QFrame):
         before = self._snapshot()
         if before is None or self._clip is None:
             return
-        if checked == self._clip.cutout.remove_background:
+        auto_enable = bool(
+            checked and self._has_valid_matte(self._clip) and not self._clip.cutout.enabled
+        )
+        if checked == self._clip.cutout.remove_background and not auto_enable:
             return
         self._clip.cutout.remove_background = bool(checked)
+        if auto_enable:
+            self._clip.cutout.enabled = True
+            blocker = QSignalBlocker(self._ai_enabled_check)
+            self._ai_enabled_check.setChecked(True)
+            _ = blocker
         self._emit_edit(before, "cutout_remove_bg", "Toggle remove background")
 
     def _on_outline_enabled_toggled(self, checked: bool) -> None:
         before = self._snapshot()
         if before is None or self._clip is None:
             return
-        if checked == self._clip.cutout.outline_enabled:
+        auto_enable = bool(
+            checked and self._has_valid_matte(self._clip) and not self._clip.cutout.enabled
+        )
+        if checked == self._clip.cutout.outline_enabled and not auto_enable:
             return
         self._clip.cutout.outline_enabled = bool(checked)
+        if auto_enable:
+            self._clip.cutout.enabled = True
+            blocker = QSignalBlocker(self._ai_enabled_check)
+            self._ai_enabled_check.setChecked(True)
+            _ = blocker
         self._emit_edit(before, "outline_enabled", "Toggle neon body outline")
 
     def _apply_outline_color(self, color_hex: str) -> None:
@@ -1566,22 +2034,47 @@ class ClipInspectorWidget(QFrame):
         if blend_idx >= 0:
             self._callout_blend_combo.setCurrentIndex(blend_idx)
 
-        op_pct = callout.opacity * 100.0
+        local_op = evaluate_callout_local_opacity(callout, self._playhead_sec)
+        local_tf = evaluate_callout_local_transform(callout, self._playhead_sec)
+
+        op_pct = local_op * 100.0
         self._callout_opacity_slider.setValue(int(round(op_pct)))
         self._callout_opacity_spin.setValue(op_pct)
 
-        sc_pct = callout.scale * 100.0
+        sc_pct = local_tf.scale * 100.0
         self._callout_scale_slider.setValue(min(400, max(10, int(round(sc_pct)))))
         self._callout_scale_spin.setValue(sc_pct)
 
-        self._callout_offset_x_spin.setValue(callout.offset_x)
-        self._callout_offset_y_spin.setValue(callout.offset_y)
+        self._callout_offset_x_spin.setValue(local_tf.offset_x)
+        self._callout_offset_y_spin.setValue(local_tf.offset_y)
         _ = blockers
+        self._sync_callout_animated_enabled()
+        self._sync_track_controls()
+
+    def _sync_callout_animated_enabled(self) -> None:
+        if self._callout is None:
+            return
+        allow_edit = self._is_playhead_on_callout() or not self._callout.keyframes
+        for w in (
+            self._callout_opacity_slider,
+            self._callout_opacity_spin,
+            self._callout_scale_slider,
+            self._callout_scale_spin,
+            self._callout_offset_x_spin,
+            self._callout_offset_y_spin,
+        ):
+            w.setEnabled(allow_edit)
 
     def _emit_callout_edit(self, before_dict: dict[str, Any], merge_key: str, desc: str) -> None:
         if self._callout is None:
             return
-        full_key = f"{merge_key}:{self._callout.id}" if merge_key else ""
+        if merge_key:
+            if self._callout.keyframes:
+                full_key = f"{merge_key}:{self._callout.id}:{round(self._playhead_sec, 3)}"
+            else:
+                full_key = f"{merge_key}:{self._callout.id}"
+        else:
+            full_key = ""
         self.calloutEdited.emit(before_dict, full_key, desc)
 
     def _on_callout_text_changed(self, text: str) -> None:
@@ -1686,11 +2179,24 @@ class ClipInspectorWidget(QFrame):
     def _apply_callout_opacity_pct(self, pct: float) -> None:
         if self._project is None or self._callout is None:
             return
+        if self._callout.keyframes and not self._is_playhead_on_callout():
+            return
+        cur_op = evaluate_callout_local_opacity(self._callout, self._playhead_sec)
         new_op = min(1.0, max(0.0, pct / 100.0))
-        if abs(new_op - self._callout.opacity) < 1e-6:
+        if abs(new_op - cur_op) < 1e-6:
             return
         before = self._project.to_dict()
-        self._callout.opacity = new_op
+        if self._callout.keyframes:
+            cur_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
+            upsert_callout_keyframe(
+                self._callout,
+                self._playhead_sec,
+                cur_tf,
+                opacity=new_op,
+                tolerance_sec=self._keyframe_tolerance(),
+            )
+        else:
+            self._callout.opacity = new_op
         self._emit_callout_edit(before, "callout_opacity", "Change callout opacity")
 
     def _on_callout_opacity_slider(self, value: int) -> None:
@@ -1705,15 +2211,44 @@ class ClipInspectorWidget(QFrame):
         _ = blocker
         self._apply_callout_opacity_pct(value)
 
+    def _apply_callout_transform(
+        self,
+        new_tf: Transform,
+        merge_key: str,
+        desc: str,
+    ) -> None:
+        if self._project is None or self._callout is None:
+            return
+        if self._callout.keyframes and not self._is_playhead_on_callout():
+            return
+        before = self._project.to_dict()
+        if self._callout.keyframes:
+            upsert_callout_keyframe(
+                self._callout,
+                self._playhead_sec,
+                new_tf,
+                opacity=evaluate_callout_local_opacity(self._callout, self._playhead_sec),
+                tolerance_sec=self._keyframe_tolerance(),
+            )
+            self._sync_track_controls()
+        else:
+            self._callout.offset_x = new_tf.offset_x
+            self._callout.offset_y = new_tf.offset_y
+            self._callout.scale = new_tf.scale
+        self._emit_callout_edit(before, merge_key, desc)
+
     def _apply_callout_scale_pct(self, pct: float) -> None:
         if self._project is None or self._callout is None:
             return
+        cur_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
         new_scale = max(0.1, pct / 100.0)
-        if abs(new_scale - self._callout.scale) < 1e-6:
+        if abs(new_scale - cur_tf.scale) < 1e-6:
             return
-        before = self._project.to_dict()
-        self._callout.scale = new_scale
-        self._emit_callout_edit(before, "callout_scale", "Change callout scale")
+        self._apply_callout_transform(
+            Transform(scale=new_scale, offset_x=cur_tf.offset_x, offset_y=cur_tf.offset_y),
+            "callout_scale",
+            "Change callout scale",
+        )
 
     def _on_callout_scale_slider(self, value: int) -> None:
         blocker = QSignalBlocker(self._callout_scale_spin)
@@ -1730,20 +2265,26 @@ class ClipInspectorWidget(QFrame):
     def _on_callout_offset_x_changed(self, value: float) -> None:
         if self._project is None or self._callout is None:
             return
-        if abs(value - self._callout.offset_x) < 1e-6:
+        cur_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
+        if abs(value - cur_tf.offset_x) < 1e-6:
             return
-        before = self._project.to_dict()
-        self._callout.offset_x = float(value)
-        self._emit_callout_edit(before, "callout_offset_x", "Change callout X offset")
+        self._apply_callout_transform(
+            Transform(scale=cur_tf.scale, offset_x=float(value), offset_y=cur_tf.offset_y),
+            "callout_offset_x",
+            "Change callout X offset",
+        )
 
     def _on_callout_offset_y_changed(self, value: float) -> None:
         if self._project is None or self._callout is None:
             return
-        if abs(value - self._callout.offset_y) < 1e-6:
+        cur_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
+        if abs(value - cur_tf.offset_y) < 1e-6:
             return
-        before = self._project.to_dict()
-        self._callout.offset_y = float(value)
-        self._emit_callout_edit(before, "callout_offset_y", "Change callout Y offset")
+        self._apply_callout_transform(
+            Transform(scale=cur_tf.scale, offset_x=cur_tf.offset_x, offset_y=float(value)),
+            "callout_offset_y",
+            "Change callout Y offset",
+        )
 
     def _on_delete_callout_clicked(self) -> None:
         if self._callout is not None:

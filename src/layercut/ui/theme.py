@@ -230,6 +230,36 @@ QPushButton#aiActionButton:disabled {
     border-color: #242934;
 }
 
+QFrame#trackCard {
+    background-color: #111827;
+    border: 1px solid #334155;
+    border-radius: 6px;
+}
+
+QPushButton#trackActionButton {
+    background-color: #1d4ed8;
+    border: 1px solid #3b82f6;
+    color: #eff6ff;
+    font-weight: 600;
+}
+
+QPushButton#trackActionButton:hover {
+    background-color: #2563eb;
+    border-color: #60a5fa;
+}
+
+QPushButton#trackActionButton:checked {
+    background-color: #0e7490;
+    border-color: #22d3ee;
+    color: #ecfeff;
+}
+
+QPushButton#trackActionButton:disabled {
+    background-color: #1a1d24;
+    color: #6b7280;
+    border-color: #242934;
+}
+
 QScrollArea#inspectorScroll, QWidget#inspectorScrollContent {
     background: transparent;
     border: none;
