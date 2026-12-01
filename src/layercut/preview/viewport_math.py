@@ -33,6 +33,123 @@ class CornerHandle(StrEnum):
     BOTTOM_RIGHT = "bottom_right"
 
 
+ROTATION_HANDLE_STEM_PX = 28.0
+
+
+def rotate_point_2d(
+    px: float,
+    py: float,
+    cx: float,
+    cy: float,
+    angle_deg: float,
+) -> tuple[float, float]:
+    """Rotate (px, py) clockwise around (cx, cy) by angle_deg in screen/canvas coordinates."""
+    ang = float(angle_deg)
+    if abs(ang) <= 1e-9:
+        return float(px), float(py)
+    theta = math.radians(ang)
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    dx = float(px) - float(cx)
+    dy = float(py) - float(cy)
+    return (
+        float(cx) + dx * cos_t - dy * sin_t,
+        float(cy) + dx * sin_t + dy * cos_t,
+    )
+
+
+def rect_contains_rotated(
+    rect: ViewportRect,
+    px: float,
+    py: float,
+    rotation_deg: float = 0.0,
+) -> bool:
+    """Return True when point (px, py) lies inside rect rotated around its center by rotation_deg."""
+    ang = float(rotation_deg)
+    if abs(ang) <= 1e-6:
+        return rect.contains(px, py)
+    lx, ly = rotate_point_2d(px, py, rect.center_x, rect.center_y, -ang)
+    return rect.contains(lx, ly)
+
+
+def compute_rotated_corners(
+    rect: ViewportRect,
+    rotation_deg: float = 0.0,
+) -> dict[CornerHandle, tuple[float, float]]:
+    """Return the 4 corner handle positions of rect rotated around its center."""
+    corners = rect.corners()
+    ang = float(rotation_deg)
+    if abs(ang) <= 1e-9:
+        return corners
+    cx, cy = rect.center_x, rect.center_y
+    return {
+        handle: rotate_point_2d(hx, hy, cx, cy, ang)
+        for handle, (hx, hy) in corners.items()
+    }
+
+
+def compute_rotated_quad(
+    rect: ViewportRect,
+    rotation_deg: float = 0.0,
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]:
+    """Return (top_left, top_right, bottom_right, bottom_left) corners in polygon order."""
+    corners = compute_rotated_corners(rect, rotation_deg)
+    return (
+        corners[CornerHandle.TOP_LEFT],
+        corners[CornerHandle.TOP_RIGHT],
+        corners[CornerHandle.BOTTOM_RIGHT],
+        corners[CornerHandle.BOTTOM_LEFT],
+    )
+
+
+def compute_rotation_handle_points(
+    rect: ViewportRect,
+    rotation_deg: float = 0.0,
+    *,
+    stem_px: float = ROTATION_HANDLE_STEM_PX,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return (top_center_edge, rotation_handle) rotated around rect's center."""
+    cx, cy = rect.center_x, rect.center_y
+    top_center = rotate_point_2d(rect.center_x, rect.y, cx, cy, rotation_deg)
+    handle_pt = rotate_point_2d(rect.center_x, rect.y - float(stem_px), cx, cy, rotation_deg)
+    return top_center, handle_pt
+
+
+def hit_test_rotation_handle(
+    wx: float,
+    wy: float,
+    widget_rect: ViewportRect,
+    rotation_deg: float = 0.0,
+    *,
+    stem_px: float = ROTATION_HANDLE_STEM_PX,
+    hit_radius_px: float = 10.0,
+) -> bool:
+    """Return True if widget point (wx, wy) hits the circular rotation handle above rect."""
+    _, (hx, hy) = compute_rotation_handle_points(widget_rect, rotation_deg, stem_px=stem_px)
+    return math.hypot(float(wx) - hx, float(wy) - hy) <= max(1.0, float(hit_radius_px))
+
+
+def unwrap_rotation_delta_deg(prev_angle_deg: float, current_angle_deg: float) -> float:
+    """Return shortest signed angular step in (-180, 180] for smooth multi-turn rotation."""
+    delta = (float(current_angle_deg) - float(prev_angle_deg)) % 360.0
+    if delta > 180.0:
+        delta -= 360.0
+    return delta
+
+
+def snap_rotation_deg(
+    angle_deg: float,
+    *,
+    step_deg: float = 15.0,
+    snap: bool = False,
+) -> float:
+    """Optionally snap angle_deg to step_deg increments, clamped to [-3600, 3600]."""
+    val = float(angle_deg)
+    if snap and step_deg > 0.0:
+        val = round(val / float(step_deg)) * float(step_deg)
+    return max(-3600.0, min(3600.0, val))
+
+
 @dataclass(frozen=True)
 class ViewportRect:
     """Axis-aligned rectangle in widget or canvas pixel coordinates."""
@@ -238,7 +355,7 @@ def hit_test_layers(
             )
             tf = evaluate_clip_transform(clip, t)
             rect = compute_clip_canvas_rect(src_w, src_h, canvas_w, canvas_h, tf)
-            if rect.contains(cx, cy):
+            if rect_contains_rotated(rect, cx, cy, tf.rotation_deg):
                 return track, clip, rect
     return None
 
@@ -248,13 +365,14 @@ def hit_test_corner_handle(
     wy: float,
     clip_widget_rect: ViewportRect,
     *,
+    rotation_deg: float = 0.0,
     hit_radius_px: float = 8.0,
 ) -> CornerHandle | None:
     """Return the CornerHandle within hit_radius_px of (wx, wy), or None."""
     radius = max(1.0, float(hit_radius_px))
     best_corner: CornerHandle | None = None
     best_dist = float("inf")
-    for corner, (hx, hy) in clip_widget_rect.corners().items():
+    for corner, (hx, hy) in compute_rotated_corners(clip_widget_rect, rotation_deg).items():
         if abs(float(wx) - hx) <= radius and abs(float(wy) - hy) <= radius:
             dist = math.hypot(float(wx) - hx, float(wy) - hy)
             if dist < best_dist:
@@ -378,7 +496,7 @@ def hit_test_callouts(
             else (160, 48)
         )
         rect = compute_callout_canvas_rect(img_w, img_h, canvas_w, canvas_h, state.transform)
-        if rect.contains(cx, cy):
+        if rect_contains_rotated(rect, cx, cy, state.rotation_deg):
             return callout, state, rect
     return None
 
@@ -389,10 +507,18 @@ def canvas_delta_to_callout_local_offset(
     dx_canvas: float,
     dy_canvas: float,
     attached_clip_scale: float,
+    attached_clip_rotation_deg: float = 0.0,
 ) -> tuple[float, float]:
-    """Convert a canvas-space drag delta into callout local offset relative to attached clip scale."""
+    """Convert a canvas-space drag delta into callout local offset relative to attached clip."""
     safe_s = max(1e-4, float(attached_clip_scale))
+    lx_delta, ly_delta = rotate_point_2d(
+        float(dx_canvas),
+        float(dy_canvas),
+        0.0,
+        0.0,
+        -float(attached_clip_rotation_deg),
+    )
     return (
-        float(start_offset_x) + float(dx_canvas) / safe_s,
-        float(start_offset_y) + float(dy_canvas) / safe_s,
+        float(start_offset_x) + lx_delta / safe_s,
+        float(start_offset_y) + ly_delta / safe_s,
     )

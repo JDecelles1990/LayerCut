@@ -563,3 +563,85 @@ def test_speed_reverse_trim_split_and_copy_paste_duplicate_ops() -> None:
     target_idx, dup_track_clips = dup_tr_res
     assert target_idx == 3
     assert len(dup_track_clips) == 3
+
+
+def test_rotation_and_text_color_continuity_across_edits() -> None:
+    from layercut.core.editing import (
+        set_clip_speed,
+        split_clip_at_playhead,
+        trim_callout_left,
+        trim_callout_right,
+        trim_clip_left,
+        trim_clip_right,
+        update_callout,
+        upsert_callout_keyframe,
+        upsert_clip_keyframe,
+    )
+    from layercut.core.models import (
+        CanvasCallout,
+        Clip,
+        Project,
+        Track,
+        TrackKind,
+        Transform,
+        TransformKeyframe,
+        evaluate_callout_local_transform,
+        evaluate_callout_text_color,
+    )
+
+    clip = Clip(
+        id="c_rot",
+        source_path="clip.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        transform=Transform(scale=1.0, offset_x=0.0, offset_y=0.0, rotation_deg=0.0),
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, rotation_deg=0.0),
+            TransformKeyframe(time_offset=4.0, rotation_deg=120.0),
+        ],
+    )
+    callout = CanvasCallout(
+        id="co_rot",
+        text="Anim",
+        timeline_start=0.0,
+        duration=4.0,
+        text_color="#ff0000",
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, rotation_deg=-40.0, text_color="#ff0000"),
+            TransformKeyframe(time_offset=4.0, rotation_deg=40.0, text_color="#0000ff"),
+        ],
+    )
+    project = Project(
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[clip])],
+        callouts=[callout],
+    )
+
+    # Split clip at t=2.0 -> midpoint rotation 60 deg preserved on boundary keyframes
+    split_res = split_clip_at_playhead(project, "c_rot", 2.0)
+    assert split_res is not None
+    left_c, right_c = split_res
+    assert evaluate_clip_transform(left_c, 2.0).rotation_deg == pytest.approx(60.0)
+    assert evaluate_clip_transform(right_c, 2.0).rotation_deg == pytest.approx(60.0)
+
+    # Trim left & right preserve boundary rotation
+    assert trim_clip_left(project, left_c.id, 1.0, max_source_duration=8.0) is True
+    assert evaluate_clip_transform(left_c, 1.0).rotation_deg == pytest.approx(30.0)
+    assert trim_clip_right(project, right_c.id, 3.0, max_source_duration=8.0) is True
+    assert evaluate_clip_transform(right_c, 3.0).rotation_deg == pytest.approx(90.0)
+    assert set_clip_speed(project, right_c.id, 2.0) is True
+    upsert_clip_keyframe(right_c, right_c.timeline_start, Transform(rotation_deg=45.0))
+    assert right_c.keyframes[0].rotation_deg == pytest.approx(45.0)
+
+    # Callout left/right trim interpolates rotation_deg and text_color cleanly
+    assert trim_callout_left(project, "co_rot", 1.0) is True
+    assert evaluate_callout_local_transform(callout, 1.0).rotation_deg == pytest.approx(-20.0)
+    assert evaluate_callout_text_color(callout, 1.0) == "#bf0040"
+    assert trim_callout_right(project, "co_rot", 3.0) is True
+    assert evaluate_callout_local_transform(callout, 3.0).rotation_deg == pytest.approx(20.0)
+    assert evaluate_callout_text_color(callout, 3.0) == "#4000bf"
+
+    upsert_callout_keyframe(callout, 2.0, Transform(rotation_deg=90.0), text_color="#00ff00")
+    assert evaluate_callout_text_color(callout, 2.0) == "#00ff00"
+    assert update_callout(project, "co_rot", rotation_deg=15.0) is True
+    clear_callout_keyframes(callout, 2.0)
+    assert callout.text_color == "#00ff00" and callout.rotation_deg == pytest.approx(90.0)

@@ -9,10 +9,17 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QImage, QKeyEvent, QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QSplitter
 
-from layercut.core.editing import compute_fill_frame_scale
-from layercut.core.models import BlendMode, CalloutStyle, ResolutionPreset, TrackKind
+from layercut.core.editing import TextPreset, compute_fill_frame_scale
+from layercut.core.models import (
+    BlendMode,
+    CalloutStyle,
+    ResolutionPreset,
+    TextAlign,
+    TrackKind,
+)
 from layercut.main import configure_default_surface_format
 from layercut.preview.viewport_math import canvas_to_widget
 from layercut.ui.demo_project import build_demo_project
@@ -398,7 +405,7 @@ def test_live_animation_pins_position_size_and_opacity_workflow(tmp_path: Path) 
         app.processEvents()
 
         assert win.timeline._marker_btn.text() == "Ruler Marker (M)"
-        assert "position, size & opacity" in win.inspector._pins_title_label.text().lower()
+        assert "position, size, rotation & opacity" in win.inspector._pins_title_label.text().lower()
         assert "no pins" in win.inspector._pin_status_label.text().lower()
 
         tc = win.timeline._canvas
@@ -766,7 +773,7 @@ def test_1280x720_height_budget_callout_pin_drop_gl_preview_and_undo(tmp_path: P
         assert win.preview_panel.is_callout_drop_armed is False
 
         # Edit callout label and style in Inspector -> updates GLPreviewWidget framebuffer
-        win.inspector._callout_text_edit.setText("Montréal • 9:16")
+        win.inspector._callout_text_edit.setPlainText("Montréal • 9:16")
         pill_idx = win.inspector._callout_style_combo.findData(CalloutStyle.STORY_PILL.value)
         assert pill_idx >= 0
         win.inspector._callout_style_combo.setCurrentIndex(pill_idx)
@@ -1784,10 +1791,10 @@ def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget
         app.processEvents()
         le = win.inspector._callout_text_edit
         le.setFocus()
-        le.setText("FocusText")
+        le.setPlainText("FocusText")
         app.processEvents()
         prev_clipboard_kind = win.timeline._clipboard_kind
-        # Invoke &Edit Copy/Paste handlers while QLineEdit has focus -> copies/pastes text, NOT timeline callout!
+        # Invoke &Edit Copy/Paste handlers while QPlainTextEdit has focus -> copies/pastes text, NOT timeline callout!
         assert win._focused_editable_widget() is le
         copy_log: list[str] = []
         paste_log: list[int] = []
@@ -1795,7 +1802,7 @@ def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget
         orig_paste = le.paste
 
         def _wrapped_copy() -> None:
-            copy_log.append(le.selectedText())
+            copy_log.append(le.textCursor().selectedText())
             orig_copy()
 
         def _wrapped_paste() -> None:
@@ -1812,19 +1819,19 @@ def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget
             assert copy_log == ["FocusText"]
             assert win.timeline._clipboard_kind == prev_clipboard_kind
 
-            le.setText("")
+            le.setPlainText("")
             win._on_edit_paste_triggered()
             app.processEvents()
             assert paste_log == [1]
             assert win.timeline._clipboard_kind == prev_clipboard_kind
             if app.clipboard().text() == "FocusText":
-                assert le.text() == "FocusText"
+                assert le.toPlainText() == "FocusText"
         finally:
             le.copy = orig_copy  # type: ignore[method-assign]
             le.paste = orig_paste  # type: ignore[method-assign]
 
-        # Focused QLineEdit + Ctrl+C / Ctrl+V KeyPress event must NOT be consumed by MainWindow.eventFilter
-        le.setText("FocusText")
+        # Focused QPlainTextEdit + Ctrl+C / Ctrl+V KeyPress event must NOT be consumed by MainWindow.eventFilter
+        le.setPlainText("FocusText")
         le.selectAll()
         ev_copy = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
         ev_paste = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
@@ -1876,3 +1883,245 @@ def test_m7_hand_cutout_modes_hand_tracking_ui_no_audio_resync_and_height_budget
         for p in (locals().get("bph_cache"), locals().get("ho_cache")):
             if p is not None:
                 p.unlink(missing_ok=True)
+
+
+def test_add_text_multiline_typography_shortcuts_gl_audio_and_undo(
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    app = _get_app()
+    src_mp4 = make_color_clip("text_ui_base.mp4", "#1e293b", duration=2.5, width=1280, height=720)
+    proj, media_list, demo_dir = build_demo_project(tmp_path / "demo_text")
+    del media_list, demo_dir
+
+    # Use synthetic clip on V1 so playback has duration and GL frames
+    proj.tracks[0].clips = proj.tracks[0].clips[:1]
+    proj.callouts.clear()
+    _ = src_mp4
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        win.resize(1280, 720)
+        win._project = proj
+        win._sync_all_views(select_clip_id=None)
+        win.show()
+        app.processEvents()
+
+        # Rule #8: height budget at 1280x720 even with full typography Inspector
+        assert win.minimumSizeHint().height() <= 700
+        add_btn = win.preview_panel._add_text_btn
+        assert add_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+        win.timeline.set_playhead(0.4, emit_signal=True)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        before_rgb = _grab_preview_rgb(win, app)
+
+        # 1. Click "T Add Text (T)" -> drops centered TEXT_OUTLINE and selects all text in QPlainTextEdit
+        add_btn.click()
+        app.processEvents()
+        assert len(win.project.callouts) == 1
+        callout = win.project.callouts[0]
+        assert callout.style is CalloutStyle.TEXT_OUTLINE
+        assert callout.text == "Your Text"
+        assert callout.font_size == 56
+        assert callout.stroke_width == 6
+        assert callout.timeline_start == pytest.approx(0.4)
+        assert win.timeline.selected_callout_id == callout.id
+
+        editor = win.inspector._callout_text_edit
+        assert editor.hasFocus() is True
+        assert editor.textCursor().selectedText() == "Your Text"
+        assert win.minimumSizeHint().height() <= 700
+
+        # 2. Safeguard: Space, Enter, Backspace, Delete, T, P, K, S, M, Ctrl+C/V/D never hijacked inside QPlainTextEdit
+        for k in (
+            Qt.Key.Key_Space,
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Backspace,
+            Qt.Key.Key_Delete,
+            Qt.Key.Key_T,
+            Qt.Key.Key_P,
+            Qt.Key.Key_K,
+            Qt.Key.Key_S,
+            Qt.Key.Key_M,
+        ):
+            ev = QKeyEvent(QEvent.Type.KeyPress, k, Qt.KeyboardModifier.NoModifier)
+            assert win.eventFilter(editor, ev) is False
+        for ck in (Qt.Key.Key_C, Qt.Key.Key_V, Qt.Key.Key_D):
+            ev = QKeyEvent(QEvent.Type.KeyPress, ck, Qt.KeyboardModifier.ControlModifier)
+            assert win.eventFilter(editor, ev) is False
+
+        # Type real multi-line text using Space, Return, and Backspace
+        QTest.keyClicks(editor, "Hello World")
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        QTest.keyClicks(editor, "Line 2x")
+        QTest.keyClick(editor, Qt.Key.Key_Backspace)
+        app.processEvents()
+
+        assert callout.text == "Hello World\nLine 2"
+        assert win.preview_panel.is_playing is False
+        assert win.preview_panel.is_callout_drop_armed is False
+        assert len(win.project.callouts) == 1
+
+        # 3. Switch font family, italic, alignment, and style preset -> updates GL framebuffer with glGetError() == 0
+        font_combo = win.inspector._callout_font_combo
+        imp_idx = font_combo.findData("Impact")
+        if imp_idx < 0:
+            imp_idx = font_combo.findData("Georgia")
+        if imp_idx >= 0:
+            font_combo.setCurrentIndex(imp_idx)
+        win.inspector._callout_italic_btn.click()
+        win.inspector._callout_align_btns[TextAlign.LEFT].click()
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        outlined_rgb = _grab_preview_rgb(win, app)
+
+        cw, ch = win.project.resolution.dimensions
+        fh, fw = outlined_rgb.shape[:2]
+        cx0, cy0 = canvas_to_widget(cw * 0.5 - 160.0, ch * 0.5 - 80.0, fw, fh, cw, ch)
+        cx1, cy1 = canvas_to_widget(cw * 0.5 + 160.0, ch * 0.5 + 80.0, fw, fh, cw, ch)
+        delta = float(
+            np.abs(
+                outlined_rgb[int(cy0) : int(cy1), int(cx0) : int(cx1)]
+                - before_rgb[int(cy0) : int(cy1), int(cx0) : int(cx1)]
+            ).mean()
+        )
+        assert delta > 10.0
+
+        # Apply Neon Title preset -> updates GL preview cleanly
+        win.inspector._callout_preset_btns[TextPreset.NEON_TITLE].click()
+        app.processEvents()
+        assert callout.style is CalloutStyle.TEXT_NEON
+        assert win.inspector._callout_bg_opacity_slider.isEnabled() is False
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+        neon_rgb = _grab_preview_rgb(win, app)
+        neon_delta = float(
+            np.abs(
+                neon_rgb[int(cy0) : int(cy1), int(cx0) : int(cx1)]
+                - outlined_rgb[int(cy0) : int(cy1), int(cx0) : int(cx1)]
+            ).mean()
+        )
+        assert neon_delta > 4.0
+
+        # Switch to TEXT_BOX -> Box Opacity enables cleanly
+        box_idx = win.inspector._callout_style_combo.findData(CalloutStyle.TEXT_BOX.value)
+        assert box_idx >= 0
+        win.inspector._callout_style_combo.setCurrentIndex(box_idx)
+        app.processEvents()
+        assert win.inspector._callout_bg_opacity_slider.isEnabled() is True
+
+        from PySide6.QtOpenGLWidgets import QOpenGLWidget
+
+        glw = win.preview_panel.findChild(QOpenGLWidget)
+        if glw is not None and glw.context() is not None:
+            glw.makeCurrent()
+            assert glw.context().functions().glGetError() == 0
+            glw.doneCurrent()
+
+        # 4. Rule #3 & #6: missing font keeps raw family string in itemData without " (missing)"
+        callout.font_family = "MissingTestFontXYZ"
+        win.inspector.set_callout(win.project, callout, playhead_sec=0.4)
+        assert win.inspector._callout_font_combo.currentText() == "MissingTestFontXYZ (missing)"
+        assert win.inspector._callout_font_combo.currentData() == "MissingTestFontXYZ"
+        assert callout.to_dict()["font_family"] == "MissingTestFontXYZ"
+
+        # 5. Live typography tweaks during playback trigger ZERO audio resyncs
+        win.preview_panel.play()
+        app.processEvents()
+        resyncs_before = win.preview_panel._audio_player.resync_count
+        win.inspector._callout_preset_btns[TextPreset.VIRAL_BOLD].click()
+        win.inspector._callout_stroke_spin.setValue(10)
+        win.inspector._callout_letter_spacing_spin.setValue(4.0)
+        app.processEvents()
+        assert win.preview_panel._audio_player.resync_count == resyncs_before
+        win.preview_panel.pause()
+        app.processEvents()
+
+        # 6. Undo removes text overlay cleanly; unfocused 'T' shortcut adds a new text overlay
+        editor.clearFocus()
+        app.processEvents()
+        while win.undo_stack.canUndo():
+            win.undo_stack.undo()
+        app.processEvents()
+        assert len(win.project.callouts) == 0
+
+        ev_t = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win, ev_t) is True
+        app.processEvents()
+        assert len(win.project.callouts) == 1
+        assert win.project.callouts[0].style is CalloutStyle.TEXT_OUTLINE
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_rotation_and_callout_color_pin_controls_ui_smoke(tmp_path: Path) -> None:
+    app = _get_app()
+    project, media_list, _demo_dir = build_demo_project(tmp_path / "demo_rot_pins")
+
+    win = MainWindow()
+    try:
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, media_list)
+        app.processEvents()
+
+        # Rule #8: 1280x720 window height budget preserved
+        assert win.minimumSizeHint().height() <= 700
+        assert "position, size, rotation & opacity" in win.inspector._pins_title_label.text().lower()
+
+        # Clip Inspector rotation controls
+        v1_clip = win.project.tracks[0].clips[0]
+        win.timeline.select_clip(v1_clip.id)
+        win.timeline.set_playhead(0.2, emit_signal=True)
+        app.processEvents()
+        win.inspector._rot_p90_btn.click()
+        app.processEvents()
+        assert v1_clip.transform.rotation_deg == pytest.approx(90.0)
+        win.inspector._rotation_spin.setValue(35.0)
+        app.processEvents()
+        assert v1_clip.transform.rotation_deg == pytest.approx(35.0)
+
+        # Add a text/callout at playhead via 'T' shortcut and test Add Pin (K) + Callout Pins card
+        ev_t = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win, ev_t) is True
+        app.processEvents()
+        callout = win.project.callouts[-1]
+        assert win.inspector._callout_pins_card.isVisible() is True
+        assert win.timeline._add_pin_btn.isEnabled() is True
+
+        # Pressing K pins selected active callout at t=0.2s
+        win.preview_panel.setFocus()
+        ev_k = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_K, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win, ev_k) is True
+        app.processEvents()
+        assert len(callout.keyframes) == 1
+        assert callout.keyframes[0].text_color == "#ffffff"
+
+        # Scrub to t=1.2s and pick a second Text Color -> auto-creates Pin 2!
+        win.timeline.set_playhead(1.2, emit_signal=True)
+        app.processEvents()
+        win.inspector._callout_text_color_btns[1].click()
+        app.processEvents()
+        assert len(callout.keyframes) == 2
+        assert callout.keyframes[1].text_color != "#ffffff"
+        assert "on pin 2/2" in win.inspector._callout_pin_count_label.text().lower()
+
+        # Rotate callout via quick +90 deg button -> updates Pin 2 rotation_deg
+        win.inspector._callout_rot_p90_btn.click()
+        app.processEvents()
+        assert callout.keyframes[1].rotation_deg == pytest.approx(90.0)
+
+        # Scrub to midpoint t=0.7s -> swatch updates to interpolated RGB color & Interpolating badge
+        win.timeline.set_playhead(0.7, emit_signal=True)
+        app.processEvents()
+        assert "interpolating" in win.inspector._callout_pin_count_label.text().lower()
+        mid_color = win.inspector._callout_text_color_swatch.styleSheet()
+        assert "background-color:" in mid_color
+    finally:
+        win.close()
+        app.processEvents()

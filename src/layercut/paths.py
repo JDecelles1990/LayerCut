@@ -78,6 +78,14 @@ def logs_dir(*, ensure_exists: bool = False) -> Path:
     return path
 
 
+def fonts_dir(*, ensure_exists: bool = False) -> Path:
+    """Return the writable custom fonts directory (%LOCALAPPDATA%\\LayerCut\\fonts on Windows)."""
+    path = user_data_dir(ensure_exists=ensure_exists) / "fonts"
+    if ensure_exists:
+        path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def subprocess_creationflags() -> int:
     """Return Windows CREATE_NO_WINDOW flag so background subprocesses never flash consoles."""
     if sys.platform == "win32":

@@ -21,6 +21,7 @@ from layercut.core.models import (
     CutoutEffect,
     Project,
     ResolutionPreset,
+    TextAlign,
     Track,
     TrackKind,
     Transform,
@@ -800,5 +801,198 @@ def test_export_720p_color_grade_rgb_split_zoom_blur_and_glitch_parity(
             )
             mae = float(np.abs(exp_rgb - cpu_rgb).mean())
             assert mae < 10.0, f"Export vs CPU parity mismatch at t={ts}: MAE={mae:.2f}"
+    finally:
+        decoder.close()
+
+
+def test_export_720p_styled_multiline_text_outline_matches_preview(
+    make_color_clip,
+    tmp_path: Path,
+) -> None:
+    from PySide6.QtGui import QFontDatabase
+
+    base_clip = make_color_clip("text_base.mp4", "#1E293B", duration=2.0, width=1280, height=720)
+    fams = set(QFontDatabase.families())
+    font_family = "Impact" if "Impact" in fams else ("Georgia" if "Georgia" in fams else "Segoe UI")
+
+    text_overlay = CanvasCallout(
+        id="title-overlay",
+        text="LAYERCUT\nEn Direct",
+        timeline_start=0.25,
+        duration=1.6,
+        offset_x=0.0,
+        offset_y=0.0,
+        scale=1.0,
+        opacity=1.0,
+        blend_mode=BlendMode.NORMAL,
+        style=CalloutStyle.TEXT_OUTLINE,
+        color="#22d3ee",
+        text_color="#facc15",
+        font_size=64,
+        font_family=font_family,
+        bold=True,
+        italic=False,
+        align=TextAlign.LEFT,
+        stroke_color="#000000",
+        stroke_width=6,
+        shadow_enabled=True,
+        letter_spacing=1.5,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=-180.0, offset_y=-110.0, scale=1.0, opacity=1.0),
+            TransformKeyframe(time_offset=1.6, offset_x=180.0, offset_y=110.0, scale=1.0, opacity=1.0),
+        ],
+    )
+    project = Project(
+        name="720p Styled Multi-Line Text Export",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(base_clip), timeline_start=0.0, duration=2.0)],
+            )
+        ],
+        callouts=[text_overlay],
+    )
+
+    callout_pngs = export_callout_pngs(project, tmp_path / "text_pngs")
+    out_mp4 = tmp_path / "export_720p_text.mp4"
+    res = export_project(project, out_mp4, prefer_nvenc=False, callout_images=callout_pngs)
+    assert res.output_path == out_mp4 and out_mp4.is_file()
+
+    decoder = ProxyDecoder(max_height=720, use_disk_cache=False)
+    try:
+        # Before timeline_start=0.25s, bright yellow text must be absent
+        pre_rgb = _decode_midpoint_rgb(out_mp4, 0.08)
+        pre_yellow = (pre_rgb[..., 0] > 180.0) & (pre_rgb[..., 1] > 150.0) & (pre_rgb[..., 2] < 100.0)
+        assert not pre_yellow.any()
+
+        xs: list[float] = []
+        ys: list[float] = []
+        for t in (0.4, 1.45):
+            exp_rgb = _decode_midpoint_rgb(out_mp4, t)
+            layers = decoder.decode_project_layers(project, t) + build_callout_layer_frames(project, t)
+            cpu_rgb = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(
+                np.float32
+            )
+
+            exp_y_mask = (exp_rgb[..., 0] > 180.0) & (exp_rgb[..., 1] > 150.0) & (exp_rgb[..., 2] < 100.0)
+            cpu_y_mask = (cpu_rgb[..., 0] > 180.0) & (cpu_rgb[..., 1] > 150.0) & (cpu_rgb[..., 2] < 100.0)
+            assert exp_y_mask.any() and cpu_y_mask.any(), f"Missing yellow text at t={t}"
+
+            ey, ex = np.where(exp_y_mask)
+            cy, cx = np.where(cpu_y_mask)
+            exp_cx = float((ex.min() + ex.max()) * 0.5)
+            exp_cy = float((ey.min() + ey.max()) * 0.5)
+            cpu_cx = float((cx.min() + cx.max()) * 0.5)
+            cpu_cy = float((cy.min() + cy.max()) * 0.5)
+
+            assert exp_cx == pytest.approx(cpu_cx, abs=6.0)
+            assert exp_cy == pytest.approx(cpu_cy, abs=6.0)
+            assert (ex.max() - ex.min() + 1) == pytest.approx(cx.max() - cx.min() + 1, abs=8.0)
+            assert (ey.max() - ey.min() + 1) == pytest.approx(cy.max() - cy.min() + 1, abs=8.0)
+            np.testing.assert_allclose(np.median(exp_rgb[exp_y_mask], axis=0), np.median(cpu_rgb[cpu_y_mask], axis=0), atol=14.0)
+            xs.append(exp_cx)
+            ys.append(exp_cy)
+
+        assert xs[1] > xs[0] + 180.0
+        assert ys[1] > ys[0] + 100.0
+    finally:
+        decoder.close()
+
+
+def test_export_rotated_clip_and_animated_text_color_parity(make_color_clip, tmp_path: Path) -> None:
+    from layercut.preview.callout_renderer import export_callout_png_layers
+
+    bg_clip = make_color_clip("bg_slate.mp4", "#182238", duration=2.0, width=1280, height=720)
+    fg_clip = make_color_clip("fg_amber.mp4", "#E67E22", duration=2.0, width=640, height=360)
+
+    fg_overlay = Clip(
+        id="v2-rot",
+        source_path=str(fg_clip),
+        timeline_start=0.0,
+        duration=2.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, scale=0.45, offset_x=-140.0, rotation_deg=-25.0),
+            TransformKeyframe(time_offset=2.0, scale=0.65, offset_x=140.0, rotation_deg=35.0),
+        ],
+    )
+    text_overlay = CanvasCallout(
+        id="co-tint-rot",
+        text="ROTATE",
+        timeline_start=0.0,
+        duration=2.0,
+        style=CalloutStyle.TEXT_OUTLINE,
+        text_color="#ff0000",
+        stroke_color="#000000",
+        stroke_width=4,
+        font_size=68,
+        shadow_enabled=False,
+        keyframes=[
+            TransformKeyframe(
+                time_offset=0.0,
+                offset_x=0.0,
+                offset_y=-140.0,
+                scale=1.0,
+                rotation_deg=-20.0,
+                text_color="#ff0000",
+            ),
+            TransformKeyframe(
+                time_offset=2.0,
+                offset_x=0.0,
+                offset_y=140.0,
+                scale=1.0,
+                rotation_deg=20.0,
+                text_color="#00ffff",
+            ),
+        ],
+    )
+    project = Project(
+        name="Rotated Video + Animated Text Color Export",
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path=str(bg_clip), timeline_start=0.0, duration=2.0)],
+            ),
+            Track(name="V2", kind=TrackKind.VIDEO, clips=[fg_overlay]),
+        ],
+        callouts=[text_overlay],
+    )
+
+    base_imgs, mask_imgs = export_callout_png_layers(project, tmp_path / "callout_layers")
+    assert text_overlay.id in mask_imgs
+    out_mp4 = tmp_path / "rotated_color_export.mp4"
+    res = export_project(
+        project,
+        out_mp4,
+        prefer_nvenc=False,
+        callout_images=base_imgs,
+        callout_mask_images=mask_imgs,
+    )
+    assert res.output_path == out_mp4 and out_mp4.is_file()
+
+    decoder = ProxyDecoder(max_height=720, use_disk_cache=False)
+    try:
+        # Early frame t=0.2s -> predominantly red glyph pixels near top half; dark slate border preserved
+        early_rgb = _decode_midpoint_rgb(out_mp4, 0.2)
+        np.testing.assert_allclose(early_rgb[8, 8], [24.0, 34.0, 56.0], atol=12.0)
+        red_mask = (early_rgb[:360, :, 0] > 180.0) & (early_rgb[:360, :, 1] < 90.0) & (early_rgb[:360, :, 2] < 90.0)
+        assert int(red_mask.sum()) > 120
+
+        # Late frame t=1.8s -> predominantly cyan glyph pixels near bottom half
+        late_rgb = _decode_midpoint_rgb(out_mp4, 1.8)
+        cyan_mask = (late_rgb[360:, :, 0] < 90.0) & (late_rgb[360:, :, 1] > 170.0) & (late_rgb[360:, :, 2] > 170.0)
+        assert int(cyan_mask.sum()) > 120
+
+        # Midpoint MAE vs CPU compositor should remain tight across rotated V2 + callout
+        mid_exp = _decode_midpoint_rgb(out_mp4, 1.0)
+        layers = decoder.decode_project_layers(project, 1.0) + build_callout_layer_frames(project, 1.0)
+        mid_cpu = composite_layers_cpu(layers, (1280, 720), render_size=(1280, 720))[..., :3].astype(np.float32)
+        mae = float(np.abs(mid_exp - mid_cpu).mean())
+        assert mae < 5.0, f"Rotated export vs CPU compositor MAE too high: {mae:.3f}"
     finally:
         decoder.close()

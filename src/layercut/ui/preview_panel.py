@@ -87,6 +87,7 @@ class PreviewPanel(QFrame):
     calloutSelected = Signal(object)
     calloutDropRequested = Signal(float, float)
     calloutDropArmedChanged = Signal(bool)
+    addTextRequested = Signal()
     trackPickRequested = Signal(float, float, float, float)
     trackPickArmedChanged = Signal(bool)
     liveTransformChanged = Signal()
@@ -179,6 +180,13 @@ class PreviewPanel(QFrame):
         self._callout_pin_btn.toggled.connect(self._on_callout_pin_toggled)
         transport.addWidget(self._callout_pin_btn)
 
+        self._add_text_btn = QPushButton("T Add Text (T)")
+        self._add_text_btn.setObjectName("pinActionButton")
+        self._add_text_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._add_text_btn.setToolTip("Add centered on-video text overlay at playhead (T)")
+        self._add_text_btn.clicked.connect(self._on_add_text_clicked)
+        transport.addWidget(self._add_text_btn)
+
         transport.addStretch(1)
 
         self._timecode_label = QLabel("00:00:00:00")
@@ -243,6 +251,13 @@ class PreviewPanel(QFrame):
             self.set_track_pick_armed(False)
         self._overlay.set_callout_drop_armed(checked)
         self.calloutDropArmedChanged.emit(checked)
+
+    def _on_add_text_clicked(self) -> None:
+        if self.is_callout_drop_armed:
+            self.set_callout_drop_armed(False)
+        if self._track_pick_armed:
+            self.set_track_pick_armed(False)
+        self.addTextRequested.emit()
 
     def set_track_pick_armed(self, armed: bool, *, prompt: str | None = None) -> None:
         flag = bool(armed)

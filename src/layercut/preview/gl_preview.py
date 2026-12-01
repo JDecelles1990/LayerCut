@@ -79,10 +79,18 @@ uniform sampler2D u_matte_tex;
 uniform vec2 u_rect_min;
 uniform vec2 u_rect_size;
 uniform vec2 u_matte_params;
+uniform vec4 u_rot_params;
 
 void main() {
     vec2 canvas_td = vec2(v_uv.x, 1.0 - v_uv.y);
-    vec2 clip_uv = (canvas_td - u_rect_min) / max(u_rect_size, vec2(1e-6));
+    vec2 center_uv = u_rect_min + 0.5 * u_rect_size;
+    vec2 rel = (canvas_td - center_uv) * u_rot_params.zw;
+    vec2 local_rel = vec2(
+        rel.x * u_rot_params.x + rel.y * u_rot_params.y,
+        -rel.x * u_rot_params.y + rel.y * u_rot_params.x
+    );
+    vec2 rect_scaled = max(u_rect_size * u_rot_params.zw, vec2(1e-6));
+    vec2 clip_uv = 0.5 + local_rel / rect_scaled;
     if (clip_uv.x < 0.0 || clip_uv.x > 1.0 || clip_uv.y < 0.0 || clip_uv.y > 1.0) {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
@@ -167,6 +175,8 @@ uniform vec2 u_rect_min;
 uniform vec2 u_rect_size;
 uniform vec3 u_outline_color;
 uniform vec4 u_outline_params;
+uniform vec4 u_rot_params;
+uniform vec4 u_tint_rgba;
 
 vec3 blend_rgb(vec3 base_c, vec3 top_c, int mode) {
     if (mode == 1) {
@@ -192,7 +202,14 @@ vec3 blend_rgb(vec3 base_c, vec3 top_c, int mode) {
 void main() {
     vec4 base = texture(u_base_tex, v_uv);
     vec2 canvas_td = vec2(v_uv.x, 1.0 - v_uv.y);
-    vec2 clip_uv = (canvas_td - u_rect_min) / max(u_rect_size, vec2(1e-6));
+    vec2 center_uv = u_rect_min + 0.5 * u_rect_size;
+    vec2 rel = (canvas_td - center_uv) * u_rot_params.zw;
+    vec2 local_rel = vec2(
+        rel.x * u_rot_params.x + rel.y * u_rot_params.y,
+        -rel.x * u_rot_params.y + rel.y * u_rot_params.x
+    );
+    vec2 rect_scaled = max(u_rect_size * u_rot_params.zw, vec2(1e-6));
+    vec2 clip_uv = 0.5 + local_rel / rect_scaled;
     bool in_bounds = (clip_uv.x >= 0.0 && clip_uv.x <= 1.0 && clip_uv.y >= 0.0 && clip_uv.y <= 1.0);
 
     if (u_cutout_mode < 2) {
@@ -200,7 +217,7 @@ void main() {
             fragColor = vec4(base.rgb, 1.0);
             return;
         }
-        vec4 top = texture(u_top_tex, clip_uv);
+        vec4 top = texture(u_top_tex, clip_uv) * u_tint_rgba;
         float subj_a = top.a;
         if (u_cutout_mode == 1) {
             float m = texture(u_subj_tex, clip_uv).r;
@@ -212,7 +229,7 @@ void main() {
         return;
     }
 
-    vec4 top = in_bounds ? texture(u_top_tex, clip_uv) : vec4(0.0);
+    vec4 top = in_bounds ? (texture(u_top_tex, clip_uv) * u_tint_rgba) : vec4(0.0);
     float subj_a = texture(u_subj_tex, v_uv).r;
     float rim = texture(u_rim_tex, v_uv).r;
     float glow = (u_outline_params.y > 0.5) ? texture(u_glow_tex, v_uv).r : 0.0;
@@ -822,6 +839,7 @@ class GLCompositorRenderer:
         outline_thickness: int,
         outline_glow: int,
         matte_lo: float,
+        rot_params: QVector4D | None = None,
     ) -> bool:
         """Render subject mask, octagonal dilated rim, and optional glow into auxiliary FBOs."""
         assert (
@@ -864,6 +882,10 @@ class GLCompositorRenderer:
         self._matte_place_prog.setUniformValue(
             self._matte_place_prog.uniformLocation("u_matte_params"),
             QVector2D(float(matte_lo), 0.0),
+        )
+        self._matte_place_prog.setUniformValue(
+            self._matte_place_prog.uniformLocation("u_rot_params"),
+            rot_params if rot_params is not None else QVector4D(1.0, 0.0, 16.0 / 9.0, 1.0),
         )
         gl.glDrawArrays(_GL_TRIANGLES, 0, 3)
         matte_tex.release(1)
@@ -984,6 +1006,16 @@ class GLCompositorRenderer:
                 fit_to_canvas=layer.fit_to_canvas,
             )
 
+            theta = math.radians(float(layer.transform.rotation_deg))
+            rot_params = QVector4D(
+                math.cos(theta),
+                math.sin(theta),
+                canvas_w / float(max(1, canvas_h)),
+                1.0,
+            )
+            tint = layer.tint_rgba if layer.tint_rgba is not None else (1.0, 1.0, 1.0, 1.0)
+            tint_vec = QVector4D(float(tint[0]), float(tint[1]), float(tint[2]), float(tint[3]))
+
             cutout = layer.cutout
             cutout_active = (
                 cutout is not None
@@ -1036,6 +1068,7 @@ class GLCompositorRenderer:
                         cutout.outline_thickness,
                         cutout.outline_glow,
                         matte_lo,
+                        rot_params=rot_params,
                     )
                 elif cutout.remove_background:
                     cutout_mode = 1
@@ -1107,6 +1140,14 @@ class GLCompositorRenderer:
                     remove_bg,
                     matte_lo,
                 ),
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_rot_params"),
+                rot_params,
+            )
+            self._composite_prog.setUniformValue(
+                self._composite_prog.uniformLocation("u_tint_rgba"),
+                tint_vec,
             )
 
             gl.glDrawArrays(_GL_TRIANGLES, 0, 3)

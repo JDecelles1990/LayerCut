@@ -15,12 +15,14 @@ from layercut.core.models import (
     Project,
     SmoothSlowMoMode,
     TrackKind,
+    callout_has_animated_text_color,
     clip_source_span,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
     evaluate_callout_state,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    parse_hex_rgb,
     resolve_callout_attachment,
 )
 from layercut.paths import find_ffmpeg
@@ -149,6 +151,10 @@ class _ClipMotionSpec:
     dynamic_overlay: bool
     static_opacity: float
     op_expr_T: str | None
+    static_rotation_deg: float = 0.0
+    rot_rad_expr_t: str | None = None
+    scale_expr_t: str | None = None
+    s_ref: float = 1.0
 
 
 def _resolve_clip_motion_exprs(
@@ -156,11 +162,13 @@ def _resolve_clip_motion_exprs(
     canvas_w: int,
     canvas_h: int,
 ) -> _ClipMotionSpec:
-    """Return scale, overlay, and opacity expressions for static or keyframed clips."""
+    """Return scale, rotate, overlay, and opacity expressions for static or keyframed clips."""
     if len(clip.keyframes) <= 1:
         # Safeguard 1: evaluate at clip.timeline_start so 0- and 1-keyframe clips match preview.
         static_tf = evaluate_clip_transform(clip, clip.timeline_start)
         static_opacity = evaluate_clip_opacity(clip, clip.timeline_start)
+        rot_deg = float(static_tf.rotation_deg)
+        rot_rad_expr_t = f"{math.radians(rot_deg):.8f}" if abs(rot_deg) >= 1e-6 else None
         return _ClipMotionSpec(
             w_expr=None,
             h_expr=None,
@@ -170,6 +178,10 @@ def _resolve_clip_motion_exprs(
             dynamic_overlay=False,
             static_opacity=static_opacity,
             op_expr_T=None,
+            static_rotation_deg=rot_deg,
+            rot_rad_expr_t=rot_rad_expr_t,
+            scale_expr_t=None,
+            s_ref=max(0.05, float(static_tf.scale)),
         )
 
     kfs = clip.keyframes
@@ -177,21 +189,36 @@ def _resolve_clip_motion_exprs(
     xs = [kf.offset_x for kf in kfs]
     ys = [kf.offset_y for kf in kfs]
     ops = [kf.opacity for kf in kfs]
+    rots = [kf.rotation_deg for kf in kfs]
 
     dynamic_scale = (max(scales) - min(scales)) >= 1e-6
     dynamic_x = (max(xs) - min(xs)) >= 1e-6
     dynamic_y = (max(ys) - min(ys)) >= 1e-6
     dynamic_opacity = (max(ops) - min(ops)) >= 1e-6
+    dynamic_rot = (max(rots) - min(rots)) >= 1e-6
+
+    rot_rad_expr_t: str | None
+    if dynamic_rot:
+        rot_rad_expr_t = _build_piecewise_linear_expr(
+            [(clip.timeline_start + kf.time_offset, math.radians(kf.rotation_deg)) for kf in kfs],
+            time_var="t",
+        )
+    elif abs(rots[0]) >= 1e-6:
+        rot_rad_expr_t = f"{math.radians(rots[0]):.8f}"
+    else:
+        rot_rad_expr_t = None
 
     w_expr: str | None = None
     h_expr: str | None = None
+    scale_expr_t: str | None = None
+    s_ref = max(0.05, min(max(scales), 2.0))
     if dynamic_scale:
-        s_expr = _build_piecewise_linear_expr(
+        scale_expr_t = _build_piecewise_linear_expr(
             [(clip.timeline_start + kf.time_offset, kf.scale) for kf in kfs],
             time_var="t",
         )
-        w_expr = f"max(2,ceil({canvas_w}*({s_expr})-0.000001))"
-        h_expr = f"max(2,ceil({canvas_h}*({s_expr})-0.000001))"
+        w_expr = f"max(2,ceil({canvas_w}*({scale_expr_t})-0.000001))"
+        h_expr = f"max(2,ceil({canvas_h}*({scale_expr_t})-0.000001))"
 
     if dynamic_x:
         ox_expr = _build_piecewise_linear_expr(
@@ -226,9 +253,13 @@ def _resolve_clip_motion_exprs(
         x_expr=x_expr,
         y_expr=y_expr,
         dynamic_scale=dynamic_scale,
-        dynamic_overlay=dynamic_scale or dynamic_x or dynamic_y,
+        dynamic_overlay=dynamic_scale or dynamic_x or dynamic_y or (rot_rad_expr_t is not None),
         static_opacity=ops[0],
         op_expr_T=op_expr_T,
+        static_rotation_deg=float(rots[0]),
+        rot_rad_expr_t=rot_rad_expr_t,
+        scale_expr_t=scale_expr_t,
+        s_ref=s_ref,
     )
 
 
@@ -596,6 +627,35 @@ def _append_clip_color_and_fx_chains(
     return chains
 
 
+def _build_clip_scale_rotate_filter(
+    motion: _ClipMotionSpec,
+    canvas_w: int,
+    canvas_h: int,
+    target_w: int,
+    target_h: int,
+) -> str:
+    """Return scale (+ optional rotate with static pre-scale ordering for dynamic scale) filter string."""
+    if motion.rot_rad_expr_t is None:
+        if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
+            return f"scale=w='{motion.w_expr}':h='{motion.h_expr}':force_original_aspect_ratio=decrease:eval=frame"
+        return f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease"
+
+    rot_part = (
+        f"format=rgba,rotate=a='{motion.rot_rad_expr_t}':"
+        f"ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=0x00000000:bilinear=1"
+    )
+    if motion.dynamic_scale and motion.scale_expr_t is not None:
+        ref_w = max(2, math.ceil(canvas_w * motion.s_ref - 1e-6))
+        ref_h = max(2, math.ceil(canvas_h * motion.s_ref - 1e-6))
+        return (
+            f"scale=w={ref_w}:h={ref_h}:force_original_aspect_ratio=decrease,"
+            f"{rot_part},"
+            f"scale=w='max(2,round(iw*({motion.scale_expr_t})/{motion.s_ref:.6f}))':"
+            f"h='max(2,round(ih*({motion.scale_expr_t})/{motion.s_ref:.6f}))':flags=bilinear:eval=frame"
+        )
+    return f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease,{rot_part}"
+
+
 def _prepare_video_clip_chains(
     clip: Clip,
     input_index: int,
@@ -610,7 +670,7 @@ def _prepare_video_clip_chains(
     motion: _ClipMotionSpec,
     clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[str]:
-    """Build the trim, fps normalization, scale, color/FX, and static/dynamic opacity filter chains."""
+    """Build the trim, fps normalization, scale, rotate, color/FX, and opacity filter chains."""
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     static_tf = evaluate_clip_transform(clip, clip.timeline_start)
     target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
@@ -618,22 +678,18 @@ def _prepare_video_clip_chains(
     has_fx = not (clip.color_grade.is_identity and clip.video_fx.is_identity)
     retime_chain = ",".join(_build_video_retime_filters(clip, fps, is_image=is_image, pts_expr=pts_expr))
 
-    if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
-        scale_filter = (
-            f"scale=w='{motion.w_expr}':h='{motion.h_expr}':force_original_aspect_ratio=decrease:eval=frame"
-        )
-    else:
-        scale_filter = f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease"
+    scale_filter = _build_clip_scale_rotate_filter(motion, canvas_w, canvas_h, target_w, target_h)
+    needs_pre_rgba = motion.dynamic_scale or (motion.rot_rad_expr_t is not None)
 
     if has_fx:
         fx_w = _resolve_fx_stream_width(
             clip,
             canvas_w,
             canvas_h,
-            dynamic_scale=motion.dynamic_scale,
+            dynamic_scale=motion.dynamic_scale or (motion.rot_rad_expr_t is not None),
             clip_source_dims=clip_source_dims,
         )
-        if motion.dynamic_scale:
+        if needs_pre_rgba:
             chains = [
                 f"[{input_index}:v]{retime_chain},format=rgba[v_fx_in_{step_idx}]"
             ]
@@ -707,7 +763,7 @@ def _prepare_video_clip_chains(
         return chains
 
     if apply_opacity and motion.op_expr_T is not None:
-        # Modulate alpha before dynamic scaling via a PTS-aligned 2x2 geq mask + scale2ref + multiply.
+        # Modulate alpha before dynamic scaling/rotation via a PTS-aligned 2x2 geq mask + scale2ref + multiply.
         chains = [
             f"[{input_index}:v]{retime_chain},format=rgba,split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
             f"color=c=black:s=2x2:r={fps}:d={clip.duration:.6f},"
@@ -723,8 +779,8 @@ def _prepare_video_clip_chains(
     parts = [
         f"[{input_index}:v]{retime_chain}",
     ]
-    if motion.dynamic_scale:
-        # Convert to rgba BEFORE scale=eval=frame so odd dynamic dimensions never fail yuv420p chroma rules.
+    if needs_pre_rgba:
+        # Convert to rgba BEFORE rotate/dynamic scale so corners stay transparent and odd dims never fail.
         parts.append("format=rgba")
         if apply_opacity and motion.static_opacity < 1.0:
             parts.append(f"colorchannelmixer=aa={motion.static_opacity:.6f}")
@@ -751,18 +807,13 @@ def _append_scaled_layer_chains(
     apply_opacity: bool,
     motion: _ClipMotionSpec,
 ) -> list[str]:
-    """Scale an already-trimmed/alphamerged RGBA source stream and apply static/dynamic opacity."""
+    """Scale and optionally rotate an already-trimmed/alphamerged RGBA source stream with opacity."""
     pts_expr = f"PTS-STARTPTS+{clip.timeline_start:.6f}/TB"
     static_tf = evaluate_clip_transform(clip, clip.timeline_start)
     target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
     target_h = max(2, math.ceil(canvas_h * static_tf.scale - 1e-6))
 
-    if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
-        scale_filter = (
-            f"scale=w='{motion.w_expr}':h='{motion.h_expr}':force_original_aspect_ratio=decrease:eval=frame"
-        )
-    else:
-        scale_filter = f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease"
+    scale_filter = _build_clip_scale_rotate_filter(motion, canvas_w, canvas_h, target_w, target_h)
 
     if apply_opacity and motion.op_expr_T is not None:
         return [
@@ -859,12 +910,7 @@ def _prepare_cutout_video_clip_chains(
     static_tf = evaluate_clip_transform(clip, clip.timeline_start)
     target_w = max(2, math.ceil(canvas_w * static_tf.scale - 1e-6))
     target_h = max(2, math.ceil(canvas_h * static_tf.scale - 1e-6))
-    if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
-        scale_filter = (
-            f"scale=w='{motion.w_expr}':h='{motion.h_expr}':force_original_aspect_ratio=decrease:eval=frame"
-        )
-    else:
-        scale_filter = f"scale=w={target_w}:h={target_h}:force_original_aspect_ratio=decrease"
+    scale_filter = _build_clip_scale_rotate_filter(motion, canvas_w, canvas_h, target_w, target_h)
     eval_suffix = ":eval=frame" if motion.dynamic_overlay else ""
 
     if clip.cutout.remove_background:
@@ -979,20 +1025,41 @@ class _CalloutMotionSpec:
     static_scale: float
     static_opacity: float
     op_expr_T: str | None
+    rot_rad_expr_t: str | None = None
+    scale_expr_t: str | None = None
+    r_expr_T: str | None = None
+    g_expr_T: str | None = None
+    b_expr_T: str | None = None
 
 
 def _resolve_callout_motion_exprs(
     callout: CanvasCallout,
     project: Project,
 ) -> _CalloutMotionSpec:
-    """Return scale, overlay, and opacity expressions for static, keyframed, or attached callouts."""
+    """Return scale, rotate, tint, overlay, and opacity expressions for callouts."""
     resolved = resolve_callout_attachment(callout, project)
     clip_has_motion = resolved is not None and len(resolved[1].keyframes) > 1
     callout_has_motion = len(callout.keyframes) > 1
 
+    r_expr_T: str | None = None
+    g_expr_T: str | None = None
+    b_expr_T: str | None = None
+    if callout_has_animated_text_color(callout):
+        color_kfs = [kf for kf in callout.keyframes if kf.text_color is not None]
+        pts_rgb = [
+            (callout.timeline_start + kf.time_offset, *parse_hex_rgb(str(kf.text_color)))
+            for kf in color_kfs
+        ]
+        r_expr_T = _build_piecewise_linear_expr([(t, float(r)) for t, r, _, _ in pts_rgb], time_var="T")
+        g_expr_T = _build_piecewise_linear_expr([(t, float(g)) for t, _, g, _ in pts_rgb], time_var="T")
+        b_expr_T = _build_piecewise_linear_expr([(t, float(b)) for t, _, _, b in pts_rgb], time_var="T")
+
     if not clip_has_motion and not callout_has_motion:
         st = evaluate_callout_state(callout, project, callout.timeline_start)
         assert st is not None
+        rot_rad_expr_t = (
+            f"{math.radians(st.rotation_deg):.8f}" if abs(st.rotation_deg) >= 1e-6 else None
+        )
         return _CalloutMotionSpec(
             w_expr=None,
             h_expr=None,
@@ -1003,6 +1070,11 @@ def _resolve_callout_motion_exprs(
             static_scale=st.scale,
             static_opacity=st.opacity,
             op_expr_T=None,
+            rot_rad_expr_t=rot_rad_expr_t,
+            scale_expr_t=None,
+            r_expr_T=r_expr_T,
+            g_expr_T=g_expr_T,
+            b_expr_T=b_expr_T,
         )
 
     knot_times: list[float] = []
@@ -1019,10 +1091,92 @@ def _resolve_callout_motion_exprs(
             continue
         dedup_times.append(kt)
 
+    clip_rot_dynamic = (
+        clip_has_motion
+        and resolved is not None
+        and (
+            max(kf.rotation_deg for kf in resolved[1].keyframes)
+            - min(kf.rotation_deg for kf in resolved[1].keyframes)
+        )
+        >= 1e-6
+    )
+
+    if clip_rot_dynamic and resolved is not None:
+        _track, clip = resolved
+        clip_kfs = clip.keyframes
+        c_pts = [(clip.timeline_start + kf.time_offset, kf) for kf in clip_kfs]
+        cx_expr = _build_piecewise_linear_expr([(t, kf.offset_x) for t, kf in c_pts], time_var="t")
+        cy_expr = _build_piecewise_linear_expr([(t, kf.offset_y) for t, kf in c_pts], time_var="t")
+        cs_expr = _build_piecewise_linear_expr([(t, kf.scale) for t, kf in c_pts], time_var="t")
+        crot_rad = _build_piecewise_linear_expr(
+            [(t, math.radians(kf.rotation_deg)) for t, kf in c_pts],
+            time_var="t",
+        )
+        if callout_has_motion:
+            l_pts = [(callout.timeline_start + kf.time_offset, kf) for kf in callout.keyframes]
+            lx_expr = _build_piecewise_linear_expr([(t, kf.offset_x) for t, kf in l_pts], time_var="t")
+            ly_expr = _build_piecewise_linear_expr([(t, kf.offset_y) for t, kf in l_pts], time_var="t")
+            ls_expr = _build_piecewise_linear_expr([(t, kf.scale) for t, kf in l_pts], time_var="t")
+            lrot_rad = _build_piecewise_linear_expr(
+                [(t, math.radians(kf.rotation_deg)) for t, kf in l_pts],
+                time_var="t",
+            )
+            scale_expr_t = f"max(0.0001,({cs_expr})*({ls_expr}))"
+            rot_rad_expr_t = f"(({crot_rad})+({lrot_rad}))"
+        else:
+            local_tf = evaluate_callout_local_transform(callout, callout.timeline_start)
+            lx_expr = _fmt_expr_float(local_tf.offset_x)
+            ly_expr = _fmt_expr_float(local_tf.offset_y)
+            ls_val = max(1e-4, local_tf.scale)
+            scale_expr_t = f"max(0.0001,({cs_expr})*{_fmt_expr_float(ls_val)})"
+            if abs(local_tf.rotation_deg) >= 1e-6:
+                rot_rad_expr_t = f"(({crot_rad})+{math.radians(local_tf.rotation_deg):.8f})"
+            else:
+                rot_rad_expr_t = crot_rad
+
+        ox_expr = (
+            f"({cx_expr})+({lx_expr})*({cs_expr})*cos({crot_rad})"
+            f"-({ly_expr})*({cs_expr})*sin({crot_rad})"
+        )
+        oy_expr = (
+            f"({cy_expr})+({lx_expr})*({cs_expr})*sin({crot_rad})"
+            f"+({ly_expr})*({cs_expr})*cos({crot_rad})"
+        )
+        ops = []
+        for kt in dedup_times:
+            local_op = evaluate_callout_local_opacity(callout, kt)
+            clip_op = evaluate_clip_opacity(clip, kt)
+            ops.append(min(1.0, max(0.0, local_op * clip_op)))
+        dynamic_opacity = (max(ops) - min(ops)) >= 1e-6
+        op_expr_T = (
+            _build_piecewise_linear_expr(list(zip(dedup_times, ops)), time_var="T")
+            if dynamic_opacity
+            else None
+        )
+        st0 = evaluate_callout_state(callout, project, callout.timeline_start)
+        assert st0 is not None
+        return _CalloutMotionSpec(
+            w_expr=f"max(2,round(iw*({scale_expr_t})))",
+            h_expr=f"max(2,round(ih*({scale_expr_t})))",
+            x_expr=f"'((W-w)/2+({ox_expr}))'",
+            y_expr=f"'((H-h)/2+({oy_expr}))'",
+            dynamic_scale=True,
+            dynamic_overlay=True,
+            static_scale=st0.scale,
+            static_opacity=ops[0],
+            op_expr_T=op_expr_T,
+            rot_rad_expr_t=rot_rad_expr_t,
+            scale_expr_t=scale_expr_t,
+            r_expr_T=r_expr_T,
+            g_expr_T=g_expr_T,
+            b_expr_T=b_expr_T,
+        )
+
     scales: list[float] = []
     xs: list[float] = []
     ys: list[float] = []
     ops: list[float] = []
+    rots: list[float] = []
     for kt in dedup_times:
         local_tf = evaluate_callout_local_transform(callout, kt)
         local_op = evaluate_callout_local_opacity(callout, kt)
@@ -1031,29 +1185,53 @@ def _resolve_callout_motion_exprs(
             clip_tf = evaluate_clip_transform(clip, kt)
             clip_op = evaluate_clip_opacity(clip, kt)
             scales.append(max(1e-4, local_tf.scale * clip_tf.scale))
-            xs.append(clip_tf.offset_x + local_tf.offset_x * clip_tf.scale)
-            ys.append(clip_tf.offset_y + local_tf.offset_y * clip_tf.scale)
+            if abs(clip_tf.rotation_deg) >= 1e-9:
+                theta = math.radians(clip_tf.rotation_deg)
+                cos_t = math.cos(theta)
+                sin_t = math.sin(theta)
+                lx = local_tf.offset_x * clip_tf.scale
+                ly = local_tf.offset_y * clip_tf.scale
+                xs.append(clip_tf.offset_x + (lx * cos_t - ly * sin_t))
+                ys.append(clip_tf.offset_y + (lx * sin_t + ly * cos_t))
+            else:
+                xs.append(clip_tf.offset_x + local_tf.offset_x * clip_tf.scale)
+                ys.append(clip_tf.offset_y + local_tf.offset_y * clip_tf.scale)
             ops.append(min(1.0, max(0.0, local_op * clip_op)))
+            rots.append(clip_tf.rotation_deg + local_tf.rotation_deg)
         else:
             scales.append(max(1e-4, local_tf.scale))
             xs.append(local_tf.offset_x)
             ys.append(local_tf.offset_y)
             ops.append(min(1.0, max(0.0, local_op)))
+            rots.append(local_tf.rotation_deg)
 
     dynamic_scale = (max(scales) - min(scales)) >= 1e-6
     dynamic_x = (max(xs) - min(xs)) >= 1e-6
     dynamic_y = (max(ys) - min(ys)) >= 1e-6
     dynamic_opacity = (max(ops) - min(ops)) >= 1e-6
+    dynamic_rot = (max(rots) - min(rots)) >= 1e-6
+
+    rot_rad_expr_t: str | None
+    if dynamic_rot:
+        rot_rad_expr_t = _build_piecewise_linear_expr(
+            [(kt, math.radians(r)) for kt, r in zip(dedup_times, rots)],
+            time_var="t",
+        )
+    elif abs(rots[0]) >= 1e-6:
+        rot_rad_expr_t = f"{math.radians(rots[0]):.8f}"
+    else:
+        rot_rad_expr_t = None
 
     w_expr: str | None = None
     h_expr: str | None = None
+    scale_expr_t: str | None = None
     if dynamic_scale:
-        s_expr = _build_piecewise_linear_expr(
+        scale_expr_t = _build_piecewise_linear_expr(
             list(zip(dedup_times, scales)),
             time_var="t",
         )
-        w_expr = f"max(2,round(iw*({s_expr})))"
-        h_expr = f"max(2,round(ih*({s_expr})))"
+        w_expr = f"max(2,round(iw*({scale_expr_t})))"
+        h_expr = f"max(2,round(ih*({scale_expr_t})))"
 
     if dynamic_x:
         ox_expr = _build_piecewise_linear_expr(
@@ -1088,10 +1266,15 @@ def _resolve_callout_motion_exprs(
         x_expr=x_expr,
         y_expr=y_expr,
         dynamic_scale=dynamic_scale,
-        dynamic_overlay=dynamic_scale or dynamic_x or dynamic_y,
+        dynamic_overlay=dynamic_scale or dynamic_x or dynamic_y or (rot_rad_expr_t is not None),
         static_scale=scales[0],
         static_opacity=ops[0],
         op_expr_T=op_expr_T,
+        rot_rad_expr_t=rot_rad_expr_t,
+        scale_expr_t=scale_expr_t,
+        r_expr_T=r_expr_T,
+        g_expr_T=g_expr_T,
+        b_expr_T=b_expr_T,
     )
 
 
@@ -1104,53 +1287,115 @@ def _prepare_callout_chains(
     *,
     apply_opacity: bool,
     motion: _CalloutMotionSpec,
+    mask_input_index: int | None = None,
 ) -> list[str]:
-    """Build PTS-aligned trim, optional native-pixel scaling, and static/dynamic opacity chains."""
+    """Build PTS-aligned trim, optional 2-layer RGB tinting, rotation, scale, and opacity chains."""
     pts_expr = f"PTS-STARTPTS+{callout.timeline_start:.6f}/TB"
-    scale_filter: str | None = None
-    if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
-        scale_filter = f"scale=w='{motion.w_expr}':h='{motion.h_expr}':flags=bilinear:eval=frame"
-    elif abs(motion.static_scale - 1.0) >= 1e-6:
-        scale_filter = (
-            f"scale=w='max(2,round(iw*{motion.static_scale:.6f}))':"
-            f"h='max(2,round(ih*{motion.static_scale:.6f}))':flags=bilinear"
+    rot_filter = (
+        f"rotate=a='{motion.rot_rad_expr_t}':"
+        f"ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=0x00000000:bilinear=1"
+        if motion.rot_rad_expr_t is not None
+        else None
+    )
+
+    post_parts: list[str] = []
+    if rot_filter is None:
+        if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
+            post_parts.append(
+                f"scale=w='{motion.w_expr}':h='{motion.h_expr}':flags=bilinear:eval=frame"
+            )
+        elif abs(motion.static_scale - 1.0) >= 1e-6:
+            post_parts.append(
+                f"scale=w='max(2,round(iw*{motion.static_scale:.6f}))':"
+                f"h='max(2,round(ih*{motion.static_scale:.6f}))':flags=bilinear"
+            )
+    else:
+        if motion.dynamic_scale and motion.w_expr is not None and motion.h_expr is not None:
+            post_parts.append(rot_filter)
+            post_parts.append(
+                f"scale=w='{motion.w_expr}':h='{motion.h_expr}':flags=bilinear:eval=frame"
+            )
+        elif abs(motion.static_scale - 1.0) >= 1e-6:
+            post_parts.append(
+                f"scale=w='max(2,round(iw*{motion.static_scale:.6f}))':"
+                f"h='max(2,round(ih*{motion.static_scale:.6f}))':flags=bilinear"
+            )
+            post_parts.append(rot_filter)
+        else:
+            post_parts.append(rot_filter)
+
+    post_chain = ",".join([*post_parts, "format=rgba"]) if post_parts else "format=rgba"
+
+    chains: list[str] = []
+    has_color_tint = (
+        mask_input_index is not None
+        and motion.r_expr_T is not None
+        and motion.g_expr_T is not None
+        and motion.b_expr_T is not None
+    )
+    if has_color_tint:
+        base_ready = f"c_tinted_{step_idx}"
+        chains.extend(
+            [
+                f"[{input_index}:v]trim=start=0.000000:duration={callout.duration:.6f},"
+                f"fps={fps},setpts={pts_expr},format=rgba[c_bd_{step_idx}]",
+                f"[{mask_input_index}:v]trim=start=0.000000:duration={callout.duration:.6f},"
+                f"fps={fps},setpts={pts_expr},format=rgba,split=2[c_mrgb_{step_idx}][c_ma0_{step_idx}]",
+                f"[c_ma0_{step_idx}]alphaextract[c_ma_{step_idx}]",
+                f"color=c=black:s=2x2:r={fps}:d={callout.duration:.6f},"
+                f"setpts={pts_expr},format=rgb24,"
+                f"geq=r='round(clip({motion.r_expr_T},0,255))':"
+                f"g='round(clip({motion.g_expr_T},0,255))':"
+                f"b='round(clip({motion.b_expr_T},0,255))'[c_col_{step_idx}]",
+                f"[c_col_{step_idx}][c_mrgb_{step_idx}]scale2ref=flags=neighbor[c_col_s_{step_idx}][c_mref_{step_idx}]",
+                f"[c_mref_{step_idx}]format=gbrp[c_mg_{step_idx}]",
+                f"[c_col_s_{step_idx}]format=gbrp[c_cg_{step_idx}]",
+                f"[c_mg_{step_idx}][c_cg_{step_idx}]blend=all_mode=multiply,format=rgba[c_tint_rgb_{step_idx}]",
+                f"[c_tint_rgb_{step_idx}][c_ma_{step_idx}]alphamerge,format=rgba[c_glyph_{step_idx}]",
+                f"[c_bd_{step_idx}][c_glyph_{step_idx}]overlay=format=rgb,format=rgba[{base_ready}]",
+            ]
+        )
+        src_prefix = f"[{base_ready}]"
+    else:
+        src_prefix = (
+            f"[{input_index}:v]trim=start=0.000000:duration={callout.duration:.6f},"
+            f"fps={fps},setpts={pts_expr},format=rgba,"
         )
 
     if apply_opacity and motion.op_expr_T is not None:
-        tail_filters = f"{scale_filter},format=rgba" if scale_filter is not None else "format=rgba"
-        return [
-            f"[{input_index}:v]"
-            f"trim=start=0.000000:duration={callout.duration:.6f},"
-            f"fps={fps},setpts={pts_expr},format=rgba,split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]",
-            f"color=c=black:s=2x2:r={fps}:d={callout.duration:.6f},"
-            f"setpts={pts_expr},format=gray,"
-            f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
-            f"[v_ca0_{step_idx}]alphaextract[v_caraw_{step_idx}]",
-            f"[v_op_s_{step_idx}][v_caraw_{step_idx}]scale2ref=flags=neighbor[v_op_m_{step_idx}][v_caref_{step_idx}]",
-            f"[v_caref_{step_idx}][v_op_m_{step_idx}]blend=all_mode=multiply[v_camod_{step_idx}]",
-            f"[v_crgb_{step_idx}][v_camod_{step_idx}]alphamerge,{tail_filters}[{out_label}]",
-        ]
+        chains.append(f"{src_prefix}split=2[v_crgb_{step_idx}][v_ca0_{step_idx}]")
+        chains.extend(
+            [
+                f"color=c=black:s=2x2:r={fps}:d={callout.duration:.6f},"
+                f"setpts={pts_expr},format=gray,"
+                f"geq=lum='round(255*clip({motion.op_expr_T},0,1))'[v_op_s_{step_idx}]",
+                f"[v_ca0_{step_idx}]alphaextract[v_caraw_{step_idx}]",
+                f"[v_op_s_{step_idx}][v_caraw_{step_idx}]scale2ref=flags=neighbor[v_op_m_{step_idx}][v_caref_{step_idx}]",
+                f"[v_caref_{step_idx}][v_op_m_{step_idx}]blend=all_mode=multiply[v_camod_{step_idx}]",
+                f"[v_crgb_{step_idx}][v_camod_{step_idx}]alphamerge,{post_chain}[{out_label}]",
+            ]
+        )
+        return chains
 
-    parts = [
-        f"[{input_index}:v]"
-        f"trim=start=0.000000:duration={callout.duration:.6f}",
-        f"fps={fps}",
-        f"setpts={pts_expr}",
-        "format=rgba",
-    ]
+    if has_color_tint:
+        prefix = src_prefix
+        parts: list[str] = []
+    else:
+        prefix = ""
+        parts = [src_prefix.rstrip(",")]
     if apply_opacity and motion.static_opacity < 1.0:
         parts.append(f"colorchannelmixer=aa={motion.static_opacity:.6f}")
-    if scale_filter is not None:
-        parts.append(scale_filter)
-        parts.append("format=rgba")
-
-    return [f"{','.join(parts)}[{out_label}]"]
+    if post_parts or has_color_tint or (apply_opacity and motion.static_opacity < 1.0):
+        parts.append(post_chain)
+    chains.append(f"{prefix}{','.join(parts)}[{out_label}]")
+    return chains
 
 
 def build_filter_complex(
     project: Project,
     *,
     callout_images: Mapping[str, Path | str] | None = None,
+    callout_mask_images: Mapping[str, Path | str] | None = None,
     clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> FilterGraphSpec:
     """Compile a Project into a deterministic RGB filter_complex graph and 48kHz audio mix."""
@@ -1404,6 +1649,12 @@ def build_filter_complex(
             if png_path is None:
                 continue
             c_idx = register_image_input(str(png_path), callout.duration)
+            mask_path = callout_mask_images.get(callout.id) if callout_mask_images else None
+            m_idx = (
+                register_image_input(str(mask_path), callout.duration)
+                if mask_path is not None
+                else None
+            )
             k = video_step
             video_step += 1
             base_in = f"v_base_{k}"
@@ -1425,6 +1676,7 @@ def build_filter_complex(
                         k,
                         apply_opacity=True,
                         motion=motion,
+                        mask_input_index=m_idx,
                     )
                 )
                 chains.append(
@@ -1442,6 +1694,7 @@ def build_filter_complex(
                         k,
                         apply_opacity=False,
                         motion=motion,
+                        mask_input_index=m_idx,
                     )
                 )
                 append_blended_overlay(
@@ -1536,6 +1789,7 @@ def build_export_command(
     video_encoder: str = "libx264",
     ffmpeg_bin: str | Path | None = None,
     callout_images: Mapping[str, Path | str] | None = None,
+    callout_mask_images: Mapping[str, Path | str] | None = None,
     clip_source_dims: Mapping[str, tuple[int, int]] | None = None,
 ) -> list[str]:
     """Assemble the full FFmpeg CLI argument vector for exporting a Project to MP4."""
@@ -1548,6 +1802,7 @@ def build_export_command(
     spec = build_filter_complex(
         project,
         callout_images=callout_images,
+        callout_mask_images=callout_mask_images,
         clip_source_dims=clip_source_dims,
     )
 

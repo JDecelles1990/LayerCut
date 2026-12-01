@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "name": "LayerCut Demo (Screen Blend)",
+  "resolution": "720p",
+  "fps": 30,
+  "tracks": [
+    {
+      "id": "82c652f7520045539de8d98e3209183c",
+      "name": "V1",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": [
+        {
+          "id": "7857d61450f546e38d49510b2c76e9ab",
+          "source_path": "C:\\Users\\Jo\\AppData\\Local\\Temp\\layercut_demo_1coas9id\\demo_base.mp4",
+          "timeline_start": 0.0,
+          "duration": 3.0,
+          "source_in": 0.0,
+          "opacity": 1.0,
+          "blend_mode": "normal",
+          "transform": {
+            "scale": 1.0,
+            "offset_x": 0.0,
+            "offset_y": 0.0
+          },
+          "has_audio": true,
+          "volume": 0.8,
+          "muted": false,
+          "keyframes": [],
+          "cutout": {
+            "enabled": false,
+            "mode": "body",
+            "remove_background": true,
+            "matte_path": "",
+            "outline_enabled": false,
+            "outline_color": "#00f5ff",
+            "outline_thickness": 6,
+            "outline_glow": 12,
+            "outline_opacity": 1.0,
+            "matte_threshold": 0.5
+          },
+          "color_grade": {
+            "exposure": 0.0,
+            "contrast": 1.0,
+            "saturation": 1.0,
+            "vignette": 0.0,
+            "brightness": 0.0,
+            "temperature": 0.0,
+            "tint": 0.0,
+            "highlights": 0.0,
+            "shadows": 0.0,
+            "sharpness": 0.0
+          },
+          "video_fx": {
+            "rgb_split": 0.16,
+            "glitch": 0.85,
+            "zoom_blur": 0.02
+          },
+          "speed": 1.0,
+          "reversed": false,
+          "smooth_slow_mo": "off",
+          "preserve_pitch": true
+        }
+      ]
+    },
+    {
+      "id": "0bcb32589094498c98c2b58c7e569ecd",
+      "name": "V2",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": [
+        {
+          "id": "b86b6b6758d442aa9648199ee425ddda",
+          "source_path": "C:\\Users\\Jo\\AppData\\Local\\Temp\\layercut_demo_1coas9id\\demo_overlay.mp4",
+          "timeline_start": 0.0,
+          "duration": 3.0,
+          "source_in": 0.0,
+          "opacity": 1.0,
+          "blend_mode": "screen",
+          "transform": {
+            "scale": 0.7128987096209702,
+            "offset_x": 0.0,
+            "offset_y": 0.0
+          },
+          "has_audio": true,
+          "volume": 0.5,
+          "muted": false,
+          "keyframes": [],
+          "cutout": {
+            "enabled": false,
+            "mode": "body",
+            "remove_background": true,
+            "matte_path": "",
+            "outline_enabled": false,
+            "outline_color": "#00f5ff",
+            "outline_thickness": 6,
+            "outline_glow": 12,
+            "outline_opacity": 1.0,
+            "matte_threshold": 0.5
+          },
+          "color_grade": {
+            "exposure": -0.06,
+            "contrast": 1.31,
+            "saturation": 2.0,
+            "vignette": 0.92,
+            "brightness": 0.0,
+            "temperature": 0.0,
+            "tint": 0.23,
+            "highlights": -0.92,
+            "shadows": -0.29,
+            "sharpness": 0.0
+          },
+          "video_fx": {
+            "rgb_split": 0.0,
+            "glitch": 0.0,
+            "zoom_blur": 0.0
+          },
+          "speed": 1.0,
+          "reversed": false,
+          "smooth_slow_mo": "off",
+          "preserve_pitch": true
+        }
+      ]
+    },
+    {
+      "id": "24bcace57cd44f999333ce12248351c3",
+      "name": "V3",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "bf96de6f51d34166824d1892a33fe6b0",
+      "name": "V4",
+      "kind": "video",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "59a5f262c2fb4b1eb6e51a69c483592c",
+      "name": "A1",
+      "kind": "audio",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    },
+    {
+      "id": "0729e386b2ad43fda4085790f8181d9a",
+      "name": "A2",
+      "kind": "audio",
+      "muted": false,
+      "visible": true,
+      "clips": []
+    }
+  ],
+  "markers": [
+    {
+      "id": "bc787cede3fd42dc8da30ae71bb0a07c",
+      "time_sec": 0.0116,
+      "label": "Beat 1",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "a28e94067372408490f34ab1bdccaf06",
+      "time_sec": 0.2902,
+      "label": "Beat 2",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "053c8288f74d49d8bfa2837d4e658c1c",
+      "time_sec": 0.5573,
+      "label": "Beat 3",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "d18f3efbedce4a74bb274234c09c8e86",
+      "time_sec": 0.8243,
+      "label": "Beat 4",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "9a257b2dd8db414da8d4cfc2b8d8ec7f",
+      "time_sec": 1.0913,
+      "label": "Beat 5",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "6d65f8d1c81744e4aec340f69247baca",
+      "time_sec": 1.3584,
+      "label": "Beat 6",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "be337288e4024fe9acd84f113d90c9e3",
+      "time_sec": 1.6254,
+      "label": "Beat 7",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "d98ce3d56b0f4318aabdc92fa9cdae8e",
+      "time_sec": 1.8924,
+      "label": "Beat 8",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "6b6329d0b067472e8085994b87a89666",
+      "time_sec": 2.1595,
+      "label": "Beat 9",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "88d15152e1ae4392aec1a3bed2a511a5",
+      "time_sec": 2.4265,
+      "label": "Beat 10",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "97265d5839424c60ac545915bf29317a",
+      "time_sec": 2.6935,
+      "label": "Beat 11",
+      "color": "#ec4899",
+      "kind": "beat"
+    },
+    {
+      "id": "d9f4a43dbbf54b42a0660925c78bbd2a",
+      "time_sec": 2.9954,
+      "label": "Beat 12",
+      "color": "#ec4899",
+      "kind": "beat"
+    }
+  ],
+  "callouts": []
+}

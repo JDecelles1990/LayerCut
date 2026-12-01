@@ -190,7 +190,7 @@ def simplify_track_keyframes(
     if not samples:
         return []
 
-    raw_points: list[tuple[float, float, float, float, float]] = []
+    raw_points: list[tuple[float, float, float, float, float, float, str | None]] = []
     for item in samples:
         if isinstance(item, TransformKeyframe):
             raw_points.append(
@@ -200,6 +200,8 @@ def simplify_track_keyframes(
                     float(item.offset_y),
                     float(item.scale),
                     float(item.opacity),
+                    float(item.rotation_deg),
+                    item.text_color,
                 )
             )
         else:
@@ -210,11 +212,13 @@ def simplify_track_keyframes(
                     float(item.canvas_y),
                     1.0,
                     1.0,
+                    0.0,
+                    None,
                 )
             )
 
     raw_points.sort(key=lambda p: p[0])
-    pts: list[tuple[float, float, float, float, float]] = []
+    pts: list[tuple[float, float, float, float, float, float, str | None]] = []
     for pt in raw_points:
         if pts and abs(pt[0] - pts[-1][0]) <= _EPSILON:
             pts[-1] = pt
@@ -230,6 +234,8 @@ def simplify_track_keyframes(
                 offset_y=p[2],
                 scale=p[3],
                 opacity=p[4],
+                rotation_deg=p[5],
+                text_color=p[6],
             )
             for p in pts
         ]
@@ -237,27 +243,30 @@ def simplify_track_keyframes(
     pos_tol = max(1e-6, float(pos_tolerance_px))
     sc_tol = max(1e-6, float(scale_tolerance))
     op_tol = 0.02
+    rot_tol = 0.5
     cap = max(2, int(max_keyframes))
 
     def _max_interval_error(lo: int, hi: int) -> tuple[float, int]:
         if hi - lo <= 1:
             return 0.0, lo
-        t0, x0, y0, s0, o0 = pts[lo]
-        t1, x1, y1, s1, o1 = pts[hi]
+        t0, x0, y0, s0, o0, r0, _c0 = pts[lo]
+        t1, x1, y1, s1, o1, r1, _c1 = pts[hi]
         dt = t1 - t0
         best_err = -1.0
         best_idx = lo + 1
         for idx in range(lo + 1, hi):
-            ti, xi, yi, si, oi = pts[idx]
+            ti, xi, yi, si, oi, ri, _ci = pts[idx]
             alpha = ((ti - t0) / dt) if dt > 1e-9 else 0.0
             px = x0 + (x1 - x0) * alpha
             py = y0 + (y1 - y0) * alpha
             ps = s0 + (s1 - s0) * alpha
             po = o0 + (o1 - o0) * alpha
+            pr = r0 + (r1 - r0) * alpha
             err = max(
                 math.hypot(xi - px, yi - py) / pos_tol,
                 abs(si - ps) / sc_tol,
                 abs(oi - po) / op_tol,
+                abs(ri - pr) / rot_tol,
             )
             if err > best_err:
                 best_err = err
@@ -289,6 +298,8 @@ def simplify_track_keyframes(
             offset_y=pts[i][2],
             scale=pts[i][3],
             opacity=pts[i][4],
+            rotation_deg=pts[i][5],
+            text_color=pts[i][6],
         )
         for i in sorted(kept)
     ]
@@ -310,6 +321,7 @@ def _build_window_keyframes(
     pos_tolerance_px: float,
     scale_tolerance: float,
     max_keyframes: int,
+    init_rotation_deg: float = 0.0,
 ) -> list[TransformKeyframe]:
     window_end = window_start + window_duration
     anchor_t = min(window_end, max(window_start, float(anchor_time)))
@@ -356,6 +368,7 @@ def _build_window_keyframes(
                 offset_y=init_offset_y + dy,
                 scale=eff_scale,
                 opacity=init_opacity,
+                rotation_deg=init_rotation_deg,
             )
         )
 
@@ -402,6 +415,7 @@ def apply_tracked_path_to_clip(
         pos_tolerance_px=pos_tolerance_px,
         scale_tolerance=scale_tolerance,
         max_keyframes=max_keyframes,
+        init_rotation_deg=init_tf.rotation_deg,
     )
 
     if clear_existing or not clip.keyframes:
@@ -422,6 +436,7 @@ def apply_tracked_path_to_clip(
         scale=anchor_tf.scale,
         offset_x=anchor_tf.offset_x,
         offset_y=anchor_tf.offset_y,
+        rotation_deg=anchor_tf.rotation_deg,
     )
     clip.opacity = evaluate_clip_opacity(clip, anchor_time)
     return list(clip.keyframes)
@@ -452,18 +467,21 @@ def apply_tracked_path_to_callout(
             init_oy = state.offset_y
             init_scale = state.scale
             init_op = state.opacity
+            init_rot = state.rotation_deg
         else:
             local_tf = evaluate_callout_local_transform(callout, anchor_time)
             init_ox = local_tf.offset_x
             init_oy = local_tf.offset_y
             init_scale = local_tf.scale
             init_op = evaluate_callout_local_opacity(callout, anchor_time)
+            init_rot = local_tf.rotation_deg
     else:
         local_tf = evaluate_callout_local_transform(callout, anchor_time)
         init_ox = local_tf.offset_x
         init_oy = local_tf.offset_y
         init_scale = local_tf.scale
         init_op = evaluate_callout_local_opacity(callout, anchor_time)
+        init_rot = local_tf.rotation_deg
 
     # Detach from parent clip so world-space tracked keyframes are never double-offset.
     callout.attached_clip_id = None
@@ -483,6 +501,7 @@ def apply_tracked_path_to_callout(
         pos_tolerance_px=pos_tolerance_px,
         scale_tolerance=scale_tolerance,
         max_keyframes=max_keyframes,
+        init_rotation_deg=init_rot,
     )
 
     if clear_existing or not callout.keyframes:
@@ -501,5 +520,6 @@ def apply_tracked_path_to_callout(
     callout.offset_x = anchor_tf.offset_x
     callout.offset_y = anchor_tf.offset_y
     callout.scale = anchor_tf.scale
+    callout.rotation_deg = anchor_tf.rotation_deg
     callout.opacity = evaluate_callout_local_opacity(callout, anchor_time)
     return list(callout.keyframes)

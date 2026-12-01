@@ -313,7 +313,7 @@ QScrollArea#inspectorScroll, QWidget#inspectorScrollContent {
     border: none;
 }
 
-QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {
+QLineEdit, QPlainTextEdit, QComboBox, QDoubleSpinBox, QSpinBox {
     background-color: #111318;
     color: #f1f5f9;
     border: 1px solid #2d333f;
@@ -322,7 +322,7 @@ QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox {
     selection-background-color: #3b82f6;
 }
 
-QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QSpinBox:focus {
     border-color: #3b82f6;
 }
 

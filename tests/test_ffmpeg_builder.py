@@ -708,3 +708,85 @@ def test_color_grade_and_video_fx_identity_fast_path_and_safeguards() -> None:
     geq_idx = fc_fx.index("s=2x16:r=30:d=2.000000,format=rgba,geq=")
     setpts_idx = fc_fx.index("setpts=PTS-STARTPTS+0.400000/TB", geq_idx)
     assert geq_idx < setpts_idx
+
+
+def test_rotation_and_callout_color_tint_filter_complex() -> None:
+    # 1. Zero overhead when rotation_deg == 0
+    plain = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(
+                name="V1",
+                kind=TrackKind.VIDEO,
+                clips=[Clip(source_path="plain.mp4", timeline_start=0.0, duration=2.0)],
+            )
+        ],
+    )
+    assert "rotate=" not in build_filter_complex(plain).filter_complex
+
+    # 2. Animated rotation + dynamic scale uses static s_ref pre-scale BEFORE rotate BEFORE eval=frame scale
+    anim_clip = Clip(
+        id="c-anim",
+        source_path="clip.mp4",
+        timeline_start=0.0,
+        duration=2.0,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, scale=0.4, rotation_deg=0.0),
+            TransformKeyframe(time_offset=2.0, scale=0.8, rotation_deg=45.0),
+        ],
+    )
+    cut_clip = Clip(
+        id="c-cut",
+        source_path="sub.mp4",
+        timeline_start=0.0,
+        duration=2.0,
+        transform=Transform(scale=0.6, rotation_deg=30.0),
+        cutout=CutoutEffect(
+            enabled=True,
+            remove_background=True,
+            matte_path="matte.mp4",
+            outline_enabled=True,
+            outline_color="#00f5ff",
+            outline_thickness=5,
+            outline_glow=6,
+        ),
+    )
+    callout = CanvasCallout(
+        id="co-anim",
+        text="COLOR",
+        timeline_start=0.0,
+        duration=2.0,
+        style=CalloutStyle.TEXT_OUTLINE,
+        stroke_width=4,
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, rotation_deg=-20.0, text_color="#ff0000"),
+            TransformKeyframe(time_offset=2.0, rotation_deg=20.0, text_color="#00ffff"),
+        ],
+    )
+    proj = Project(
+        resolution=ResolutionPreset.HD_720P,
+        fps=30,
+        tracks=[
+            Track(name="V1", kind=TrackKind.VIDEO, clips=[anim_clip]),
+            Track(name="V2", kind=TrackKind.VIDEO, clips=[cut_clip]),
+        ],
+        callouts=[callout],
+    )
+    fc = build_filter_complex(
+        proj,
+        callout_images={"co-anim": "callout.png"},
+        callout_mask_images={"co-anim": "callout_mask.png"},
+    ).filter_complex
+
+    assert "rotate=a='" in fc
+    assert "ow='hypot(iw,ih)':oh='hypot(iw,ih)':fillcolor=0x00000000:bilinear=1" in fc
+    # Pre-scale precedes rotate precedes eval=frame for anim_clip
+    pre_idx = fc.index("scale=w=1024:h=576:force_original_aspect_ratio=decrease,format=rgba,rotate=")
+    dyn_idx = fc.index(":flags=bilinear:eval=frame", pre_idx)
+    assert pre_idx < dyn_idx
+    # Dynamic text color geq + gbrp multiply present
+    assert "geq=r='round(clip(" in fc
+    assert ":g='round(clip(" in fc
+    assert ":b='round(clip(" in fc
+    assert "blend=all_mode=multiply,format=rgba[c_tint_rgb_" in fc

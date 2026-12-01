@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from layercut.core.models import Project, ResolutionPreset
 from layercut.paths import cache_dir
-from layercut.preview.callout_renderer import export_callout_pngs
+from layercut.preview.callout_renderer import export_callout_png_layers
 from layercut.render.exporter import (
     ExportCancelledError,
     ExportError,
@@ -77,6 +77,7 @@ class ExportWorker(QThread):
         output_path: Path,
         cancel_event: threading.Event,
         callout_images: Mapping[str, Path] | None = None,
+        callout_mask_images: Mapping[str, Path] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -84,6 +85,7 @@ class ExportWorker(QThread):
         self._output_path = output_path
         self._cancel_event = cancel_event
         self._callout_images = dict(callout_images) if callout_images else None
+        self._callout_mask_images = dict(callout_mask_images) if callout_mask_images else None
 
     def run(self) -> None:
         try:
@@ -94,6 +96,7 @@ class ExportWorker(QThread):
                 cancel_event=self._cancel_event,
                 prefer_nvenc=True,
                 callout_images=self._callout_images,
+                callout_mask_images=self._callout_mask_images,
             )
         except ExportCancelledError:
             self.exportCancelled.emit()
@@ -230,11 +233,14 @@ class ExportDialog(QDialog):
         self._cancel_event.clear()
         self._cleanup_callout_temp_dir()
         callout_images: dict[str, Path] | None = None
+        callout_mask_images: dict[str, Path] | None = None
         if snapshot.callouts:
             callout_root = cache_dir(ensure_exists=True) / "callouts"
             callout_root.mkdir(parents=True, exist_ok=True)
             self._temp_callout_dir = Path(tempfile.mkdtemp(prefix="export_", dir=str(callout_root)))
-            callout_images = export_callout_pngs(snapshot, self._temp_callout_dir)
+            callout_images, callout_mask_images = export_callout_png_layers(
+                snapshot, self._temp_callout_dir
+            )
 
         self._progress_bar.setValue(0)
         self._status_label.setText("Starting FFmpeg export...")
@@ -247,6 +253,7 @@ class ExportDialog(QDialog):
             Path(out_str),
             self._cancel_event,
             callout_images=callout_images,
+            callout_mask_images=callout_mask_images,
             parent=self,
         )
         self._worker.progressChanged.connect(self._on_progress)

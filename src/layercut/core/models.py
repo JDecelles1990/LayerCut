@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -15,6 +16,54 @@ SUPPORTED_FPS = (30, 60)
 MAX_VIDEO_TRACKS = 4
 MAX_AUDIO_TRACKS = 2
 VALID_MARKER_KINDS = ("manual", "beat")
+MIN_ROTATION_DEG = -3600.0
+MAX_ROTATION_DEG = 3600.0
+
+
+def parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
+    """Parse a CSS hex color ('#rgb' or '#rrggbb') into an (r, g, b) int tuple in 0..255."""
+    cleaned = str(hex_color).strip()
+    if cleaned.startswith("#"):
+        cleaned = cleaned[1:]
+    if len(cleaned) == 3:
+        cleaned = "".join(ch * 2 for ch in cleaned)
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected 3- or 6-digit hex RGB color, got {hex_color!r}")
+    try:
+        r = int(cleaned[0:2], 16)
+        g = int(cleaned[2:4], 16)
+        b = int(cleaned[4:6], 16)
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex RGB color {hex_color!r}") from exc
+    return r, g, b
+
+
+def format_hex_rgb(r: int, g: int, b: int) -> str:
+    """Format (r, g, b) ints clamped to 0..255 as lowercase '#rrggbb'."""
+    rc = max(0, min(255, int(r)))
+    gc = max(0, min(255, int(g)))
+    bc = max(0, min(255, int(b)))
+    return f"#{rc:02x}{gc:02x}{bc:02x}"
+
+
+def _normalize_optional_hex_rgb(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    return format_hex_rgb(*parse_hex_rgb(text))
+
+
+def _validate_rotation_deg(name: str, value: float) -> float:
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if fval < MIN_ROTATION_DEG - 1e-6 or fval > MAX_ROTATION_DEG + 1e-6:
+        raise ValueError(
+            f"{name} must be in [{MIN_ROTATION_DEG}, {MAX_ROTATION_DEG}], got {fval}"
+        )
+    return min(MAX_ROTATION_DEG, max(MIN_ROTATION_DEG, fval))
 
 
 class BlendMode(StrEnum):
@@ -71,11 +120,34 @@ class TrackKind(StrEnum):
 
 
 class CalloutStyle(StrEnum):
-    """Visual callout pin styles shared across model, QPainter rasterizer, and UI."""
+    """Visual callout pin and on-video text styles shared across model, rasterizer, and UI."""
 
     PIN_BADGE = "pin_badge"
     STORY_PILL = "story_pill"
     POINTER_TAG = "pointer_tag"
+    TEXT_CLEAN = "text_clean"
+    TEXT_OUTLINE = "text_outline"
+    TEXT_BOX = "text_box"
+    TEXT_NEON = "text_neon"
+
+    @property
+    def is_text(self) -> bool:
+        """Return True for pure on-video text/title styles (vs. pin/pill/pointer callouts)."""
+        return self.value.startswith("text_")
+
+
+class TextAlign(StrEnum):
+    """Multi-line text alignment inside text & callout overlays."""
+
+    LEFT = "left"
+    CENTER = "center"
+    RIGHT = "right"
+
+
+DEFAULT_FONT_FAMILY = "Segoe UI"
+MAX_STROKE_WIDTH = 16
+MIN_LETTER_SPACING = -4.0
+MAX_LETTER_SPACING = 20.0
 
 
 class CutoutMode(StrEnum):
@@ -129,11 +201,13 @@ class Transform:
     scale: float = 1.0
     offset_x: float = 0.0
     offset_y: float = 0.0
+    rotation_deg: float = 0.0
 
     def __post_init__(self) -> None:
         self.scale = float(self.scale)
         self.offset_x = float(self.offset_x)
         self.offset_y = float(self.offset_y)
+        self.rotation_deg = _validate_rotation_deg("Transform.rotation_deg", self.rotation_deg)
         if self.scale <= 0.0:
             raise ValueError(f"Transform.scale must be > 0, got {self.scale}")
 
@@ -142,6 +216,7 @@ class Transform:
             "scale": self.scale,
             "offset_x": self.offset_x,
             "offset_y": self.offset_y,
+            "rotation_deg": self.rotation_deg,
         }
 
     @classmethod
@@ -150,18 +225,21 @@ class Transform:
             scale=float(data.get("scale", 1.0)),
             offset_x=float(data.get("offset_x", 0.0)),
             offset_y=float(data.get("offset_y", 0.0)),
+            rotation_deg=float(data.get("rotation_deg", 0.0)),
         )
 
 
 @dataclass
 class TransformKeyframe:
-    """An animation pin for position, scale, and opacity at clip-local time_offset."""
+    """An animation pin for position, scale, rotation, opacity, and optional callout text color."""
 
     time_offset: float
     offset_x: float = 0.0
     offset_y: float = 0.0
     scale: float = 1.0
     opacity: float = 1.0
+    rotation_deg: float = 0.0
+    text_color: str | None = None
 
     def __post_init__(self) -> None:
         self.time_offset = float(self.time_offset)
@@ -169,6 +247,10 @@ class TransformKeyframe:
         self.offset_y = float(self.offset_y)
         self.scale = float(self.scale)
         self.opacity = float(self.opacity)
+        self.rotation_deg = _validate_rotation_deg(
+            "TransformKeyframe.rotation_deg", self.rotation_deg
+        )
+        self.text_color = _normalize_optional_hex_rgb(self.text_color)
         if self.time_offset < -1e-6:
             raise ValueError(f"TransformKeyframe.time_offset must be >= 0, got {self.time_offset}")
         if self.time_offset < 0.0:
@@ -179,14 +261,18 @@ class TransformKeyframe:
             raise ValueError(f"TransformKeyframe.opacity must be in [0.0, 1.0], got {self.opacity}")
         self.opacity = min(1.0, max(0.0, self.opacity))
 
-    def to_dict(self) -> dict[str, float]:
-        return {
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "time_offset": self.time_offset,
             "offset_x": self.offset_x,
             "offset_y": self.offset_y,
             "scale": self.scale,
             "opacity": self.opacity,
+            "rotation_deg": self.rotation_deg,
         }
+        if self.text_color is not None:
+            payload["text_color"] = self.text_color
+        return payload
 
     @classmethod
     def from_dict(
@@ -202,6 +288,8 @@ class TransformKeyframe:
             offset_y=float(data.get("offset_y", 0.0)),
             scale=float(data.get("scale", 1.0)),
             opacity=float(raw_opacity),
+            rotation_deg=float(data.get("rotation_deg", 0.0)),
+            text_color=data.get("text_color"),
         )
 
 
@@ -251,7 +339,7 @@ class TimelineMarker:
 
 @dataclass
 class CanvasCallout:
-    """An on-video styled callout pin that can be fixed on screen or attached to a clip."""
+    """An on-video styled text or callout overlay that can be fixed on screen or attached to a clip."""
 
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     text: str = "Pin Label"
@@ -268,6 +356,16 @@ class CanvasCallout:
     font_size: int = 28
     attached_clip_id: str | None = None
     keyframes: list[TransformKeyframe] = field(default_factory=list)
+    font_family: str = DEFAULT_FONT_FAMILY
+    bold: bool = True
+    italic: bool = False
+    align: TextAlign = TextAlign.CENTER
+    stroke_color: str = "#000000"
+    stroke_width: int = 0
+    shadow_enabled: bool = True
+    bg_opacity: float = 0.72
+    letter_spacing: float = 0.0
+    rotation_deg: float = 0.0
 
     def __post_init__(self) -> None:
         self.id = str(self.id) if self.id else uuid.uuid4().hex
@@ -278,14 +376,26 @@ class CanvasCallout:
         self.offset_y = float(self.offset_y)
         self.scale = float(self.scale)
         self.opacity = float(self.opacity)
+        self.rotation_deg = _validate_rotation_deg(
+            "CanvasCallout.rotation_deg", self.rotation_deg
+        )
         self.blend_mode = BlendMode(self.blend_mode)
         self.style = CalloutStyle(self.style)
         self.color = str(self.color) if self.color else "#f59e0b"
-        self.text_color = str(self.text_color) if self.text_color else "#ffffff"
+        self.text_color = _normalize_optional_hex_rgb(self.text_color) or "#ffffff"
         self.font_size = int(self.font_size)
         self.attached_clip_id = (
             str(self.attached_clip_id) if self.attached_clip_id else None
         )
+        raw_family = str(self.font_family).strip() if self.font_family else ""
+        self.font_family = raw_family or DEFAULT_FONT_FAMILY
+        self.bold = bool(self.bold)
+        self.italic = bool(self.italic)
+        self.align = TextAlign(self.align)
+        raw_stroke = str(self.stroke_color).strip() if self.stroke_color else ""
+        self.stroke_color = raw_stroke or "#000000"
+        self.stroke_width = int(self.stroke_width)
+        self.shadow_enabled = bool(self.shadow_enabled)
 
         if self.timeline_start < 0.0:
             raise ValueError(
@@ -305,6 +415,19 @@ class CanvasCallout:
             raise ValueError(
                 f"CanvasCallout.font_size must be in [8, 200], got {self.font_size}"
             )
+        if not (0 <= self.stroke_width <= MAX_STROKE_WIDTH):
+            raise ValueError(
+                f"CanvasCallout.stroke_width must be in [0, {MAX_STROKE_WIDTH}], got {self.stroke_width}"
+            )
+        self.bg_opacity = _clamp_validated_float(
+            "CanvasCallout.bg_opacity", self.bg_opacity, 0.0, 1.0
+        )
+        self.letter_spacing = _clamp_validated_float(
+            "CanvasCallout.letter_spacing",
+            self.letter_spacing,
+            MIN_LETTER_SPACING,
+            MAX_LETTER_SPACING,
+        )
 
         for kf in self.keyframes:
             if kf.time_offset < -1e-6 or kf.time_offset > self.duration + 1e-6:
@@ -338,6 +461,16 @@ class CanvasCallout:
             "font_size": self.font_size,
             "attached_clip_id": self.attached_clip_id,
             "keyframes": [kf.to_dict() for kf in self.keyframes],
+            "font_family": self.font_family,
+            "bold": self.bold,
+            "italic": self.italic,
+            "align": self.align.value,
+            "stroke_color": self.stroke_color,
+            "stroke_width": self.stroke_width,
+            "shadow_enabled": self.shadow_enabled,
+            "bg_opacity": self.bg_opacity,
+            "letter_spacing": self.letter_spacing,
+            "rotation_deg": self.rotation_deg,
         }
 
     @classmethod
@@ -365,23 +498,45 @@ class CanvasCallout:
                 for item in keyframes_raw
                 if isinstance(item, dict)
             ],
+            font_family=str(data.get("font_family", DEFAULT_FONT_FAMILY)),
+            bold=bool(data.get("bold", True)),
+            italic=bool(data.get("italic", False)),
+            align=TextAlign(data.get("align", TextAlign.CENTER.value)),
+            stroke_color=str(data.get("stroke_color", "#000000")),
+            stroke_width=int(data.get("stroke_width", 0)),
+            shadow_enabled=bool(data.get("shadow_enabled", True)),
+            bg_opacity=float(data.get("bg_opacity", 0.72)),
+            letter_spacing=float(data.get("letter_spacing", 0.0)),
+            rotation_deg=float(data.get("rotation_deg", 0.0)),
         )
 
 
 @dataclass(frozen=True)
 class EvaluatedCallout:
-    """World-space evaluated callout transform and opacity at a timeline timestamp."""
+    """World-space evaluated callout transform, opacity, and text color at a timeline timestamp."""
 
     callout: CanvasCallout
     offset_x: float
     offset_y: float
     scale: float
     opacity: float
+    rotation_deg: float = 0.0
+    text_color: str = "#ffffff"
     attached: bool = False
 
     @property
     def transform(self) -> Transform:
-        return Transform(scale=self.scale, offset_x=self.offset_x, offset_y=self.offset_y)
+        rot = float(self.rotation_deg)
+        while rot > MAX_ROTATION_DEG:
+            rot -= 360.0
+        while rot < MIN_ROTATION_DEG:
+            rot += 360.0
+        return Transform(
+            scale=self.scale,
+            offset_x=self.offset_x,
+            offset_y=self.offset_y,
+            rotation_deg=rot,
+        )
 
 
 @dataclass
@@ -777,15 +932,26 @@ def _evaluate_keyframes_transform(
             scale=base_transform.scale,
             offset_x=base_transform.offset_x,
             offset_y=base_transform.offset_y,
+            rotation_deg=base_transform.rotation_deg,
         )
 
     local_t = float(timeline_time) - timeline_start
     if len(keyframes) == 1 or local_t <= keyframes[0].time_offset:
         first = keyframes[0]
-        return Transform(scale=first.scale, offset_x=first.offset_x, offset_y=first.offset_y)
+        return Transform(
+            scale=first.scale,
+            offset_x=first.offset_x,
+            offset_y=first.offset_y,
+            rotation_deg=first.rotation_deg,
+        )
     if local_t >= keyframes[-1].time_offset:
         last = keyframes[-1]
-        return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
+        return Transform(
+            scale=last.scale,
+            offset_x=last.offset_x,
+            offset_y=last.offset_y,
+            rotation_deg=last.rotation_deg,
+        )
 
     for idx in range(len(keyframes) - 1):
         k0 = keyframes[idx]
@@ -793,16 +959,27 @@ def _evaluate_keyframes_transform(
         if k0.time_offset <= local_t <= k1.time_offset:
             dt = k1.time_offset - k0.time_offset
             if dt <= 1e-9:
-                return Transform(scale=k1.scale, offset_x=k1.offset_x, offset_y=k1.offset_y)
+                return Transform(
+                    scale=k1.scale,
+                    offset_x=k1.offset_x,
+                    offset_y=k1.offset_y,
+                    rotation_deg=k1.rotation_deg,
+                )
             alpha = (local_t - k0.time_offset) / dt
             return Transform(
                 scale=k0.scale + (k1.scale - k0.scale) * alpha,
                 offset_x=k0.offset_x + (k1.offset_x - k0.offset_x) * alpha,
                 offset_y=k0.offset_y + (k1.offset_y - k0.offset_y) * alpha,
+                rotation_deg=k0.rotation_deg + (k1.rotation_deg - k0.rotation_deg) * alpha,
             )
 
     last = keyframes[-1]
-    return Transform(scale=last.scale, offset_x=last.offset_x, offset_y=last.offset_y)
+    return Transform(
+        scale=last.scale,
+        offset_x=last.offset_x,
+        offset_y=last.offset_y,
+        rotation_deg=last.rotation_deg,
+    )
 
 
 def _evaluate_keyframes_opacity(
@@ -858,7 +1035,12 @@ def evaluate_callout_local_transform(callout: CanvasCallout, timeline_time: floa
     """Evaluate a callout's local Transform at timeline_time via piecewise-linear keyframes."""
     return _evaluate_keyframes_transform(
         callout.keyframes,
-        Transform(scale=callout.scale, offset_x=callout.offset_x, offset_y=callout.offset_y),
+        Transform(
+            scale=callout.scale,
+            offset_x=callout.offset_x,
+            offset_y=callout.offset_y,
+            rotation_deg=callout.rotation_deg,
+        ),
         callout.timeline_start,
         timeline_time,
     )
@@ -872,6 +1054,43 @@ def evaluate_callout_local_opacity(callout: CanvasCallout, timeline_time: float)
         callout.timeline_start,
         timeline_time,
     )
+
+
+def callout_has_animated_text_color(callout: CanvasCallout) -> bool:
+    """Return True when the callout defines keyframes that transition across >= 2 distinct colors."""
+    colors = {kf.text_color for kf in callout.keyframes if kf.text_color is not None}
+    return len(colors) >= 2
+
+
+def evaluate_callout_text_color(callout: CanvasCallout, timeline_time: float) -> str:
+    """Evaluate a callout's RGB text color '#rrggbb' via linear interpolation of pinned colors."""
+    color_kfs = [kf for kf in callout.keyframes if kf.text_color is not None]
+    if not color_kfs:
+        return _normalize_optional_hex_rgb(callout.text_color) or "#ffffff"
+
+    local_t = float(timeline_time) - callout.timeline_start
+    if len(color_kfs) == 1 or local_t <= color_kfs[0].time_offset:
+        return str(color_kfs[0].text_color)
+    if local_t >= color_kfs[-1].time_offset:
+        return str(color_kfs[-1].text_color)
+
+    for idx in range(len(color_kfs) - 1):
+        k0 = color_kfs[idx]
+        k1 = color_kfs[idx + 1]
+        if k0.time_offset <= local_t <= k1.time_offset:
+            dt = k1.time_offset - k0.time_offset
+            if dt <= 1e-9:
+                return str(k1.text_color)
+            alpha = (local_t - k0.time_offset) / dt
+            r0, g0, b0 = parse_hex_rgb(str(k0.text_color))
+            r1, g1, b1 = parse_hex_rgb(str(k1.text_color))
+            return format_hex_rgb(
+                round(r0 + (r1 - r0) * alpha),
+                round(g0 + (g1 - g0) * alpha),
+                round(b0 + (b1 - b0) * alpha),
+            )
+
+    return str(color_kfs[-1].text_color)
 
 
 def is_clip_active_at_time(
@@ -922,12 +1141,13 @@ def evaluate_callout_state(
     project: Project,
     timeline_time: float,
 ) -> EvaluatedCallout | None:
-    """Evaluate callout world position, scale, and opacity at timeline_time, or None if inactive."""
+    """Evaluate callout world position, scale, rotation, opacity, and text color at timeline_time."""
     if not is_callout_active_at_time(callout, timeline_time):
         return None
 
     local_tf = evaluate_callout_local_transform(callout, timeline_time)
     local_op = evaluate_callout_local_opacity(callout, timeline_time)
+    eval_color = evaluate_callout_text_color(callout, timeline_time)
     resolved = resolve_callout_attachment(callout, project)
     if resolved is None:
         return EvaluatedCallout(
@@ -936,22 +1156,36 @@ def evaluate_callout_state(
             offset_y=local_tf.offset_y,
             scale=local_tf.scale,
             opacity=local_op,
+            rotation_deg=local_tf.rotation_deg,
+            text_color=eval_color,
             attached=False,
         )
 
     _track, clip = resolved
     clip_tf = evaluate_clip_transform(clip, timeline_time)
     clip_op = evaluate_clip_opacity(clip, timeline_time)
-    world_x = clip_tf.offset_x + local_tf.offset_x * clip_tf.scale
-    world_y = clip_tf.offset_y + local_tf.offset_y * clip_tf.scale
+    lx = local_tf.offset_x * clip_tf.scale
+    ly = local_tf.offset_y * clip_tf.scale
+    if abs(clip_tf.rotation_deg) > 1e-9:
+        theta = math.radians(clip_tf.rotation_deg)
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        world_x = clip_tf.offset_x + (lx * cos_t - ly * sin_t)
+        world_y = clip_tf.offset_y + (lx * sin_t + ly * cos_t)
+    else:
+        world_x = clip_tf.offset_x + lx
+        world_y = clip_tf.offset_y + ly
     eff_scale = max(1e-4, local_tf.scale * clip_tf.scale)
     eff_opacity = min(1.0, max(0.0, local_op * clip_op))
+    world_rotation = clip_tf.rotation_deg + local_tf.rotation_deg
     return EvaluatedCallout(
         callout=callout,
         offset_x=world_x,
         offset_y=world_y,
         scale=eff_scale,
         opacity=eff_opacity,
+        rotation_deg=world_rotation,
+        text_color=eval_color,
         attached=True,
     )
 

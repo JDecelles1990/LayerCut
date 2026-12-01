@@ -249,6 +249,7 @@ def export_project(
     prefer_nvenc: bool = True,
     ffmpeg_bin: str | Path | None = None,
     callout_images: Mapping[str, Path | str] | None = None,
+    callout_mask_images: Mapping[str, Path | str] | None = None,
 ) -> ExportResult:
     """Export a Project to MP4 using h264_nvenc when available with automatic libx264 fallback."""
     if cancel_event is not None and cancel_event.is_set():
@@ -296,6 +297,7 @@ def export_project(
             video_encoder=encoder,
             ffmpeg_bin=ffmpeg_exe,
             callout_images=callout_images,
+            callout_mask_images=callout_mask_images,
             clip_source_dims=clip_source_dims or None,
         )
         returncode, stderr_text = _run_ffmpeg_encode(

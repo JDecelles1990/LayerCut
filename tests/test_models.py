@@ -9,7 +9,15 @@ from pathlib import Path
 
 import pytest
 
+from layercut.core.editing import (
+    TextPreset,
+    add_callout,
+    apply_callout_text_preset,
+    clone_callout,
+    update_callout,
+)
 from layercut.core.models import (
+    DEFAULT_FONT_FAMILY,
     SCHEMA_VERSION,
     BlendMode,
     CalloutStyle,
@@ -23,6 +31,7 @@ from layercut.core.models import (
     Project,
     ResolutionPreset,
     SmoothSlowMoMode,
+    TextAlign,
     TimelineMarker,
     Track,
     TrackKind,
@@ -39,7 +48,8 @@ from layercut.core.models import (
     evaluate_clip_transform,
     resolve_callout_attachment,
 )
-from layercut.paths import ai_masks_dir, models_dir
+from layercut.paths import ai_masks_dir, fonts_dir, models_dir
+from layercut.preview.audio_player import audio_state_signature
 
 
 def test_project_json_round_trip(tmp_path: Path) -> None:
@@ -566,3 +576,221 @@ def test_expanded_color_grade_and_clip_speed_reverse_round_trip() -> None:
     assert clip_timeline_to_source_time(fwd, 0.0) == pytest.approx(1.0)
     assert clip_timeline_to_source_time(fwd, 0.75) == pytest.approx(2.5)
     assert clip_timeline_to_source_time(fwd, 1.5) == pytest.approx(4.0)
+
+
+def test_callout_typography_schema_presets_backwards_compat_and_audio_sig(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localapp"))
+    fdir = fonts_dir(ensure_exists=True)
+    assert fdir.is_dir() and fdir.name == "fonts" and fdir.parent.name == "LayerCut"
+
+    assert [s.value for s in CalloutStyle] == [
+        "pin_badge",
+        "story_pill",
+        "pointer_tag",
+        "text_clean",
+        "text_outline",
+        "text_box",
+        "text_neon",
+    ]
+    assert CalloutStyle.PIN_BADGE.is_text is False
+    assert CalloutStyle.TEXT_OUTLINE.is_text is True
+    assert [a.value for a in TextAlign] == ["left", "center", "right"]
+
+    # Validation bounds
+    CanvasCallout(font_size=8, stroke_width=0, bg_opacity=0.0, letter_spacing=-4.0)
+    CanvasCallout(font_size=200, stroke_width=16, bg_opacity=1.0, letter_spacing=20.0)
+    assert CanvasCallout(font_family="   ").font_family == DEFAULT_FONT_FAMILY
+
+    for bad_kw in (
+        {"font_size": 7},
+        {"font_size": 201},
+        {"stroke_width": -1},
+        {"stroke_width": 17},
+        {"bg_opacity": -0.1},
+        {"bg_opacity": 1.1},
+        {"letter_spacing": -4.5},
+        {"letter_spacing": 20.5},
+    ):
+        with pytest.raises(ValueError):
+            CanvasCallout(**bad_kw)
+
+    # Full round-trip + JSON persistence keeping SCHEMA_VERSION == 1
+    styled = CanvasCallout(
+        id="txt-1",
+        text="Line 1\nLine 2",
+        style=CalloutStyle.TEXT_NEON,
+        color="#22d3ee",
+        text_color="#ffffff",
+        font_size=140,
+        font_family="Impact",
+        bold=True,
+        italic=True,
+        align=TextAlign.RIGHT,
+        stroke_color="#111827",
+        stroke_width=8,
+        shadow_enabled=False,
+        bg_opacity=0.45,
+        letter_spacing=3.5,
+    )
+    rt = CanvasCallout.from_dict(styled.to_dict())
+    assert rt == styled
+
+    proj = Project(
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO)],
+        callouts=[styled],
+    )
+    out_json = tmp_path / "styled.lcut.json"
+    proj.save_json(out_json)
+    raw = json.loads(out_json.read_text(encoding="utf-8"))
+    assert raw["schema_version"] == 1
+    loaded = Project.load_json(out_json)
+    assert loaded == proj
+
+    # Legacy .lcut.json callout dict without typography keys loads cleanly
+    legacy = CanvasCallout.from_dict(
+        {
+            "id": "legacy-pin",
+            "text": "Legacy",
+            "style": "pin_badge",
+            "timeline_start": 0.0,
+            "duration": 2.0,
+        }
+    )
+    assert legacy.font_family == DEFAULT_FONT_FAMILY
+    assert legacy.bold is True
+    assert legacy.italic is False
+    assert legacy.align is TextAlign.CENTER
+    assert legacy.stroke_color == "#000000"
+    assert legacy.stroke_width == 0
+    assert legacy.shadow_enabled is True
+    assert legacy.bg_opacity == pytest.approx(0.72)
+    assert legacy.letter_spacing == pytest.approx(0.0)
+
+    # Presets, update_callout, clone_callout, and audio_state_signature invariance
+    sig0 = audio_state_signature(proj)
+    added = add_callout(
+        proj,
+        text="Title",
+        style=CalloutStyle.TEXT_BOX,
+        font_family="Georgia",
+        italic=True,
+        align=TextAlign.LEFT,
+        stroke_width=4,
+        bg_opacity=0.55,
+        letter_spacing=1.5,
+    )
+    assert added.bg_opacity == pytest.approx(0.55)
+    assert update_callout(proj, added.id, stroke_width=10, bold=False) is True
+    assert added.stroke_width == 10 and added.bold is False
+    cloned = clone_callout(added)
+    assert cloned.id != added.id and cloned.font_family == "Georgia" and cloned.stroke_width == 10
+
+    for preset in TextPreset:
+        apply_callout_text_preset(added, preset)
+    assert audio_state_signature(proj) == sig0
+
+
+def test_rotation_and_text_color_schema_interpolation_and_attachment(tmp_path: Path) -> None:
+    from layercut.core.models import (
+        MAX_ROTATION_DEG,
+        MIN_ROTATION_DEG,
+        Transform,
+        TransformKeyframe,
+        callout_has_animated_text_color,
+        evaluate_callout_state,
+        evaluate_callout_text_color,
+        evaluate_clip_transform,
+        format_hex_rgb,
+        parse_hex_rgb,
+    )
+    from layercut.preview.audio_player import audio_state_signature
+
+    assert parse_hex_rgb("#ff8040") == (255, 128, 64)
+    assert parse_hex_rgb("#0f8") == (0, 255, 136)
+    assert format_hex_rgb(255, 128, 64) == "#ff8040"
+
+    # Never modulo-clamp multi-turn angles within [-3600, 3600]
+    tf_spin = Transform(scale=1.0, offset_x=10.0, offset_y=-5.0, rotation_deg=720.0)
+    assert tf_spin.rotation_deg == pytest.approx(720.0)
+    with pytest.raises(ValueError):
+        Transform(rotation_deg=MAX_ROTATION_DEG + 1.0)
+    with pytest.raises(ValueError):
+        TransformKeyframe(time_offset=0.0, rotation_deg=MIN_ROTATION_DEG - 1.0)
+
+    # Legacy JSON omitting rotation_deg and text_color defaults cleanly under SCHEMA_VERSION = 1
+    legacy_kf = TransformKeyframe.from_dict({"time_offset": 0.5, "offset_x": 12.0, "scale": 1.2})
+    assert legacy_kf.rotation_deg == pytest.approx(0.0)
+    assert legacy_kf.text_color is None
+    legacy_tf = Transform.from_dict({"scale": 1.1, "offset_x": 3.0, "offset_y": 4.0})
+    assert legacy_tf.rotation_deg == pytest.approx(0.0)
+
+    parent_clip = Clip(
+        id="p1",
+        source_path="parent.mp4",
+        timeline_start=0.0,
+        duration=4.0,
+        transform=Transform(scale=2.0, offset_x=50.0, offset_y=20.0, rotation_deg=90.0),
+        keyframes=[
+            TransformKeyframe(time_offset=0.0, offset_x=50.0, offset_y=20.0, scale=2.0, rotation_deg=0.0),
+            TransformKeyframe(time_offset=2.0, offset_x=50.0, offset_y=20.0, scale=2.0, rotation_deg=180.0),
+        ],
+    )
+    assert evaluate_clip_transform(parent_clip, 1.0).rotation_deg == pytest.approx(90.0)
+
+    callout = CanvasCallout(
+        id="co-rot",
+        text="Spin & Tint",
+        timeline_start=0.0,
+        duration=4.0,
+        offset_x=100.0,
+        offset_y=0.0,
+        scale=0.5,
+        rotation_deg=15.0,
+        attached_clip_id="p1",
+        text_color="#ffffff",
+        keyframes=[
+            TransformKeyframe(
+                time_offset=0.0,
+                offset_x=100.0,
+                offset_y=0.0,
+                scale=0.5,
+                rotation_deg=0.0,
+                text_color="#ff0000",
+            ),
+            TransformKeyframe(
+                time_offset=2.0,
+                offset_x=100.0,
+                offset_y=0.0,
+                scale=0.5,
+                rotation_deg=30.0,
+                text_color="#00ff00",
+            ),
+        ],
+    )
+    assert callout_has_animated_text_color(callout) is True
+    assert evaluate_callout_text_color(callout, 0.0) == "#ff0000"
+    assert evaluate_callout_text_color(callout, 1.0) == "#808000"
+    assert evaluate_callout_text_color(callout, 2.0) == "#00ff00"
+
+    proj = Project(tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[parent_clip])], callouts=[callout])
+    st = evaluate_callout_state(callout, proj, 1.0)
+    assert st is not None
+    # At t=1.0: parent clip rotation = +90 deg clockwise, scale=2, local=(100,0) -> (0, +200) -> world (50, 220)
+    assert st.offset_x == pytest.approx(50.0, abs=1e-4)
+    assert st.offset_y == pytest.approx(220.0, abs=1e-4)
+    assert st.rotation_deg == pytest.approx(105.0, abs=1e-4)
+    assert st.text_color == "#808000"
+
+    sig0 = audio_state_signature(proj)
+    callout.rotation_deg = 45.0
+    callout.keyframes[1].text_color = "#0000ff"
+    parent_clip.transform.rotation_deg = -45.0
+    assert audio_state_signature(proj) == sig0
+
+    out_path = tmp_path / "rot_color.lcut.json"
+    proj.save_json(out_path)
+    loaded = Project.load_json(out_path)
+    assert loaded == proj

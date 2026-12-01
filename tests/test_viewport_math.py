@@ -187,3 +187,68 @@ def test_hit_test_callouts_top_down_and_attached_local_delta() -> None:
     nx, ny = canvas_delta_to_callout_local_offset(10.0, -5.0, 30.0, -15.0, 0.5)
     assert nx == pytest.approx(70.0)
     assert ny == pytest.approx(-35.0)
+
+
+def test_rotated_hit_testing_handles_and_unwrapped_drag() -> None:
+    from layercut.preview.viewport_math import (
+        ROTATION_HANDLE_STEM_PX,
+        compute_clip_canvas_rect,
+        compute_rotation_handle_points,
+        hit_test_rotation_handle,
+        snap_rotation_deg,
+        unwrap_rotation_delta_deg,
+    )
+
+    # Wide clip (scale=0.5 -> 640x360) rotated 90 deg -> becomes tall 360x640 around (640, 360)
+    clip = Clip(
+        id="c-rot",
+        source_path="rot.mp4",
+        timeline_start=0.0,
+        duration=3.0,
+        transform=Transform(scale=0.5, offset_x=0.0, offset_y=0.0, rotation_deg=90.0),
+    )
+    callout = CanvasCallout(
+        id="co-rot",
+        timeline_start=0.0,
+        duration=3.0,
+        offset_x=0.0,
+        offset_y=0.0,
+        scale=1.0,
+        rotation_deg=45.0,
+    )
+    proj = Project(
+        resolution=ResolutionPreset.HD_720P,
+        tracks=[Track(name="V1", kind=TrackKind.VIDEO, clips=[clip])],
+        callouts=[callout],
+    )
+    # Point (640 + 300, 360) was inside unrotated wide 640x360, outside tall 360x640!
+    assert hit_test_layers(940.0, 360.0, proj, 1.0, {"rot.mp4": (1280, 720)}) is None
+    # Point (640, 360 + 250) was outside unrotated 640x360 (|y-360|<=180), inside rotated 90 deg!
+    hit_layer = hit_test_layers(640.0, 610.0, proj, 1.0, {"rot.mp4": (1280, 720)})
+    assert hit_layer is not None and hit_layer[1].id == "c-rot"
+
+    # Rotated 45 deg callout (200x60) hits along its 45 deg diagonal
+    assert hit_test_callouts(640.0 + 50.0, 360.0 + 50.0, proj, 1.0, {"co-rot": (200, 60)}) is not None
+    assert hit_test_callouts(640.0 + 80.0, 360.0, proj, 1.0, {"co-rot": (200, 60)}) is None
+
+    # Rotation handle sits ROTATION_HANDLE_STEM_PX above rotated top-center
+    rect = compute_clip_canvas_rect(1280, 720, 1280, 720, clip.transform)
+    top_c, rot_h = compute_rotation_handle_points(rect, 90.0, stem_px=ROTATION_HANDLE_STEM_PX)
+    # Rotated +90 deg top-center goes right (+180px from center 640 -> 820) + 28px right = 848
+    assert top_c[0] == pytest.approx(640.0 + 180.0)
+    assert rot_h[0] == pytest.approx(640.0 + 180.0 + ROTATION_HANDLE_STEM_PX)
+    assert hit_test_rotation_handle(rot_h[0], rot_h[1], rect, 90.0) is True
+
+    # Corner handle hit-testing tracks rotated corner
+    tr_hit = hit_test_corner_handle(640.0 + 180.0, 360.0 + 320.0, rect, rotation_deg=90.0)
+    assert tr_hit is CornerHandle.TOP_RIGHT
+
+    # Unwrapped multi-turn delta crosses 180 -> -179 cleanly as +1 deg
+    assert unwrap_rotation_delta_deg(179.0, -179.0) == pytest.approx(2.0)
+    assert unwrap_rotation_delta_deg(-179.0, 179.0) == pytest.approx(-2.0)
+    assert snap_rotation_deg(37.0, step_deg=15.0, snap=True) == pytest.approx(30.0)
+
+    # Attached drag delta with 90 deg parent clip rotation
+    lx, ly = canvas_delta_to_callout_local_offset(0.0, 0.0, 0.0, 100.0, 0.5, 90.0)
+    assert lx == pytest.approx(200.0, abs=1e-4)
+    assert ly == pytest.approx(0.0, abs=1e-4)

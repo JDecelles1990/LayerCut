@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from layercut.core.media_probe import MediaInfo
 from layercut.core.models import (
+    DEFAULT_FONT_FAMILY,
     MAX_AUDIO_TRACKS,
     MAX_CLIP_SPEED,
+    MAX_LETTER_SPACING,
+    MAX_STROKE_WIDTH,
     MAX_VIDEO_TRACKS,
     MIN_CLIP_SPEED,
+    MIN_LETTER_SPACING,
     BlendMode,
     CalloutStyle,
     CanvasCallout,
@@ -22,6 +27,7 @@ from layercut.core.models import (
     Project,
     ResolutionPreset,
     SmoothSlowMoMode,
+    TextAlign,
     TimelineMarker,
     Track,
     TrackKind,
@@ -31,6 +37,7 @@ from layercut.core.models import (
     clip_source_span,
     evaluate_callout_local_opacity,
     evaluate_callout_local_transform,
+    evaluate_callout_text_color,
     evaluate_clip_opacity,
     evaluate_clip_transform,
     is_clip_active_at_time,
@@ -414,6 +421,8 @@ def split_clip_at_playhead(
                 offset_y=kf.offset_y,
                 scale=kf.scale,
                 opacity=kf.opacity,
+                rotation_deg=kf.rotation_deg,
+                text_color=kf.text_color,
             )
             for kf in orig_kfs
             if kf.time_offset <= left_duration + EPSILON
@@ -425,6 +434,8 @@ def split_clip_at_playhead(
                 offset_y=kf.offset_y,
                 scale=kf.scale,
                 opacity=kf.opacity,
+                rotation_deg=kf.rotation_deg,
+                text_color=kf.text_color,
             )
             for kf in orig_kfs
             if kf.time_offset >= left_duration - EPSILON
@@ -438,6 +449,7 @@ def split_clip_at_playhead(
                         offset_y=cut_tf.offset_y,
                         scale=cut_tf.scale,
                         opacity=cut_op,
+                        rotation_deg=cut_tf.rotation_deg,
                     )
                 )
             if not any(kf.time_offset <= EPSILON for kf in right_kfs):
@@ -449,6 +461,7 @@ def split_clip_at_playhead(
                         offset_y=cut_tf.offset_y,
                         scale=cut_tf.scale,
                         opacity=cut_op,
+                        rotation_deg=cut_tf.rotation_deg,
                     ),
                 )
         left_kfs.sort(key=lambda k: k.time_offset)
@@ -458,12 +471,14 @@ def split_clip_at_playhead(
                 scale=cut_tf.scale,
                 offset_x=cut_tf.offset_x,
                 offset_y=cut_tf.offset_y,
+                rotation_deg=cut_tf.rotation_deg,
             )
             clip.opacity = cut_op
         right_transform = Transform(
             scale=cut_tf.scale,
             offset_x=cut_tf.offset_x,
             offset_y=cut_tf.offset_y,
+            rotation_deg=cut_tf.rotation_deg,
         )
         right_opacity = cut_op
     else:
@@ -471,6 +486,7 @@ def split_clip_at_playhead(
             scale=clip.transform.scale,
             offset_x=clip.transform.offset_x,
             offset_y=clip.transform.offset_y,
+            rotation_deg=clip.transform.rotation_deg,
         )
         right_opacity = clip.opacity
 
@@ -670,7 +686,12 @@ def upsert_clip_keyframe(
 ) -> TransformKeyframe:
     """Insert or update an animation pin at timeline_time clamped to [0, clip.duration]."""
     tf = (
-        Transform(scale=transform.scale, offset_x=transform.offset_x, offset_y=transform.offset_y)
+        Transform(
+            scale=transform.scale,
+            offset_x=transform.offset_x,
+            offset_y=transform.offset_y,
+            rotation_deg=transform.rotation_deg,
+        )
         if transform is not None
         else evaluate_clip_transform(clip, timeline_time)
     )
@@ -680,7 +701,12 @@ def upsert_clip_keyframe(
         else evaluate_clip_opacity(clip, timeline_time)
     )
     local_t = min(clip.duration, max(0.0, float(timeline_time) - clip.timeline_start))
-    clip.transform = Transform(scale=tf.scale, offset_x=tf.offset_x, offset_y=tf.offset_y)
+    clip.transform = Transform(
+        scale=tf.scale,
+        offset_x=tf.offset_x,
+        offset_y=tf.offset_y,
+        rotation_deg=tf.rotation_deg,
+    )
     clip.opacity = op
 
     existing = find_clip_keyframe_at(
@@ -692,6 +718,7 @@ def upsert_clip_keyframe(
         existing.scale = tf.scale
         existing.offset_x = tf.offset_x
         existing.offset_y = tf.offset_y
+        existing.rotation_deg = tf.rotation_deg
         existing.opacity = op
         return existing
 
@@ -701,6 +728,7 @@ def upsert_clip_keyframe(
         offset_y=tf.offset_y,
         scale=tf.scale,
         opacity=op,
+        rotation_deg=tf.rotation_deg,
     )
     clip.keyframes.append(created)
     clip.keyframes.sort(key=lambda k: k.time_offset)
@@ -788,6 +816,16 @@ def add_callout(
     text_color: str = "#ffffff",
     font_size: int = 28,
     attached_clip_id: str | None = None,
+    font_family: str = DEFAULT_FONT_FAMILY,
+    bold: bool = True,
+    italic: bool = False,
+    align: TextAlign = TextAlign.CENTER,
+    stroke_color: str = "#000000",
+    stroke_width: int = 0,
+    shadow_enabled: bool = True,
+    bg_opacity: float = 0.72,
+    letter_spacing: float = 0.0,
+    rotation_deg: float = 0.0,
 ) -> CanvasCallout:
     """Create and append a CanvasCallout to project.callouts."""
     callout = CanvasCallout(
@@ -804,9 +842,112 @@ def add_callout(
         text_color=text_color,
         font_size=int(font_size),
         attached_clip_id=attached_clip_id,
+        font_family=font_family,
+        bold=bold,
+        italic=italic,
+        align=TextAlign(align),
+        stroke_color=stroke_color,
+        stroke_width=int(stroke_width),
+        shadow_enabled=shadow_enabled,
+        bg_opacity=float(bg_opacity),
+        letter_spacing=float(letter_spacing),
+        rotation_deg=float(rotation_deg),
     )
     project.callouts.append(callout)
     return callout
+
+
+class TextPreset(StrEnum):
+    """Curated one-click style presets for on-video text & callout overlays."""
+
+    VIRAL_BOLD = "viral_bold"
+    NEON_TITLE = "neon_title"
+    SUBTITLE_BAR = "subtitle_bar"
+    MINIMALIST = "minimalist"
+    PIN_BADGE = "pin_badge"
+
+
+TEXT_PRESETS: dict[TextPreset, dict[str, Any]] = {
+    TextPreset.VIRAL_BOLD: {
+        "style": CalloutStyle.TEXT_OUTLINE,
+        "font_family": "Impact",
+        "bold": True,
+        "italic": False,
+        "text_color": "#ffffff",
+        "stroke_color": "#000000",
+        "stroke_width": 6,
+        "shadow_enabled": True,
+        "letter_spacing": 1.0,
+    },
+    TextPreset.NEON_TITLE: {
+        "style": CalloutStyle.TEXT_NEON,
+        "font_family": "Bahnschrift",
+        "bold": True,
+        "italic": False,
+        "text_color": "#ffffff",
+        "color": "#22d3ee",
+        "stroke_width": 0,
+        "shadow_enabled": False,
+        "letter_spacing": 2.0,
+    },
+    TextPreset.SUBTITLE_BAR: {
+        "style": CalloutStyle.TEXT_BOX,
+        "font_family": "Segoe UI",
+        "bold": True,
+        "italic": False,
+        "text_color": "#ffffff",
+        "color": "#000000",
+        "stroke_width": 0,
+        "shadow_enabled": False,
+        "bg_opacity": 0.68,
+        "letter_spacing": 0.0,
+    },
+    TextPreset.MINIMALIST: {
+        "style": CalloutStyle.TEXT_CLEAN,
+        "font_family": "Segoe UI",
+        "bold": False,
+        "italic": False,
+        "text_color": "#ffffff",
+        "stroke_width": 0,
+        "shadow_enabled": True,
+        "letter_spacing": 0.5,
+    },
+    TextPreset.PIN_BADGE: {
+        "style": CalloutStyle.PIN_BADGE,
+        "font_family": "Segoe UI",
+        "bold": True,
+        "italic": False,
+        "color": "#f59e0b",
+        "text_color": "#ffffff",
+        "stroke_width": 0,
+        "shadow_enabled": True,
+        "letter_spacing": 0.0,
+    },
+}
+
+
+def apply_callout_text_preset(callout: CanvasCallout, preset: TextPreset | str) -> None:
+    """Apply a curated typography & style preset to callout in place."""
+    resolved = TextPreset(preset)
+    spec = TEXT_PRESETS[resolved]
+    callout.style = CalloutStyle(spec["style"])
+    callout.font_family = str(spec.get("font_family", DEFAULT_FONT_FAMILY))
+    callout.bold = bool(spec.get("bold", True))
+    callout.italic = bool(spec.get("italic", False))
+    if "color" in spec:
+        callout.color = str(spec["color"])
+    if "text_color" in spec:
+        callout.text_color = str(spec["text_color"])
+    if "stroke_color" in spec:
+        callout.stroke_color = str(spec["stroke_color"])
+    callout.stroke_width = int(spec.get("stroke_width", 0))
+    callout.shadow_enabled = bool(spec.get("shadow_enabled", True))
+    if "bg_opacity" in spec:
+        callout.bg_opacity = min(1.0, max(0.0, float(spec["bg_opacity"])))
+    callout.letter_spacing = min(
+        MAX_LETTER_SPACING,
+        max(MIN_LETTER_SPACING, float(spec.get("letter_spacing", 0.0))),
+    )
 
 
 def _trim_keyframes_left(
@@ -822,6 +963,10 @@ def _trim_keyframes_left(
     boundary_tf = evaluate_tf(target, new_start)
     boundary_op = evaluate_op(target, new_start)
     orig_kfs = list(keyframes)
+    has_color_pins = isinstance(target, CanvasCallout) and any(
+        kf.text_color is not None for kf in orig_kfs
+    )
+    boundary_color = evaluate_callout_text_color(target, new_start) if has_color_pins else None
     kept = [
         TransformKeyframe(
             time_offset=min(new_duration, max(0.0, kf.time_offset - delta)),
@@ -829,6 +974,8 @@ def _trim_keyframes_left(
             offset_y=kf.offset_y,
             scale=kf.scale,
             opacity=kf.opacity,
+            rotation_deg=kf.rotation_deg,
+            text_color=kf.text_color,
         )
         for kf in orig_kfs
         if -EPSILON <= (kf.time_offset - delta) <= new_duration + EPSILON
@@ -847,6 +994,8 @@ def _trim_keyframes_left(
                 offset_y=boundary_tf.offset_y,
                 scale=boundary_tf.scale,
                 opacity=boundary_op,
+                rotation_deg=boundary_tf.rotation_deg,
+                text_color=boundary_color,
             ),
         )
     if not kept:
@@ -856,6 +1005,9 @@ def _trim_keyframes_left(
             target.offset_x = boundary_tf.offset_x
             target.offset_y = boundary_tf.offset_y
             target.scale = boundary_tf.scale
+            target.rotation_deg = boundary_tf.rotation_deg
+            if boundary_color is not None:
+                target.text_color = boundary_color
         target.opacity = boundary_op
     kept.sort(key=lambda k: k.time_offset)
     return kept
@@ -872,6 +1024,14 @@ def _trim_keyframes_right(
     boundary_tf = evaluate_tf(target, timeline_start + new_duration)
     boundary_op = evaluate_op(target, timeline_start + new_duration)
     orig_kfs = list(keyframes)
+    has_color_pins = isinstance(target, CanvasCallout) and any(
+        kf.text_color is not None for kf in orig_kfs
+    )
+    boundary_color = (
+        evaluate_callout_text_color(target, timeline_start + new_duration)
+        if has_color_pins
+        else None
+    )
     kept = [
         TransformKeyframe(
             time_offset=min(new_duration, kf.time_offset),
@@ -879,6 +1039,8 @@ def _trim_keyframes_right(
             offset_y=kf.offset_y,
             scale=kf.scale,
             opacity=kf.opacity,
+            rotation_deg=kf.rotation_deg,
+            text_color=kf.text_color,
         )
         for kf in orig_kfs
         if kf.time_offset <= new_duration + EPSILON
@@ -895,6 +1057,8 @@ def _trim_keyframes_right(
                 offset_y=boundary_tf.offset_y,
                 scale=boundary_tf.scale,
                 opacity=boundary_op,
+                rotation_deg=boundary_tf.rotation_deg,
+                text_color=boundary_color,
             )
         )
     if not kept:
@@ -904,6 +1068,9 @@ def _trim_keyframes_right(
             target.offset_x = boundary_tf.offset_x
             target.offset_y = boundary_tf.offset_y
             target.scale = boundary_tf.scale
+            target.rotation_deg = boundary_tf.rotation_deg
+            if boundary_color is not None:
+                target.text_color = boundary_color
         target.opacity = boundary_op
     kept.sort(key=lambda k: k.time_offset)
     return kept
@@ -936,11 +1103,17 @@ def upsert_callout_keyframe(
     transform: Transform | None = None,
     *,
     opacity: float | None = None,
+    text_color: str | None = None,
     tolerance_sec: float = 1e-3,
 ) -> TransformKeyframe:
     """Insert or update a callout animation pin at timeline_time clamped to [0, callout.duration]."""
     tf = (
-        Transform(scale=transform.scale, offset_x=transform.offset_x, offset_y=transform.offset_y)
+        Transform(
+            scale=transform.scale,
+            offset_x=transform.offset_x,
+            offset_y=transform.offset_y,
+            rotation_deg=transform.rotation_deg,
+        )
         if transform is not None
         else evaluate_callout_local_transform(callout, timeline_time)
     )
@@ -950,21 +1123,33 @@ def upsert_callout_keyframe(
         else evaluate_callout_local_opacity(callout, timeline_time)
     )
     local_t = min(callout.duration, max(0.0, float(timeline_time) - callout.timeline_start))
-    callout.offset_x = tf.offset_x
-    callout.offset_y = tf.offset_y
-    callout.scale = tf.scale
-    callout.opacity = op
-
     existing = find_callout_keyframe_at(
         callout,
         callout.timeline_start + local_t,
         tolerance_sec=max(0.0, float(tolerance_sec)),
     )
+    if text_color is not None:
+        effective_color = str(text_color)
+    elif existing is not None and existing.text_color is not None:
+        effective_color = existing.text_color
+    else:
+        effective_color = evaluate_callout_text_color(callout, timeline_time)
+
+    callout.offset_x = tf.offset_x
+    callout.offset_y = tf.offset_y
+    callout.scale = tf.scale
+    callout.rotation_deg = tf.rotation_deg
+    callout.opacity = op
+    if text_color is not None:
+        callout.text_color = effective_color
+
     if existing is not None:
         existing.scale = tf.scale
         existing.offset_x = tf.offset_x
         existing.offset_y = tf.offset_y
+        existing.rotation_deg = tf.rotation_deg
         existing.opacity = op
+        existing.text_color = effective_color
         return existing
 
     created = TransformKeyframe(
@@ -973,6 +1158,8 @@ def upsert_callout_keyframe(
         offset_y=tf.offset_y,
         scale=tf.scale,
         opacity=op,
+        rotation_deg=tf.rotation_deg,
+        text_color=effective_color,
     )
     callout.keyframes.append(created)
     callout.keyframes.sort(key=lambda k: k.time_offset)
@@ -991,12 +1178,15 @@ def remove_callout_keyframe_at(
         return False
     current_tf = evaluate_callout_local_transform(callout, timeline_time)
     current_op = evaluate_callout_local_opacity(callout, timeline_time)
+    current_color = evaluate_callout_text_color(callout, timeline_time)
     callout.keyframes = [kf for kf in callout.keyframes if kf is not target]
     if not callout.keyframes:
         callout.offset_x = current_tf.offset_x
         callout.offset_y = current_tf.offset_y
         callout.scale = current_tf.scale
+        callout.rotation_deg = current_tf.rotation_deg
         callout.opacity = current_op
+        callout.text_color = current_color
     return True
 
 
@@ -1034,16 +1224,19 @@ def clear_clip_keyframes(clip: Clip, timeline_time: float) -> bool:
 
 
 def clear_callout_keyframes(callout: CanvasCallout, timeline_time: float) -> bool:
-    """Clear all keyframes on callout while preserving its evaluated local Transform and opacity."""
+    """Clear all keyframes on callout while preserving its evaluated local Transform, opacity, and text color."""
     if not callout.keyframes:
         return False
     tf = evaluate_callout_local_transform(callout, timeline_time)
     op = evaluate_callout_local_opacity(callout, timeline_time)
+    color = evaluate_callout_text_color(callout, timeline_time)
     callout.keyframes = []
     callout.offset_x = tf.offset_x
     callout.offset_y = tf.offset_y
     callout.scale = tf.scale
+    callout.rotation_deg = tf.rotation_deg
     callout.opacity = op
+    callout.text_color = color
     return True
 
 
@@ -1058,12 +1251,22 @@ def update_callout(
     offset_y: float | None = None,
     scale: float | None = None,
     opacity: float | None = None,
+    rotation_deg: float | None = None,
     blend_mode: BlendMode | str | None = None,
     style: CalloutStyle | str | None = None,
     color: str | None = None,
     text_color: str | None = None,
     font_size: int | None = None,
     attached_clip_id: Any = _UNSET,
+    font_family: str | None = None,
+    bold: bool | None = None,
+    italic: bool | None = None,
+    align: TextAlign | str | None = None,
+    stroke_color: str | None = None,
+    stroke_width: int | None = None,
+    shadow_enabled: bool | None = None,
+    bg_opacity: float | None = None,
+    letter_spacing: float | None = None,
 ) -> bool:
     """Update fields on callout_id in place; return True if found."""
     callout = find_callout(project, callout_id)
@@ -1098,6 +1301,8 @@ def update_callout(
         callout.scale = new_scale
     if opacity is not None:
         callout.opacity = min(1.0, max(0.0, float(opacity)))
+    if rotation_deg is not None:
+        callout.rotation_deg = max(-3600.0, min(3600.0, float(rotation_deg)))
     if blend_mode is not None:
         callout.blend_mode = BlendMode(blend_mode)
     if style is not None:
@@ -1110,6 +1315,27 @@ def update_callout(
         callout.font_size = min(200, max(8, int(font_size)))
     if attached_clip_id is not _UNSET:
         callout.attached_clip_id = str(attached_clip_id) if attached_clip_id else None
+    if font_family is not None:
+        cleaned = str(font_family).strip()
+        callout.font_family = cleaned or DEFAULT_FONT_FAMILY
+    if bold is not None:
+        callout.bold = bool(bold)
+    if italic is not None:
+        callout.italic = bool(italic)
+    if align is not None:
+        callout.align = TextAlign(align)
+    if stroke_color is not None and str(stroke_color).strip():
+        callout.stroke_color = str(stroke_color).strip()
+    if stroke_width is not None:
+        callout.stroke_width = min(MAX_STROKE_WIDTH, max(0, int(stroke_width)))
+    if shadow_enabled is not None:
+        callout.shadow_enabled = bool(shadow_enabled)
+    if bg_opacity is not None:
+        callout.bg_opacity = min(1.0, max(0.0, float(bg_opacity)))
+    if letter_spacing is not None:
+        callout.letter_spacing = min(
+            MAX_LETTER_SPACING, max(MIN_LETTER_SPACING, float(letter_spacing))
+        )
     return True
 
 

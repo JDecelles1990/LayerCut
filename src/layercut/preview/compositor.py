@@ -36,6 +36,7 @@ class LayerFrame:
     color_grade: ColorGrade = field(default_factory=ColorGrade)
     video_fx: VideoFx = field(default_factory=VideoFx)
     clip_time_sec: float = 0.0
+    tint_rgba: tuple[float, float, float, float] | None = None
 
 
 def compute_glitch_bucket(clip_time_sec: float) -> int:
@@ -396,6 +397,191 @@ def _gaussian_blur_separable_2d(mask: np.ndarray, sigma: float) -> np.ndarray:
     return vert
 
 
+def _apply_tint_rgba(
+    rgba: np.ndarray,
+    tint_rgba: tuple[float, float, float, float] | None,
+) -> np.ndarray:
+    """Multiply normalized RGBA tint factors onto source RGBA if non-identity."""
+    if tint_rgba is None:
+        return rgba
+    tr, tg, tb, ta = (float(tint_rgba[0]), float(tint_rgba[1]), float(tint_rgba[2]), float(tint_rgba[3]))
+    if (
+        abs(tr - 1.0) < 1e-6
+        and abs(tg - 1.0) < 1e-6
+        and abs(tb - 1.0) < 1e-6
+        and abs(ta - 1.0) < 1e-6
+    ):
+        return rgba
+    arr = np.asarray(rgba)
+    f = arr.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else np.array(arr, dtype=np.float32, copy=True)
+    tint = np.array([tr, tg, tb, ta], dtype=np.float32)
+    return np.clip(f * tint[None, None, :], 0.0, 1.0)
+
+
+def _sample_rgba_bilinear_grid(
+    rgba: np.ndarray,
+    clip_u: np.ndarray,
+    clip_v: np.ndarray,
+    in_bounds: np.ndarray,
+) -> np.ndarray:
+    """Sample HxWx4 RGBA with GL_LINEAR + GL_CLAMP_TO_EDGE semantics inside in_bounds."""
+    arr = np.asarray(rgba)
+    src_h, src_w = arr.shape[:2]
+    src_f = arr.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else np.asarray(arr, dtype=np.float32)
+    xs = np.clip(clip_u * float(src_w) - 0.5, 0.0, max(0, src_w - 1))
+    ys = np.clip(clip_v * float(src_h) - 0.5, 0.0, max(0, src_h - 1))
+    x0 = np.floor(xs).astype(np.int32)
+    y0 = np.floor(ys).astype(np.int32)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    wx = (xs - x0)[..., None]
+    wy = (ys - y0)[..., None]
+    top = src_f[y0, x0] * (1.0 - wx) + src_f[y0, x1] * wx
+    bot = src_f[y1, x0] * (1.0 - wx) + src_f[y1, x1] * wx
+    sampled = top * (1.0 - wy) + bot * wy
+    sampled[~in_bounds] = 0.0
+    return sampled
+
+
+def _sample_gray_bilinear_grid(
+    gray: np.ndarray,
+    clip_u: np.ndarray,
+    clip_v: np.ndarray,
+    in_bounds: np.ndarray,
+) -> np.ndarray:
+    """Sample HxW grayscale matte with GL_LINEAR + GL_CLAMP_TO_EDGE inside in_bounds."""
+    arr = gray[..., 0] if gray.ndim == 3 else gray
+    src_h, src_w = arr.shape[:2]
+    src_f = arr.astype(np.float32) / 255.0 if arr.dtype == np.uint8 else np.asarray(arr, dtype=np.float32)
+    xs = np.clip(clip_u * float(src_w) - 0.5, 0.0, max(0, src_w - 1))
+    ys = np.clip(clip_v * float(src_h) - 0.5, 0.0, max(0, src_h - 1))
+    x0 = np.floor(xs).astype(np.int32)
+    y0 = np.floor(ys).astype(np.int32)
+    x1 = np.minimum(x0 + 1, src_w - 1)
+    y1 = np.minimum(y0 + 1, src_h - 1)
+    wx = xs - x0
+    wy = ys - y0
+    top = src_f[y0, x0] * (1.0 - wx) + src_f[y0, x1] * wx
+    bot = src_f[y1, x0] * (1.0 - wx) + src_f[y1, x1] * wx
+    sampled = top * (1.0 - wy) + bot * wy
+    sampled[~in_bounds] = 0.0
+    return sampled
+
+
+def _composite_rotated_layer_cpu(
+    base_rgb: np.ndarray,
+    src_rgba: np.ndarray,
+    layer: LayerFrame,
+    placement: LayerPlacement,
+    canvas_w: int,
+    out_w: int,
+    out_h: int,
+) -> None:
+    """Composite a single rotated layer onto base_rgb in-place matching GLSL 330."""
+    cx = (placement.u0 + 0.5 * placement.u_size) * out_w
+    cy = (placement.v0 + 0.5 * placement.v_size) * out_h
+    dw_f = max(1e-6, placement.u_size * out_w)
+    dh_f = max(1e-6, placement.v_size * out_h)
+
+    theta = math.radians(float(layer.transform.rotation_deg))
+    cos_t = math.cos(theta)
+    sin_t = math.sin(theta)
+    hx = 0.5 * dw_f
+    hy = 0.5 * dh_f
+    aabb_hx = abs(hx * cos_t) + abs(hy * sin_t)
+    aabb_hy = abs(hx * sin_t) + abs(hy * cos_t)
+
+    cutout = layer.cutout
+    cutout_active = (
+        cutout is not None
+        and cutout.enabled
+        and layer.matte is not None
+        and layer.matte.size > 0
+        and (cutout.remove_background or cutout.outline_enabled)
+    )
+    outline_active = bool(cutout_active and cutout is not None and cutout.outline_enabled)
+
+    margin = 1
+    rim_steps = 0
+    glow_sigma = 0.0
+    if outline_active and cutout is not None:
+        px_scale = out_w / float(max(1, canvas_w))
+        rim_steps = max(1, int(round(cutout.outline_thickness * px_scale)))
+        glow_sigma = (cutout.outline_glow * px_scale) * 0.5
+        glow_rad = min(48, max(1, int(math.ceil(3.0 * glow_sigma)))) if glow_sigma > 0.05 else 0
+        margin = rim_steps + 2 + glow_rad + 2
+
+    roi_x0 = max(0, int(math.floor(cx - aabb_hx)) - margin)
+    roi_y0 = max(0, int(math.floor(cy - aabb_hy)) - margin)
+    roi_x1 = min(out_w, int(math.ceil(cx + aabb_hx)) + margin)
+    roi_y1 = min(out_h, int(math.ceil(cy + aabb_hy)) + margin)
+    if roi_x0 >= roi_x1 or roi_y0 >= roi_y1:
+        return
+
+    xs = (np.arange(roi_x0, roi_x1, dtype=np.float32) + 0.5) - np.float32(cx)
+    ys = (np.arange(roi_y0, roi_y1, dtype=np.float32) + 0.5) - np.float32(cy)
+    dx_g = xs[None, :]
+    dy_g = ys[:, None]
+
+    lx = dx_g * np.float32(cos_t) + dy_g * np.float32(sin_t)
+    ly = -dx_g * np.float32(sin_t) + dy_g * np.float32(cos_t)
+    clip_u = np.float32(0.5) + lx / np.float32(dw_f)
+    clip_v = np.float32(0.5) + ly / np.float32(dh_f)
+    in_bounds = (clip_u >= 0.0) & (clip_u <= 1.0) & (clip_v >= 0.0) & (clip_v <= 1.0)
+
+    sampled_rgba = _sample_rgba_bilinear_grid(src_rgba, clip_u, clip_v, in_bounds)
+
+    if outline_active and cutout is not None and layer.matte is not None:
+        sampled_matte = _sample_gray_bilinear_grid(layer.matte, clip_u, clip_v, in_bounds)
+        lo = float(cutout.matte_threshold) - 0.1
+        placed_rgb = sampled_rgba[..., :3]
+        placed_src_a = sampled_rgba[..., 3]
+        subj_a = np.where(
+            in_bounds,
+            np.clip((sampled_matte - lo) * 5.0, 0.0, 1.0) * placed_src_a,
+            0.0,
+        ).astype(np.float32)
+
+        dilated = _dilate_octagon_2d(subj_a, rim_steps)
+        rim_mask = _gaussian_blur_separable_2d(dilated, 0.85)
+        if glow_sigma > 0.05:
+            glow_mask = _gaussian_blur_separable_2d(rim_mask, glow_sigma)
+            outline_raw = np.clip(rim_mask + glow_mask * 0.85 * (1.0 - rim_mask), 0.0, 1.0)
+        else:
+            outline_raw = rim_mask
+
+        outline_a = outline_raw * float(cutout.outline_opacity)
+        outline_rgb = np.array(parse_hex_rgb_norm(cutout.outline_color), dtype=np.float32)
+        bg_a = np.zeros_like(placed_src_a) if cutout.remove_background else placed_src_a
+        a1 = outline_a + bg_a * (1.0 - outline_a)
+        c1_premul = (
+            outline_rgb[None, None, :] * outline_a[..., None]
+            + placed_rgb * (bg_a * (1.0 - outline_a))[..., None]
+        )
+        layer_a = subj_a + a1 * (1.0 - subj_a)
+        layer_premul = placed_rgb * subj_a[..., None] + c1_premul * (1.0 - subj_a)[..., None]
+        layer_rgb = layer_premul / np.maximum(layer_a[..., None], 1e-6)
+
+        eff_alpha = np.clip(layer_a[..., None] * float(layer.opacity), 0.0, 1.0)
+        base_region = base_rgb[roi_y0:roi_y1, roi_x0:roi_x1]
+        blended = np.clip(blend_rgb_numpy(base_region, layer_rgb, layer.blend_mode), 0.0, 1.0)
+        base_region[:] = (1.0 - eff_alpha) * base_region + eff_alpha * blended
+        return
+
+    top_rgb = sampled_rgba[..., :3]
+    raw_alpha = sampled_rgba[..., 3:4]
+    if cutout_active and cutout is not None and cutout.remove_background and layer.matte is not None:
+        sampled_matte = _sample_gray_bilinear_grid(layer.matte, clip_u, clip_v, in_bounds)
+        lo = float(cutout.matte_threshold) - 0.1
+        subj_a = np.clip((sampled_matte - lo) * 5.0, 0.0, 1.0)[..., None]
+        raw_alpha = raw_alpha * subj_a
+
+    alpha = np.clip(raw_alpha * float(layer.opacity), 0.0, 1.0)
+    base_region = base_rgb[roi_y0:roi_y1, roi_x0:roi_x1]
+    blended = np.clip(blend_rgb_numpy(base_region, top_rgb, layer.blend_mode), 0.0, 1.0)
+    base_region[:] = (1.0 - alpha) * base_region + alpha * blended
+
+
 def composite_layers_cpu(
     layers: Sequence[LayerFrame],
     canvas_size: tuple[int, int],
@@ -419,6 +605,7 @@ def composite_layers_cpu(
             layer.video_fx,
             layer.clip_time_sec,
         )
+        src_rgba = _apply_tint_rgba(src_rgba, layer.tint_rgba)
         src_h, src_w = src_rgba.shape[:2]
         placement = compute_layer_placement(
             src_w,
@@ -428,6 +615,18 @@ def composite_layers_cpu(
             layer.transform,
             fit_to_canvas=layer.fit_to_canvas,
         )
+
+        if abs(float(layer.transform.rotation_deg)) >= 1e-4:
+            _composite_rotated_layer_cpu(
+                base_rgb,
+                src_rgba,
+                layer,
+                placement,
+                canvas_w,
+                out_w,
+                out_h,
+            )
+            continue
 
         x0 = int(round(placement.u0 * out_w))
         y0 = int(round(placement.v0 * out_h))

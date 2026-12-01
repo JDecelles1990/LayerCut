@@ -57,6 +57,7 @@ from layercut.core.editing import (
     trim_clip_left,
     trim_clip_right,
     update_marker,
+    upsert_callout_keyframe,
     upsert_clip_keyframe,
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
@@ -70,8 +71,12 @@ from layercut.core.models import (
     TrackKind,
     TransformKeyframe,
     clip_source_span,
+    evaluate_callout_local_opacity,
+    evaluate_callout_local_transform,
+    evaluate_callout_text_color,
     evaluate_clip_opacity,
     evaluate_clip_transform,
+    is_callout_active_at_time,
     is_clip_active_at_time,
 )
 from layercut.preview.waveform import WaveformCache, WaveformPeaks
@@ -505,8 +510,13 @@ class _TimelineCanvas(QWidget):
             painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
             painter.setPen(QColor("#fbbf24"))
             callout_count = len(project.callouts) if project is not None else 0
-            header_lbl = f"Callouts ({callout_count})" if callout_count else "Callouts"
-            painter.drawText(12, int(ctop + 20), header_lbl)
+            header_lbl = f"Text & Callouts ({callout_count})" if callout_count else "Text & Callouts"
+            elided_hdr = painter.fontMetrics().elidedText(
+                header_lbl,
+                Qt.TextElideMode.ElideRight,
+                max(24, int(header_w - 16)),
+            )
+            painter.drawText(12, int(ctop + 20), elided_hdr)
 
             if project is not None and project.callouts:
                 c_clip_top = max(float(RULER_HEIGHT_PX), ctop)
@@ -535,7 +545,8 @@ class _TimelineCanvas(QWidget):
 
                         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
                         painter.setPen(QColor("#ffffff"))
-                        prefix = "📎 " if callout.attached_clip_id else "📍 "
+                        prefix = "📎 " if callout.attached_clip_id else ("T " if callout.style.is_text else "📍 ")
+                        compact_text = " ".join(callout.text.split())
                         ctext_rect = (
                             crect.adjusted(6.0, 1.0, -6.0, -7.0)
                             if callout.keyframes
@@ -544,7 +555,7 @@ class _TimelineCanvas(QWidget):
                         painter.drawText(
                             ctext_rect,
                             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                            f"{prefix}{callout.text}",
+                            f"{prefix}{compact_text}",
                         )
 
                         if callout.keyframes:
@@ -1703,27 +1714,82 @@ class TimelineWidget(QFrame):
                         return True
         return False
 
+    def _find_pin_target_callout(self) -> CanvasCallout | None:
+        if self._project is None or self._selected_callout_id is None:
+            return None
+        callout = find_callout(self._project, self._selected_callout_id)
+        if callout is None:
+            return None
+        if is_callout_active_at_time(callout, self._playhead_sec):
+            return callout
+        return None
+
     def _refresh_pin_button_state(self) -> None:
-        target = self._find_pin_target_clip()
-        self._add_pin_btn.setEnabled(target is not None)
-        if target is None:
+        callout_target = self._find_pin_target_callout()
+        target = None if callout_target is not None else self._find_pin_target_clip()
+        self._add_pin_btn.setEnabled(callout_target is not None or target is not None)
+        if callout_target is not None:
             self._add_pin_btn.setToolTip(
-                "Move playhead over a visible video clip to add an animation pin (K)"
+                "Drop or update an animation pin on selected Text/Callout "
+                "(Position, Size, Rotation, Opacity & Text Color) at playhead (K)"
+            )
+        elif target is None:
+            self._add_pin_btn.setToolTip(
+                "Move playhead over a visible video clip or selected text overlay to add an animation pin (K)"
             )
         else:
             track, _clip = target
             self._add_pin_btn.setToolTip(
-                f"Drop or update an animation pin on {track.name} (Position, Size & Opacity) at playhead (K)"
+                f"Drop or update an animation pin on {track.name} "
+                f"(Position, Size, Rotation & Opacity) at playhead (K)"
             )
         self._beats_btn.setEnabled(bool(not self._beat_sync_busy and self._has_any_audio_clip()))
 
     def add_animation_pin_at_playhead(self) -> bool:
-        """Auto-select topmost visible active video clip if needed and pin Pos, Scale, and Opacity."""
+        """Pin active selected callout or topmost visible active video clip at playhead."""
         if self._project is None:
             return False
+        callout_target = self._find_pin_target_callout()
+        if callout_target is not None:
+            before = self._project.to_dict()
+            before_sel = self._selected_callout_id
+            tol = 0.5 / float(max(1, self._project.fps))
+            local_tf = evaluate_callout_local_transform(callout_target, self._playhead_sec)
+            local_op = evaluate_callout_local_opacity(callout_target, self._playhead_sec)
+            eval_color = evaluate_callout_text_color(callout_target, self._playhead_sec)
+            upsert_callout_keyframe(
+                callout_target,
+                self._playhead_sec,
+                local_tf,
+                opacity=local_op,
+                text_color=eval_color,
+                tolerance_sec=tol,
+            )
+            after = self._project.to_dict()
+            self.select_callout(callout_target.id)
+            if after != before:
+                self.commit_live_mutation(
+                    before,
+                    after,
+                    before_sel,
+                    callout_target.id,
+                    "Pin callout animation",
+                )
+            else:
+                self.sync_zoom_and_scroll()
+                self.liveRefreshRequested.emit()
+            tc_str = format_timecode(self._playhead_sec, self._project.fps)
+            self.statusMessage.emit(
+                f"Pinned Text/Callout @ {tc_str} — Rot {local_tf.rotation_deg:.1f}°, "
+                f"Scale {local_tf.scale * 100.0:.0f}%, Color {eval_color}"
+            )
+            return True
+
         target = self._find_pin_target_clip()
         if target is None:
-            self.statusMessage.emit("Move playhead over a visible video clip to add an animation pin")
+            self.statusMessage.emit(
+                "Move playhead over a visible video clip or selected text overlay to add an animation pin"
+            )
             return False
         track, clip = target
         before = self._project.to_dict()
@@ -1755,7 +1821,7 @@ class TimelineWidget(QFrame):
         self.statusMessage.emit(
             f"Pinned {track.name} @ {tc_str} — Pos ({int(round(eval_tf.offset_x))}, "
             f"{int(round(eval_tf.offset_y))}), Scale {eval_tf.scale * 100.0:.0f}%, "
-            f"Opacity {eval_op * 100.0:.0f}%"
+            f"Rot {eval_tf.rotation_deg:.1f}°, Opacity {eval_op * 100.0:.0f}%"
         )
         return True
 

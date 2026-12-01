@@ -935,3 +935,109 @@ def test_glsl_330_color_grade_and_capcut_fx_parity_asymmetric_with_cutout_and_gl
         assert renderer._fx_fbo_a is None and renderer._fx_fbo_b is None
         ctx.doneCurrent()
         surface.destroy()
+
+
+@pytest.mark.parametrize("canvas_size", [(1280, 720), (720, 1280)])
+def test_rotated_layers_cutout_and_tint_glsl_cpu_parity(
+    canvas_size: tuple[int, int],
+) -> None:
+    QSurfaceFormat.setDefaultFormat(opengl_33_surface_format())
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+
+    ctx = QOpenGLContext()
+    ctx.setFormat(opengl_33_surface_format())
+    if not ctx.create():
+        pytest.skip("OpenGL 3.3 Core context unavailable in this environment")
+
+    surface = QOffscreenSurface()
+    surface.setFormat(ctx.format())
+    surface.create()
+    if not surface.isValid() or not ctx.makeCurrent(surface):
+        surface.destroy()
+        pytest.skip("Could not make offscreen OpenGL 3.3 Core context current")
+
+    renderer = GLCompositorRenderer()
+    try:
+        if not renderer.initialize():
+            pytest.skip("OpenGL 3.3 shader compilation unavailable")
+        gl = ctx.functions()
+        base_img = np.zeros((180, 320, 4), dtype=np.uint8)
+        base_img[..., :3] = (20, 30, 50)
+        base_img[..., 3] = 255
+        base_layer = LayerFrame(rgba=base_img, blend_mode=BlendMode.NORMAL, opacity=1.0)
+
+        fg = np.zeros((180, 240, 4), dtype=np.uint8)
+        fg[20:160, 20:220, :3] = (220, 90, 40)
+        fg[20:160, 20:220, 3] = 255
+
+        matte = np.zeros((180, 240), dtype=np.uint8)
+        matte[45:135, 65:175] = 255
+
+        white_glyphs = np.zeros((64, 160, 4), dtype=np.uint8)
+        white_glyphs[16:48, 24:136, :3] = 255
+        white_glyphs[16:48, 24:136, 3] = 255
+
+        cw, ch = canvas_size
+        rw, rh = (320, 180) if cw > ch else (180, 320)
+
+        cases = [
+            (
+                "rot_35",
+                [
+                    base_layer,
+                    LayerFrame(
+                        rgba=fg,
+                        transform=Transform(scale=0.65, offset_x=15.0, offset_y=-10.0, rotation_deg=35.0),
+                    ),
+                ],
+            ),
+            (
+                "rot_cutout_outline",
+                [
+                    base_layer,
+                    LayerFrame(
+                        rgba=fg,
+                        matte=matte,
+                        transform=Transform(scale=0.7, rotation_deg=-25.0),
+                        cutout=CutoutEffect(
+                            enabled=True,
+                            remove_background=True,
+                            matte_path="m.mp4",
+                            outline_enabled=True,
+                            outline_color="#00f5ff",
+                            outline_thickness=4,
+                            outline_glow=6,
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "rot_tint_callout",
+                [
+                    base_layer,
+                    LayerFrame(
+                        rgba=white_glyphs,
+                        fit_to_canvas=False,
+                        transform=Transform(scale=1.2, offset_x=-10.0, offset_y=20.0, rotation_deg=22.0),
+                        tint_rgba=(0.0, 1.0, 0.5, 1.0),
+                    ),
+                ],
+            ),
+        ]
+
+        for label, layers in cases:
+            fbo = renderer.render_to_fbo(layers, canvas_size, render_size=(rw, rh))
+            assert fbo is not None
+            assert gl.glGetError() == 0, f"OpenGL error on {label}"
+            gl_rgba = renderer.readback_rgba(fbo)
+            cpu_rgba = composite_layers_cpu(layers, canvas_size, render_size=(rw, rh))
+            mae = float(
+                np.abs(gl_rgba[..., :3].astype(np.float32) - cpu_rgba[..., :3].astype(np.float32)).mean()
+            )
+            assert mae < 2.2, f"GLSL vs CPU rotated parity failed ({label} {canvas_size}): MAE={mae:.3f}"
+    finally:
+        renderer.cleanup()
+        ctx.doneCurrent()
+        surface.destroy()

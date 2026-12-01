@@ -38,15 +38,18 @@ from layercut.core.editing import (
 )
 from layercut.core.media_probe import IMAGE_EXTENSIONS, MediaInfo
 from layercut.core.models import (
+    CalloutStyle,
     Clip,
     CutoutMode,
     Project,
     ResolutionPreset,
+    TextAlign,
     TrackKind,
     TrackerMode,
     evaluate_clip_opacity,
     is_clip_active_at_time,
 )
+from layercut.preview.callout_renderer import load_custom_fonts
 from layercut.preview.viewport_math import hit_test_layers
 from layercut.ui.demo_project import DemoSynthesisWorker
 from layercut.ui.export_dialog import ExportDialog
@@ -70,6 +73,7 @@ class MainWindow(QMainWindow):
         self._temp_demo_dirs: list[Path] = []
         self._demo_worker: DemoSynthesisWorker | None = None
         self._undo_stack = QUndoStack(self)
+        load_custom_fonts()
 
         self._media_bin = MediaBinWidget(self)
         self._preview_panel = PreviewPanel(self)
@@ -209,6 +213,10 @@ class MainWindow(QMainWindow):
 
         timeline_menu.addSeparator()
 
+        add_text_act = QAction("Add Text Overlay (T)", self)
+        add_text_act.triggered.connect(self._on_add_text_requested)
+        timeline_menu.addAction(add_text_act)
+
         drop_callout_act = QAction("Drop Callout Pin (P)", self)
         drop_callout_act.triggered.connect(self._preview_panel.toggle_callout_drop_armed)
         timeline_menu.addAction(drop_callout_act)
@@ -276,6 +284,7 @@ class MainWindow(QMainWindow):
         self._preview_panel.calloutSelected.connect(self._on_preview_callout_selected)
         self._preview_panel.calloutDropRequested.connect(self._on_callout_drop_requested)
         self._preview_panel.calloutDropArmedChanged.connect(self._on_callout_drop_armed_changed)
+        self._preview_panel.addTextRequested.connect(self._on_add_text_requested)
         self._preview_panel.trackPickRequested.connect(self._on_track_pick_requested)
         self._preview_panel.trackPickArmedChanged.connect(self._on_track_pick_armed_changed)
         self._preview_panel.liveTransformChanged.connect(self._on_preview_live_transform_changed)
@@ -347,6 +356,9 @@ class MainWindow(QMainWindow):
                     return True
                 if key == Qt.Key.Key_P:
                     self._preview_panel.toggle_callout_drop_armed()
+                    return True
+                if key == Qt.Key.Key_T:
+                    self._on_add_text_requested()
                     return True
                 if key == Qt.Key.Key_Escape and self._preview_panel.is_track_pick_armed:
                     self._preview_panel.set_track_pick_armed(False)
@@ -963,6 +975,51 @@ class MainWindow(QMainWindow):
         self._preview_panel.request_refresh()
         self.statusBar().showMessage("Dropped Callout Pin — type label in Inspector or drag to adjust")
 
+    def _on_add_text_requested(self) -> None:
+        before = self._project.to_dict()
+        before_sel = self._current_selection_id()
+        self._preview_panel.set_callout_drop_armed(False)
+        self._preview_panel.set_track_pick_armed(False)
+        created = add_callout(
+            self._project,
+            text="Your Text",
+            timeline_start=self._preview_panel.playhead_seconds,
+            duration=3.0,
+            offset_x=0.0,
+            offset_y=0.0,
+            style=CalloutStyle.TEXT_OUTLINE,
+            color="#22d3ee",
+            text_color="#ffffff",
+            font_size=56,
+            font_family="Segoe UI",
+            bold=True,
+            italic=False,
+            align=TextAlign.CENTER,
+            stroke_color="#000000",
+            stroke_width=6,
+            shadow_enabled=True,
+        )
+        after = self._project.to_dict()
+        self._timeline.sync_zoom_and_scroll()
+        self._timeline.select_callout(created.id)
+        self._preview_panel.set_selected_callout(created.id)
+        self._undo_stack.push(
+            ProjectSnapshotCommand(
+                self._apply_snapshot,
+                before,
+                after,
+                before_sel,
+                created.id,
+                "Add text overlay",
+                already_applied=True,
+            )
+        )
+        self._refresh_inspector()
+        self._inspector.focus_callout_text()
+        self._preview_panel.notify_project_edited()
+        self._preview_panel.request_refresh()
+        self.statusBar().showMessage("Added text overlay — start typing (Enter = new line)")
+
     def _on_preview_live_transform_changed(self) -> None:
         self._refresh_inspector()
         self._timeline._canvas.update()
@@ -1087,6 +1144,7 @@ class MainWindow(QMainWindow):
         self._undo_stack.push(cmd)
         self._timeline.sync_zoom_and_scroll()
         self._preview_panel.overlay.update()
+        self._preview_panel.notify_project_edited()
         self._preview_panel.request_refresh()
 
     def _on_preset_changed(self, preset: object, fps: int) -> None:
