@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -115,6 +115,80 @@ def compute_rotation_handle_points(
     return top_center, handle_pt
 
 
+def compute_visible_rotation_handle_points(
+    rect: ViewportRect,
+    rotation_deg: float,
+    widget_w: float,
+    widget_h: float,
+    *,
+    stem_px: float = ROTATION_HANDLE_STEM_PX,
+    margin_px: float = 14.0,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return (anchor_pt, handle_pt) guaranteed to remain clickable inside widget bounds."""
+    safe_ww = max(1.0, float(widget_w))
+    safe_wh = max(1.0, float(widget_h))
+    safe_margin = min(float(margin_px), safe_ww * 0.4, safe_wh * 0.4)
+    min_x, max_x = safe_margin, safe_ww - safe_margin
+    min_y, max_y = safe_margin, safe_wh - safe_margin
+
+    def _in_bounds(px: float, py: float) -> bool:
+        return min_x <= px <= max_x and min_y <= py <= max_y
+
+    cx, cy = rect.center_x, rect.center_y
+    hh = max(1.0, rect.height * 0.5)
+    theta = math.radians(float(rotation_deg))
+    # Rotated outward top unit vector (clockwise rotation of (0, -1))
+    ux = math.sin(theta)
+    uy = -math.cos(theta)
+
+    top_c = (cx + ux * hh, cy + uy * hh)
+    h_top = (top_c[0] + ux * float(stem_px), top_c[1] + uy * float(stem_px))
+    if _in_bounds(h_top[0], h_top[1]):
+        return top_c, h_top
+
+    bot_c = (cx - ux * hh, cy - uy * hh)
+    h_bot = (bot_c[0] - ux * float(stem_px), bot_c[1] - uy * float(stem_px))
+    if _in_bounds(h_bot[0], h_bot[1]):
+        return bot_c, h_bot
+
+    # Tier 3: place stem inward from visible top edge inside widget bounds
+    pad = min(6.0, safe_margin * 0.5)
+    ox = min(max(pad, cx), max(pad, safe_ww - pad))
+    oy = min(max(pad, cy), max(pad, safe_wh - pad))
+    t_candidates = [hh]
+    if ux > 1e-9:
+        t_candidates.append((max(pad, safe_ww - pad) - ox) / ux)
+    elif ux < -1e-9:
+        t_candidates.append((pad - ox) / ux)
+    if uy > 1e-9:
+        t_candidates.append((max(pad, safe_wh - pad) - oy) / uy)
+    elif uy < -1e-9:
+        t_candidates.append((pad - oy) / uy)
+    valid_t = [t for t in t_candidates if t >= 0.0]
+    t_edge = max(0.0, min(valid_t)) if valid_t else 0.0
+    anchor = (ox + ux * t_edge, oy + uy * t_edge)
+
+    in_step = min(float(stem_px), max(16.0, t_edge - 20.0))
+    raw_hx = anchor[0] - ux * in_step
+    raw_hy = anchor[1] - uy * in_step
+    hx = min(max(min_x, raw_hx), max_x)
+    hy = min(max(min_y, raw_hy), max_y)
+    if math.hypot(hx - cx, hy - cy) < 18.0:
+        cand_x = anchor[0] - ux * max(in_step, 20.0)
+        cand_y = anchor[1] - uy * max(in_step, 20.0)
+        hx = min(max(min_x, cand_x), max_x)
+        hy = min(max(min_y, cand_y), max_y)
+    return anchor, (hx, hy)
+
+
+def compute_adaptive_corner_hit_radius(
+    rect: ViewportRect,
+    max_radius_px: float = 9.0,
+) -> float:
+    """Scale corner hit radius for small layers so their interior remains easy to grab/move."""
+    return min(float(max_radius_px), max(4.0, min(rect.width, rect.height) * 0.22))
+
+
 def hit_test_rotation_handle(
     wx: float,
     wy: float,
@@ -122,10 +196,20 @@ def hit_test_rotation_handle(
     rotation_deg: float = 0.0,
     *,
     stem_px: float = ROTATION_HANDLE_STEM_PX,
-    hit_radius_px: float = 10.0,
+    hit_radius_px: float = 16.0,
+    widget_size: tuple[float, float] | None = None,
 ) -> bool:
-    """Return True if widget point (wx, wy) hits the circular rotation handle above rect."""
-    _, (hx, hy) = compute_rotation_handle_points(widget_rect, rotation_deg, stem_px=stem_px)
+    """Return True if widget point (wx, wy) hits the circular rotation handle."""
+    if widget_size is not None:
+        _, (hx, hy) = compute_visible_rotation_handle_points(
+            widget_rect,
+            rotation_deg,
+            widget_size[0],
+            widget_size[1],
+            stem_px=stem_px,
+        )
+    else:
+        _, (hx, hy) = compute_rotation_handle_points(widget_rect, rotation_deg, stem_px=stem_px)
     return math.hypot(float(wx) - hx, float(wy) - hy) <= max(1.0, float(hit_radius_px))
 
 
@@ -296,21 +380,33 @@ def compute_clip_widget_rect(
     return ViewportRect(x=x0, y=y0, width=max(1.0, x1 - x0), height=max(1.0, y1 - y0))
 
 
-def _resolve_source_dimensions(
+def resolve_source_dimensions(
     source_path: str,
     media_dimensions: Mapping[str, tuple[int, int]] | None,
     fallback: tuple[int, int],
 ) -> tuple[int, int]:
+    """Look up (width, height) for source_path via exact, resolved, or case-insensitive match."""
     if media_dimensions:
         dims = media_dimensions.get(source_path)
         if dims is None:
             try:
-                dims = media_dimensions.get(str(Path(source_path).resolve()))
+                resolved = str(Path(source_path).resolve())
             except OSError:
-                dims = None
+                resolved = source_path
+            dims = media_dimensions.get(resolved)
+            if dims is None:
+                target_cf = resolved.casefold()
+                raw_cf = source_path.casefold()
+                for key, val in media_dimensions.items():
+                    if key.casefold() in (target_cf, raw_cf):
+                        dims = val
+                        break
         if dims is not None and dims[0] > 0 and dims[1] > 0:
             return int(dims[0]), int(dims[1])
     return fallback
+
+
+_resolve_source_dimensions = resolve_source_dimensions
 
 
 def hit_test_layers(
@@ -322,6 +418,7 @@ def hit_test_layers(
     *,
     exclude_clip_id: str | None = None,
     below_track_id: str | None = None,
+    alpha_sampler: Callable[[str, float, float], float | None] | None = None,
 ) -> tuple[Track, Clip, ViewportRect] | None:
     """Hit-test visible video tracks top-down (V4 -> V1) at canvas point (cx, cy)."""
     canvas_w, canvas_h = project.resolution.dimensions
@@ -348,7 +445,7 @@ def hit_test_layers(
                 continue
             if evaluate_clip_opacity(clip, t) <= 0.0:
                 continue
-            src_w, src_h = _resolve_source_dimensions(
+            src_w, src_h = resolve_source_dimensions(
                 clip.source_path,
                 media_dimensions,
                 (canvas_w, canvas_h),
@@ -356,6 +453,19 @@ def hit_test_layers(
             tf = evaluate_clip_transform(clip, t)
             rect = compute_clip_canvas_rect(src_w, src_h, canvas_w, canvas_h, tf)
             if rect_contains_rotated(rect, cx, cy, tf.rotation_deg):
+                if alpha_sampler is not None:
+                    lx, ly = rotate_point_2d(
+                        cx,
+                        cy,
+                        rect.center_x,
+                        rect.center_y,
+                        -float(tf.rotation_deg),
+                    )
+                    clip_u = (lx - rect.x) / max(1e-6, rect.width)
+                    clip_v = (ly - rect.y) / max(1e-6, rect.height)
+                    sampled_alpha = alpha_sampler(clip.id, clip_u, clip_v)
+                    if sampled_alpha is not None and sampled_alpha < 0.05:
+                        continue
                 return track, clip, rect
     return None
 

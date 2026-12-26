@@ -72,6 +72,7 @@ from layercut.core.models import (  # noqa: E402
 )
 from layercut.main import configure_default_surface_format  # noqa: E402
 from layercut.preview.callout_renderer import is_font_available  # noqa: E402
+from layercut.ui.aurora import install_aurora_fx  # noqa: E402
 from layercut.ui.desktop_integration import build_app_icon  # noqa: E402
 from layercut.ui.export_dialog import ExportDialog  # noqa: E402
 from layercut.ui.main_window import MainWindow  # noqa: E402
@@ -869,6 +870,8 @@ def main() -> int:
     project, media_infos, ids = _build_showcase_project(media_dir)
 
     win = MainWindow(minimize_to_tray=False)
+    # Iridescent aurora glass chrome, frozen to a deterministic phase (no spotlight/intro).
+    install_aurora_fx(win, animate=False, intro=False).freeze(11.0)
     delivered_gens: list[int] = []
     win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
     open_dialog: ExportDialog | None = None

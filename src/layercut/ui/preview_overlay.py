@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -39,18 +39,21 @@ from layercut.preview.viewport_math import (
     CornerHandle,
     ViewportRect,
     canvas_delta_to_callout_local_offset,
+    compute_adaptive_corner_hit_radius,
     compute_callout_widget_rect,
     compute_canvas_viewport,
+    compute_clip_canvas_rect,
     compute_clip_widget_rect,
     compute_corner_scale,
     compute_rotated_corners,
     compute_rotated_quad,
-    compute_rotation_handle_points,
+    compute_visible_rotation_handle_points,
     hit_test_callouts,
     hit_test_corner_handle,
     hit_test_layers,
     hit_test_rotation_handle,
     rect_contains_rotated,
+    resolve_source_dimensions,
     snap_offset_to_center,
     snap_rotation_deg,
     unwrap_rotation_delta_deg,
@@ -58,7 +61,24 @@ from layercut.preview.viewport_math import (
 )
 
 _HANDLE_SIZE_PX = 8.0
-_ROTATION_HANDLE_RADIUS_PX = 5.0
+_ROTATION_HANDLE_RADIUS_PX = 7.0
+_ROTATION_HANDLE_HIT_RADIUS_PX = 16.0
+_ROTATION_CENTER_DEADZONE_PX = 10.0
+
+
+def _layer_completely_covers(
+    upper_rect: ViewportRect,
+    upper_rot: float,
+    lower_rect: ViewportRect,
+    lower_rot: float,
+) -> bool:
+    """Return True if rotated upper_rect covers all 4 corners of rotated lower_rect."""
+    if (upper_rect.width * upper_rect.height) + 1e-3 < (lower_rect.width * lower_rect.height):
+        return False
+    return all(
+        rect_contains_rotated(upper_rect, px, py, upper_rot)
+        for px, py in compute_rotated_quad(lower_rect, lower_rot)
+    )
 
 
 class PreviewOverlayWidget(QWidget):
@@ -103,8 +123,20 @@ class PreviewOverlayWidget(QWidget):
         self._rot_accum_deg: float = 0.0
         self._rot_prev_pointer_deg: float = 0.0
         self._rot_center_canvas: tuple[float, float] = (0.0, 0.0)
+        self._rot_center_widget: tuple[float, float] = (0.0, 0.0)
+        self._hovered_rot_handle: bool = False
+        self._active_rot_angle_deg: float | None = None
+        self._active_rot_snap: bool = False
+        self._alpha_sampler: Callable[[str, float, float], float | None] | None = None
         self._snap_x_active: bool = False
         self._snap_y_active: bool = False
+
+    def set_alpha_sampler(
+        self,
+        sampler: Callable[[str, float, float], float | None] | None,
+    ) -> None:
+        """Bind a per-clip UV alpha sampler so transparent regions click through."""
+        self._alpha_sampler = sampler
 
     def set_project(
         self,
@@ -178,11 +210,7 @@ class PreviewOverlayWidget(QWidget):
         return dims
 
     def _lookup_clip_dimensions(self, source_path: str, fallback: tuple[int, int]) -> tuple[int, int]:
-        dims = self._media_dimensions()
-        found = dims.get(source_path)
-        if found is not None:
-            return found
-        return fallback
+        return resolve_source_dimensions(source_path, self._media_dimensions(), fallback)
 
     def _active_selected_layer(self) -> tuple[Track, Clip, ViewportRect] | None:
         if self._project is None or self._selected_clip_id is None:
@@ -300,13 +328,21 @@ class PreviewOverlayWidget(QWidget):
         outline_width: float,
         handle_fill: str,
         handle_border: str,
+        is_rot_hovered: bool = False,
+        is_rot_active: bool = False,
     ) -> None:
         quad = compute_rotated_quad(wrect, rotation_deg)
         poly = QPolygonF([QPointF(px, py) for px, py in quad])
-        top_center, rot_handle = compute_rotation_handle_points(
-            wrect, rotation_deg, stem_px=ROTATION_HANDLE_STEM_PX
+        ww = float(max(1, self.width()))
+        wh = float(max(1, self.height()))
+        anchor_pt, rot_handle = compute_visible_rotation_handle_points(
+            wrect,
+            rotation_deg,
+            ww,
+            wh,
+            stem_px=ROTATION_HANDLE_STEM_PX,
         )
-        tc_pt = QPointF(top_center[0], top_center[1])
+        tc_pt = QPointF(anchor_pt[0], anchor_pt[1])
         rh_pt = QPointF(rot_handle[0], rot_handle[1])
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -324,11 +360,40 @@ class PreviewOverlayWidget(QWidget):
         for hx, hy in compute_rotated_corners(wrect, rotation_deg).values():
             painter.drawRect(QRectF(hx - half, hy - half, _HANDLE_SIZE_PX, _HANDLE_SIZE_PX))
 
-        painter.drawEllipse(
-            rh_pt,
-            _ROTATION_HANDLE_RADIUS_PX,
-            _ROTATION_HANDLE_RADIUS_PX,
-        )
+        knob_r = _ROTATION_HANDLE_RADIUS_PX
+        if is_rot_hovered or is_rot_active:
+            painter.setBrush(QColor(251, 191, 36, 65) if outline_color == "#f59e0b" else QColor(96, 165, 250, 75))
+            painter.setPen(QPen(QColor("#fef08a" if is_rot_active else outline_color), 1.6))
+            painter.drawEllipse(rh_pt, knob_r + 3.5, knob_r + 3.5)
+
+        painter.setBrush(QColor("#fde047" if is_rot_active else handle_fill))
+        painter.setPen(QPen(QColor(handle_border), 1.8 if (is_rot_hovered or is_rot_active) else 1.5))
+        painter.drawEllipse(rh_pt, knob_r, knob_r)
+
+        arc_rect = QRectF(rh_pt.x() - 3.6, rh_pt.y() - 3.6, 7.2, 7.2)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(handle_border), 1.4))
+        painter.drawArc(arc_rect, 45 * 16, 260 * 16)
+
+        if is_rot_active and self._active_rot_angle_deg is not None:
+            hud_text = (
+                f"{self._active_rot_angle_deg:.0f}° (15° snap)"
+                if self._active_rot_snap
+                else f"{self._active_rot_angle_deg:.1f}°"
+            )
+            badge_w = max(54.0, len(hud_text) * 7.2 + 12.0)
+            badge_h = 20.0
+            bx = min(max(6.0, rh_pt.x() - badge_w * 0.5), max(6.0, ww - badge_w - 6.0))
+            by = rh_pt.y() + knob_r + 8.0
+            if by + badge_h > wh - 6.0:
+                by = max(6.0, rh_pt.y() - knob_r - badge_h - 8.0)
+            hud_rect = QRectF(bx, by, badge_w, badge_h)
+            painter.setBrush(QColor(15, 23, 42, 230))
+            painter.setPen(QPen(QColor(outline_color), 1.2))
+            painter.drawRoundedRect(hud_rect, 5.0, 5.0)
+            painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, hud_text)
 
     def _cursor_for_corner(self, corner: CornerHandle) -> Qt.CursorShape:
         if corner in (CornerHandle.TOP_LEFT, CornerHandle.BOTTOM_RIGHT):
@@ -396,6 +461,8 @@ class PreviewOverlayWidget(QWidget):
                 outline_width=1.6,
                 handle_fill="#fef3c7",
                 handle_border="#d97706",
+                is_rot_hovered=self._hovered_rot_handle,
+                is_rot_active=self._drag_mode == "callout_rotate",
             )
             return
 
@@ -414,6 +481,8 @@ class PreviewOverlayWidget(QWidget):
             outline_width=1.5,
             handle_fill="#f8fafc",
             handle_border="#2563eb",
+            is_rot_hovered=self._hovered_rot_handle,
+            is_rot_active=self._drag_mode == "rotate",
         )
 
     def mousePressEvent(self, event: Any) -> None:
@@ -445,6 +514,7 @@ class PreviewOverlayWidget(QWidget):
             )
             return
 
+        wsize = (float(ww), float(wh))
         active_callout = self._active_selected_callout()
         if active_callout is not None:
             sel_callout, sel_state, sel_crect = active_callout
@@ -455,7 +525,8 @@ class PreviewOverlayWidget(QWidget):
                 sel_crect,
                 sel_state.rotation_deg,
                 stem_px=ROTATION_HANDLE_STEM_PX,
-                hit_radius_px=10.0,
+                hit_radius_px=_ROTATION_HANDLE_HIT_RADIUS_PX,
+                widget_size=wsize,
             ):
                 center_cx = canvas_w * 0.5 + sel_state.offset_x
                 center_cy = canvas_h * 0.5 + sel_state.offset_y
@@ -471,18 +542,23 @@ class PreviewOverlayWidget(QWidget):
                 )
                 self._start_callout_world = (sel_state.offset_x, sel_state.offset_y)
                 self._rot_center_canvas = (center_cx, center_cy)
+                self._rot_center_widget = (sel_crect.center_x, sel_crect.center_y)
                 self._rot_accum_deg = 0.0
                 self._rot_prev_pointer_deg = math.degrees(
-                    math.atan2(cy - center_cy, cx - center_cx)
+                    math.atan2(wy - sel_crect.center_y, wx - sel_crect.center_x)
                 )
+                self._active_rot_angle_deg = local_tf.rotation_deg
+                self._active_rot_snap = False
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
                 return
+            corner_radius = compute_adaptive_corner_hit_radius(sel_crect)
             corner = hit_test_corner_handle(
                 wx,
                 wy,
                 sel_crect,
                 rotation_deg=sel_state.rotation_deg,
-                hit_radius_px=8.0,
+                hit_radius_px=corner_radius,
             )
             if corner is not None:
                 self._drag_mode = "callout_scale"
@@ -511,7 +587,8 @@ class PreviewOverlayWidget(QWidget):
                 sel_rect,
                 sel_tf.rotation_deg,
                 stem_px=ROTATION_HANDLE_STEM_PX,
-                hit_radius_px=10.0,
+                hit_radius_px=_ROTATION_HANDLE_HIT_RADIUS_PX,
+                widget_size=wsize,
             ):
                 center_cx = canvas_w * 0.5 + sel_tf.offset_x
                 center_cy = canvas_h * 0.5 + sel_tf.offset_y
@@ -521,18 +598,23 @@ class PreviewOverlayWidget(QWidget):
                 self._drag_before_sel = self._current_selection_id()
                 self._start_transform = sel_tf
                 self._rot_center_canvas = (center_cx, center_cy)
+                self._rot_center_widget = (sel_rect.center_x, sel_rect.center_y)
                 self._rot_accum_deg = 0.0
                 self._rot_prev_pointer_deg = math.degrees(
-                    math.atan2(cy - center_cy, cx - center_cx)
+                    math.atan2(wy - sel_rect.center_y, wx - sel_rect.center_x)
                 )
+                self._active_rot_angle_deg = sel_tf.rotation_deg
+                self._active_rot_snap = False
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.update()
                 return
+            corner_radius = compute_adaptive_corner_hit_radius(sel_rect)
             corner = hit_test_corner_handle(
                 wx,
                 wy,
                 sel_rect,
                 rotation_deg=sel_tf.rotation_deg,
-                hit_radius_px=8.0,
+                hit_radius_px=corner_radius,
             )
             if corner is not None:
                 self._drag_mode = "scale"
@@ -599,10 +681,18 @@ class PreviewOverlayWidget(QWidget):
             self.update()
             return
 
-        hit = hit_test_layers(cx, cy, self._project, self._playhead_sec, self._media_dimensions())
+        hit = hit_test_layers(
+            cx,
+            cy,
+            self._project,
+            self._playhead_sec,
+            self._media_dimensions(),
+            alpha_sampler=self._alpha_sampler,
+        )
         if active_layer is not None:
             sel_track, sel_clip, sel_rect = active_layer
-            sel_rot = evaluate_clip_transform(sel_clip, self._playhead_sec).rotation_deg
+            sel_tf = evaluate_clip_transform(sel_clip, self._playhead_sec)
+            sel_rot = sel_tf.rotation_deg
             video_tracks = [
                 tr for tr in self._project.tracks if tr.kind is TrackKind.VIDEO and tr.visible
             ]
@@ -612,6 +702,12 @@ class PreviewOverlayWidget(QWidget):
                 and hit[0] in video_tracks
                 and video_tracks.index(hit[0]) > video_tracks.index(sel_track)
             )
+            if hit_higher and hit is not None:
+                src_w, src_h = self._lookup_clip_dimensions(sel_clip.source_path, (canvas_w, canvas_h))
+                sel_canvas_rect = compute_clip_canvas_rect(src_w, src_h, canvas_w, canvas_h, sel_tf)
+                hit_rot = evaluate_clip_transform(hit[1], self._playhead_sec).rotation_deg
+                if _layer_completely_covers(hit[2], hit_rot, sel_canvas_rect, sel_rot):
+                    hit_higher = False
             # Safeguard 1: allow dragging inside the selected active clip even at 0% opacity.
             if rect_contains_rotated(sel_rect, wx, wy, sel_rot) and not hit_higher:
                 self._drag_before_dict = self._project.to_dict()
@@ -665,10 +761,15 @@ class PreviewOverlayWidget(QWidget):
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
 
+        if self._drag_mode is not None and not (event.buttons() & Qt.MouseButton.LeftButton):
+            self._finish_active_drag()
+            return
+
         wx = float(event.position().x())
         wy = float(event.position().y())
         ww = max(1, self.width())
         wh = max(1, self.height())
+        wsize = (float(ww), float(wh))
         canvas_w, canvas_h = self._project.resolution.dimensions
         cx, cy = widget_to_canvas(wx, wy, ww, wh, canvas_w, canvas_h)
 
@@ -686,7 +787,7 @@ class PreviewOverlayWidget(QWidget):
             raw_wx = self._start_callout_world[0] + dx_canvas
             raw_wy = self._start_callout_world[1] + dy_canvas
             vp = compute_canvas_viewport(ww, wh, canvas_w, canvas_h)
-            thresh_canvas = 8.0 * (canvas_w / max(1.0, vp.width))
+            thresh_canvas = 5.0 * (canvas_w / max(1.0, vp.width))
             disable_snap = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
             sx, sy, self._snap_x_active, self._snap_y_active = snap_offset_to_center(
                 raw_wx,
@@ -762,16 +863,19 @@ class PreviewOverlayWidget(QWidget):
             callout = find_callout(self._project, self._drag_callout_id)
             if callout is None:
                 return
-            center_cx, center_cy = self._rot_center_canvas
-            curr_deg = math.degrees(math.atan2(cy - center_cy, cx - center_cx))
-            self._rot_accum_deg += unwrap_rotation_delta_deg(self._rot_prev_pointer_deg, curr_deg)
-            self._rot_prev_pointer_deg = curr_deg
+            center_wx, center_wy = self._rot_center_widget
+            if math.hypot(wx - center_wx, wy - center_wy) >= _ROTATION_CENTER_DEADZONE_PX:
+                curr_deg = math.degrees(math.atan2(wy - center_wy, wx - center_wx))
+                self._rot_accum_deg += unwrap_rotation_delta_deg(self._rot_prev_pointer_deg, curr_deg)
+                self._rot_prev_pointer_deg = curr_deg
             snap = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             new_rot = snap_rotation_deg(
                 self._start_callout_local[3] + self._rot_accum_deg,
                 step_deg=15.0,
                 snap=snap,
             )
+            self._active_rot_angle_deg = new_rot
+            self._active_rot_snap = snap
             self._apply_live_callout_transform(
                 callout,
                 offset_x=self._start_callout_local[0],
@@ -795,7 +899,7 @@ class PreviewOverlayWidget(QWidget):
             raw_x = self._start_transform.offset_x + (cx - self._start_canvas_pt[0])
             raw_y = self._start_transform.offset_y + (cy - self._start_canvas_pt[1])
             vp = compute_canvas_viewport(ww, wh, canvas_w, canvas_h)
-            thresh_canvas = 8.0 * (canvas_w / max(1.0, vp.width))
+            thresh_canvas = 5.0 * (canvas_w / max(1.0, vp.width))
             disable_snap = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
             sx, sy, self._snap_x_active, self._snap_y_active = snap_offset_to_center(
                 raw_x,
@@ -854,16 +958,19 @@ class PreviewOverlayWidget(QWidget):
             if found is None:
                 return
             _track, clip = found
-            center_cx, center_cy = self._rot_center_canvas
-            curr_deg = math.degrees(math.atan2(cy - center_cy, cx - center_cx))
-            self._rot_accum_deg += unwrap_rotation_delta_deg(self._rot_prev_pointer_deg, curr_deg)
-            self._rot_prev_pointer_deg = curr_deg
+            center_wx, center_wy = self._rot_center_widget
+            if math.hypot(wx - center_wx, wy - center_wy) >= _ROTATION_CENTER_DEADZONE_PX:
+                curr_deg = math.degrees(math.atan2(wy - center_wy, wx - center_wx))
+                self._rot_accum_deg += unwrap_rotation_delta_deg(self._rot_prev_pointer_deg, curr_deg)
+                self._rot_prev_pointer_deg = curr_deg
             snap = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
             new_rot = snap_rotation_deg(
                 self._start_transform.rotation_deg + self._rot_accum_deg,
                 step_deg=15.0,
                 snap=snap,
             )
+            self._active_rot_angle_deg = new_rot
+            self._active_rot_snap = snap
             new_tf = Transform(
                 scale=self._start_transform.scale,
                 offset_x=self._start_transform.offset_x,
@@ -875,6 +982,11 @@ class PreviewOverlayWidget(QWidget):
             self.liveTransformChanged.emit()
             return
 
+        def _set_rot_hover(hovered: bool) -> None:
+            if self._hovered_rot_handle != hovered:
+                self._hovered_rot_handle = hovered
+                self.update()
+
         active_callout = self._active_selected_callout()
         if active_callout is not None:
             _sel_callout, sel_state, sel_crect = active_callout
@@ -884,25 +996,31 @@ class PreviewOverlayWidget(QWidget):
                 sel_crect,
                 sel_state.rotation_deg,
                 stem_px=ROTATION_HANDLE_STEM_PX,
-                hit_radius_px=10.0,
+                hit_radius_px=_ROTATION_HANDLE_HIT_RADIUS_PX,
+                widget_size=wsize,
             ):
+                _set_rot_hover(True)
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
                 return
+            corner_radius = compute_adaptive_corner_hit_radius(sel_crect)
             corner = hit_test_corner_handle(
                 wx,
                 wy,
                 sel_crect,
                 rotation_deg=sel_state.rotation_deg,
-                hit_radius_px=8.0,
+                hit_radius_px=corner_radius,
             )
             if corner is not None:
+                _set_rot_hover(False)
                 self.setCursor(self._cursor_for_corner(corner))
                 return
             if rect_contains_rotated(sel_crect, wx, wy, sel_state.rotation_deg):
+                _set_rot_hover(False)
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
                 return
 
         if hit_test_callouts(cx, cy, self._project, self._playhead_sec, self._callout_sizes()) is not None:
+            _set_rot_hover(False)
             self.setCursor(Qt.CursorShape.SizeAllCursor)
             return
 
@@ -916,55 +1034,50 @@ class PreviewOverlayWidget(QWidget):
                 sel_wrect,
                 sel_rot,
                 stem_px=ROTATION_HANDLE_STEM_PX,
-                hit_radius_px=10.0,
+                hit_radius_px=_ROTATION_HANDLE_HIT_RADIUS_PX,
+                widget_size=wsize,
             ):
+                _set_rot_hover(True)
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
                 return
+            corner_radius = compute_adaptive_corner_hit_radius(sel_wrect)
             corner = hit_test_corner_handle(
                 wx,
                 wy,
                 sel_wrect,
                 rotation_deg=sel_rot,
-                hit_radius_px=8.0,
+                hit_radius_px=corner_radius,
             )
             if corner is not None:
+                _set_rot_hover(False)
                 self.setCursor(self._cursor_for_corner(corner))
                 return
             if rect_contains_rotated(sel_wrect, wx, wy, sel_rot):
+                _set_rot_hover(False)
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
                 return
 
-        if hit_test_layers(cx, cy, self._project, self._playhead_sec, self._media_dimensions()) is not None:
+        _set_rot_hover(False)
+        if (
+            hit_test_layers(
+                cx,
+                cy,
+                self._project,
+                self._playhead_sec,
+                self._media_dimensions(),
+                alpha_sampler=self._alpha_sampler,
+            )
+            is not None
+        ):
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
-    def mouseReleaseEvent(self, event: Any) -> None:
-        if self._track_pick_armed and self._track_pick_dragging and self._project is not None:
-            wx0, wy0 = self._track_pick_start_wpt
-            wx1 = float(event.position().x())
-            wy1 = float(event.position().y())
-            self._track_pick_dragging = False
-            ww = max(1, self.width())
-            wh = max(1, self.height())
-            canvas_w, canvas_h = self._project.resolution.dimensions
-            cx0, cy0 = widget_to_canvas(wx0, wy0, ww, wh, canvas_w, canvas_h)
-            cx1, cy1 = widget_to_canvas(wx1, wy1, ww, wh, canvas_w, canvas_h)
-            self.update()
-            if math.hypot(wx1 - wx0, wy1 - wy0) < 6.0:
-                self.trackPickRequested.emit(cx1, cy1, 0.0, 0.0)
-            else:
-                self.trackPickRequested.emit(
-                    0.5 * (cx0 + cx1),
-                    0.5 * (cy0 + cy1),
-                    abs(cx1 - cx0),
-                    abs(cy1 - cy0),
-                )
-            return
-
-        del event
+    def _finish_active_drag(self) -> None:
         self._snap_x_active = False
         self._snap_y_active = False
+        self._active_rot_angle_deg = None
+        self._active_rot_snap = False
         if (
             self._drag_mode
             in ("move", "scale", "rotate", "callout_move", "callout_scale", "callout_rotate")
@@ -1003,3 +1116,29 @@ class PreviewOverlayWidget(QWidget):
         self._start_callout_world = None
         self._active_corner = None
         self.update()
+
+    def mouseReleaseEvent(self, event: Any) -> None:
+        if self._track_pick_armed and self._track_pick_dragging and self._project is not None:
+            wx0, wy0 = self._track_pick_start_wpt
+            wx1 = float(event.position().x())
+            wy1 = float(event.position().y())
+            self._track_pick_dragging = False
+            ww = max(1, self.width())
+            wh = max(1, self.height())
+            canvas_w, canvas_h = self._project.resolution.dimensions
+            cx0, cy0 = widget_to_canvas(wx0, wy0, ww, wh, canvas_w, canvas_h)
+            cx1, cy1 = widget_to_canvas(wx1, wy1, ww, wh, canvas_w, canvas_h)
+            self.update()
+            if math.hypot(wx1 - wx0, wy1 - wy0) < 6.0:
+                self.trackPickRequested.emit(cx1, cy1, 0.0, 0.0)
+            else:
+                self.trackPickRequested.emit(
+                    0.5 * (cx0 + cx1),
+                    0.5 * (cy0 + cy1),
+                    abs(cx1 - cx0),
+                    abs(cy1 - cy0),
+                )
+            return
+
+        del event
+        self._finish_active_drag()

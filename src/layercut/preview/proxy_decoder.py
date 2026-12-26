@@ -931,6 +931,7 @@ class ProxyDecoder:
                         color_grade=spec.clip.color_grade,
                         video_fx=spec.clip.video_fx,
                         clip_time_sec=spec.local_offset,
+                        source_clip_id=spec.clip.id,
                     )
                 )
             return layers
@@ -983,6 +984,7 @@ class ProxyDecoder:
                     color_grade=spec.clip.color_grade,
                     video_fx=spec.clip.video_fx,
                     clip_time_sec=spec.local_offset,
+                    source_clip_id=spec.clip.id,
                 )
             )
         return layers

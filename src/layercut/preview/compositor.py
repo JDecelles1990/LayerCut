@@ -37,6 +37,7 @@ class LayerFrame:
     video_fx: VideoFx = field(default_factory=VideoFx)
     clip_time_sec: float = 0.0
     tint_rgba: tuple[float, float, float, float] | None = None
+    source_clip_id: str | None = None
 
 
 def compute_glitch_bucket(clip_time_sec: float) -> int:

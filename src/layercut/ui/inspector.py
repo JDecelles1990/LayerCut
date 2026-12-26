@@ -2025,6 +2025,65 @@ class ClipInspectorWidget(QFrame):
             self._sync_callout_animated_enabled()
             self._sync_track_controls()
 
+    def sync_live_transform_readout(self) -> None:
+        """Fast lightweight transform widget update during live preview canvas drags."""
+        if (
+            self._project is not None
+            and self._track is not None
+            and self._clip is not None
+            and self._clip_container.isVisible()
+            and self._track.kind is TrackKind.VIDEO
+        ):
+            eval_tf = evaluate_clip_transform(self._clip, self._playhead_sec)
+            blockers = [
+                QSignalBlocker(self._scale_slider),
+                QSignalBlocker(self._scale_spin),
+                QSignalBlocker(self._offset_x_spin),
+                QSignalBlocker(self._offset_y_spin),
+                QSignalBlocker(self._rotation_slider),
+                QSignalBlocker(self._rotation_spin),
+            ]
+            scale_pct = eval_tf.scale * 100.0
+            self._scale_slider.setValue(min(500, max(10, int(round(scale_pct)))))
+            self._scale_spin.setValue(scale_pct)
+            self._offset_x_spin.setValue(eval_tf.offset_x)
+            self._offset_y_spin.setValue(eval_tf.offset_y)
+            self._rotation_slider.setValue(
+                min(1800, max(-1800, int(round(eval_tf.rotation_deg * 10.0))))
+            )
+            self._rotation_spin.setValue(eval_tf.rotation_deg)
+            _ = blockers
+            if self._clip.keyframes:
+                self._refresh_motion_pins_ui()
+            return
+
+        if (
+            self._project is not None
+            and self._callout is not None
+            and self._callout_container.isVisible()
+        ):
+            eval_tf = evaluate_callout_local_transform(self._callout, self._playhead_sec)
+            blockers = [
+                QSignalBlocker(self._callout_scale_slider),
+                QSignalBlocker(self._callout_scale_spin),
+                QSignalBlocker(self._callout_offset_x_spin),
+                QSignalBlocker(self._callout_offset_y_spin),
+                QSignalBlocker(self._callout_rotation_slider),
+                QSignalBlocker(self._callout_rotation_spin),
+            ]
+            sc_pct = eval_tf.scale * 100.0
+            self._callout_scale_slider.setValue(min(400, max(10, int(round(sc_pct)))))
+            self._callout_scale_spin.setValue(sc_pct)
+            self._callout_offset_x_spin.setValue(eval_tf.offset_x)
+            self._callout_offset_y_spin.setValue(eval_tf.offset_y)
+            self._callout_rotation_slider.setValue(
+                min(1800, max(-1800, int(round(eval_tf.rotation_deg * 10.0))))
+            )
+            self._callout_rotation_spin.setValue(eval_tf.rotation_deg)
+            _ = blockers
+            if self._callout.keyframes:
+                self._refresh_callout_pins_ui()
+
     def set_clip(
         self,
         project: Project | None,

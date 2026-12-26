@@ -252,3 +252,59 @@ def test_rotated_hit_testing_handles_and_unwrapped_drag() -> None:
     lx, ly = canvas_delta_to_callout_local_offset(0.0, 0.0, 0.0, 100.0, 0.5, 90.0)
     assert lx == pytest.approx(200.0, abs=1e-4)
     assert ly == pytest.approx(0.0, abs=1e-4)
+
+
+def test_visible_rotation_handle_adaptive_corners_and_alpha_hit_test() -> None:
+    from layercut.preview.viewport_math import (
+        ROTATION_HANDLE_STEM_PX,
+        ViewportRect,
+        compute_adaptive_corner_hit_radius,
+        compute_visible_rotation_handle_points,
+        hit_test_rotation_handle,
+    )
+
+    ww, wh = 694.0, 274.0
+    # 1. Full-frame 100% clip & 85% demo V2 clip & zoomed 150% clip -> handle always inside visible widget!
+    for sc_w, sc_h, top_y in ((487.1, 274.0, 0.0), (414.0, 232.9, 20.55), (730.0, 411.0, -68.5)):
+        rect = ViewportRect(x=(ww - sc_w) * 0.5, y=top_y, width=sc_w, height=sc_h)
+        for ang in (0.0, 45.0, 90.0, 180.0):
+            _anchor, (hx, hy) = compute_visible_rotation_handle_points(
+                rect, ang, ww, wh, stem_px=ROTATION_HANDLE_STEM_PX
+            )
+            assert 12.0 <= hx <= ww - 12.0
+            assert 12.0 <= hy <= wh - 12.0
+            assert hit_test_rotation_handle(
+                hx, hy, rect, ang, widget_size=(ww, wh)
+            ) is True
+
+    # 2. Small text near top edge flips handle below box cleanly
+    top_text_rect = ViewportRect(x=300.0, y=6.0, width=94.0, height=22.0)
+    anchor_t, (thx, thy) = compute_visible_rotation_handle_points(top_text_rect, 0.0, ww, wh)
+    assert anchor_t[1] == pytest.approx(28.0)
+    assert thy > 28.0 and thy <= wh - 12.0
+
+    # 3. Adaptive corner radius leaves >55% center grab area on compact callouts
+    assert compute_adaptive_corner_hit_radius(top_text_rect) == pytest.approx(22.0 * 0.22)
+    assert compute_adaptive_corner_hit_radius(ViewportRect(0.0, 0.0, 300.0, 200.0)) == pytest.approx(9.0)
+
+    # 4. Transparent pixel sampler on V2 passes clicks through to V1
+    c1 = Clip(id="v1", source_path="v1.mp4", timeline_start=0.0, duration=3.0)
+    c2 = Clip(id="v2", source_path="v2.mp4", timeline_start=0.0, duration=3.0)
+    proj = Project(
+        resolution=ResolutionPreset.HD_720P,
+        tracks=[
+            Track(name="V1", kind=TrackKind.VIDEO, clips=[c1]),
+            Track(name="V2", kind=TrackKind.VIDEO, clips=[c2]),
+        ],
+    )
+    dims = {"v1.mp4": (1280, 720), "v2.mp4": (1280, 720)}
+    # Simulate V2 transparent at left half (u < 0.4), opaque at center (u >= 0.4)
+    def _sampler(clip_id: str, u: float, _v: float) -> float:
+        if clip_id == "v2":
+            return 0.0 if u < 0.4 else 1.0
+        return 1.0
+
+    hit_left = hit_test_layers(200.0, 360.0, proj, 1.0, dims, alpha_sampler=_sampler)
+    assert hit_left is not None and hit_left[1].id == "v1"
+    hit_mid = hit_test_layers(640.0, 360.0, proj, 1.0, dims, alpha_sampler=_sampler)
+    assert hit_mid is not None and hit_mid[1].id == "v2"

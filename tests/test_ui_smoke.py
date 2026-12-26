@@ -2125,3 +2125,157 @@ def test_rotation_and_callout_color_pin_controls_ui_smoke(tmp_path: Path) -> Non
     finally:
         win.close()
         app.processEvents()
+
+
+def test_visible_rotation_handle_fullframe_callout_and_passthrough_drag_ui(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from layercut.preview.viewport_math import (
+        ROTATION_HANDLE_STEM_PX,
+        compute_visible_rotation_handle_points,
+    )
+
+    app = _get_app()
+    project, media_list, _demo_dir = build_demo_project(tmp_path / "demo_rot_ux")
+
+    win = MainWindow()
+    delivered_gens: list[int] = []
+    win.preview_panel._worker.frameReady.connect(lambda g, *_args: delivered_gens.append(int(g)))
+    try:
+        win.resize(1280, 720)
+        win.show()
+        win.load_demo_result(project, media_list)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        overlay = win.preview_panel.overlay
+        v1_clip = win.project.tracks[0].clips[0]
+        v2_clip = win.project.tracks[1].clips[0]
+
+        # 1. Select full-frame V1 (scale=1.0) and make V2 also 1.0 full-frame (opaque/blanketing)
+        v2_clip.transform.scale = 1.0
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        _wait_for_gen(win, app, delivered_gens, win.preview_panel._generation_id)
+
+        active = overlay._active_selected_clip_widget_rect()
+        assert active is not None
+        _tc, (hx, hy) = compute_visible_rotation_handle_points(
+            active[1],
+            0.0,
+            float(overlay.width()),
+            float(overlay.height()),
+            stem_px=ROTATION_HANDLE_STEM_PX,
+        )
+        assert 12.0 <= hx <= overlay.width() - 12.0
+        assert 12.0 <= hy <= overlay.height() - 12.0
+
+        # Ensure live transform drag uses refresh_live_transforms (does NOT bump _generation_id
+        # or call expensive _rebuild_font_combo)
+        rebuild_calls = 0
+        orig_rebuild = win.inspector._rebuild_font_combo
+
+        def _counting_rebuild(*args, **kwargs):
+            nonlocal rebuild_calls
+            rebuild_calls += 1
+            return orig_rebuild(*args, **kwargs)
+
+        monkeypatch.setattr(win.inspector, "_rebuild_font_combo", _counting_rebuild)
+
+        gen_before = win.preview_panel._generation_id
+        center_wx, center_wy = active[1].center_x, active[1].center_y
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, QPointF(hx, hy))
+        assert overlay._drag_mode == "rotate"
+        # Drag 90 degrees clockwise from handle position around center
+        dx0 = hx - center_wx
+        dy0 = hy - center_wy
+        p_rot = QPointF(center_wx - dy0, center_wy + dx0)
+        _send_overlay_mouse(overlay, QEvent.Type.MouseMove, p_rot)
+        # Moving through exact center dead-zone must NOT spike rotation
+        _send_overlay_mouse(overlay, QEvent.Type.MouseMove, QPointF(center_wx + 1.0, center_wy + 1.0))
+        assert abs(v1_clip.transform.rotation_deg - 90.0) < 10.0
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonRelease, p_rot, buttons=Qt.MouseButton.NoButton)
+        app.processEvents()
+        assert win.inspector._rotation_spin.value() == pytest.approx(v1_clip.transform.rotation_deg, abs=0.2)
+        assert rebuild_calls == 0
+        assert win.preview_panel._generation_id == gen_before
+
+        # 2. Moving already-selected full-frame V1 behind full-frame V2 must move V1 (no selection steal!)
+        win.timeline.select_clip(v1_clip.id)
+        app.processEvents()
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, QPointF(center_wx, center_wy))
+        assert overlay._drag_mode == "move"
+        assert win.timeline.selected_clip_id == v1_clip.id
+        _send_overlay_mouse(overlay, QEvent.Type.MouseMove, QPointF(center_wx + 50.0, center_wy + 20.0))
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseButtonRelease,
+            QPointF(center_wx + 50.0, center_wy + 20.0),
+            buttons=Qt.MouseButton.NoButton,
+        )
+        app.processEvents()
+        assert v1_clip.transform.offset_x > 20.0
+
+        # 3. Add a small text callout at top edge, drag interior to move (not scale!), and rotate via handle
+        ev_t = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier)
+        assert win.eventFilter(win, ev_t) is True
+        app.processEvents()
+        callout = win.project.callouts[-1]
+        callout.font_size = 20
+        callout.offset_y = -320.0
+        win.inspector.set_callout(win.project, callout, playhead_sec=win.timeline.playhead_seconds)
+        app.processEvents()
+
+        co_active = overlay._active_selected_callout()
+        assert co_active is not None
+        co_wrect = co_active[2]
+        start_scale = callout.scale
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseButtonPress,
+            QPointF(co_wrect.center_x + 4.0, co_wrect.center_y),
+        )
+        assert overlay._drag_mode == "callout_move"
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseMove,
+            QPointF(co_wrect.center_x + 34.0, co_wrect.center_y + 20.0),
+        )
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseButtonRelease,
+            QPointF(co_wrect.center_x + 34.0, co_wrect.center_y + 20.0),
+            buttons=Qt.MouseButton.NoButton,
+        )
+        app.processEvents()
+        assert callout.scale == pytest.approx(start_scale)
+        assert callout.offset_x > 10.0
+
+        co_active2 = overlay._active_selected_callout()
+        assert co_active2 is not None
+        _ca, (chx, chy) = compute_visible_rotation_handle_points(
+            co_active2[2],
+            0.0,
+            float(overlay.width()),
+            float(overlay.height()),
+            stem_px=ROTATION_HANDLE_STEM_PX,
+        )
+        _send_overlay_mouse(overlay, QEvent.Type.MouseButtonPress, QPointF(chx, chy))
+        assert overlay._drag_mode == "callout_rotate"
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseMove,
+            QPointF(co_active2[2].center_x + 40.0, co_active2[2].center_y),
+        )
+        _send_overlay_mouse(
+            overlay,
+            QEvent.Type.MouseButtonRelease,
+            QPointF(co_active2[2].center_x + 40.0, co_active2[2].center_y),
+            buttons=Qt.MouseButton.NoButton,
+        )
+        app.processEvents()
+        assert abs(callout.rotation_deg) > 10.0
+    finally:
+        win.close()
+        app.processEvents()

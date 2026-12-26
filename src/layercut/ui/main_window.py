@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtGui import QAction, QKeySequence, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -14,9 +15,11 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QSplitter,
+    QSystemTrayIcon,
     QTextEdit,
     QToolButton,
     QWidget,
@@ -51,7 +54,9 @@ from layercut.core.models import (
 )
 from layercut.preview.callout_renderer import load_custom_fonts
 from layercut.preview.viewport_math import hit_test_layers
+from layercut.startup import is_startup_enabled, set_startup_enabled, startup_supported
 from layercut.ui.demo_project import DemoSynthesisWorker
+from layercut.ui.desktop_integration import HOTKEY_LABEL, bring_window_to_front, build_app_icon
 from layercut.ui.export_dialog import ExportDialog
 from layercut.ui.inspector import ClipInspectorWidget
 from layercut.ui.media_bin import MediaBinWidget
@@ -63,10 +68,22 @@ from layercut.ui.undo_commands import ProjectSnapshotCommand
 class MainWindow(QMainWindow):
     """LayerCut dark-mode main editor window with 4 resizable zones and QUndoStack."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, minimize_to_tray: bool = False) -> None:
         super().__init__(parent)
         self.setWindowTitle("LayerCut — Multi-Layer Video Editor")
+        self.setWindowIcon(build_app_icon())
         self.resize(1380, 860)
+
+        self._minimize_to_tray: bool = bool(minimize_to_tray)
+        self._force_quit: bool = False
+        self._tray_notice_shown: bool = False
+        self._hotkey_registered: bool = False
+        self._hotkey_label: str = HOTKEY_LABEL
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_menu: QMenu | None = None
+        self._startup_file_action: QAction | None = None
+        self._startup_tray_action: QAction | None = None
+        self._shutdown_hooks: list[Callable[[], None]] = []
 
         self._project: Project = create_default_project()
         self._project_path: Path | None = None
@@ -113,6 +130,158 @@ class MainWindow(QMainWindow):
     @property
     def timeline(self) -> TimelineWidget:
         return self._timeline
+
+    @property
+    def tray_icon(self) -> QSystemTrayIcon | None:
+        return self._tray_icon
+
+    @property
+    def minimize_to_tray(self) -> bool:
+        return self._minimize_to_tray
+
+    def set_minimize_to_tray(self, enabled: bool) -> None:
+        self._minimize_to_tray = bool(enabled)
+
+    def add_shutdown_hook(self, hook: Callable[[], None]) -> None:
+        """Register an idempotent cleanup callback executed on real shutdown."""
+        self._shutdown_hooks.append(hook)
+
+    def install_tray_icon(
+        self,
+        *,
+        hotkey_registered: bool = True,
+        hotkey_label: str = HOTKEY_LABEL,
+    ) -> QSystemTrayIcon:
+        """Create and show the persistent system tray icon and context menu."""
+        if self._tray_icon is not None:
+            self.update_tray_tooltip(hotkey_registered=hotkey_registered, hotkey_label=hotkey_label)
+            self._tray_icon.show()
+            return self._tray_icon
+
+        tray = QSystemTrayIcon(self.windowIcon(), self)
+        menu = QMenu(self)
+
+        show_act = QAction(f"Show LayerCut ({hotkey_label})", menu)
+        bold_font = show_act.font()
+        bold_font.setBold(True)
+        show_act.setFont(bold_font)
+        show_act.triggered.connect(self.show_and_activate)
+        menu.addAction(show_act)
+
+        menu.addSeparator()
+
+        startup_act = QAction("Start at Windows Startup", menu)
+        startup_act.setCheckable(True)
+        startup_act.setEnabled(startup_supported())
+        startup_act.triggered.connect(self._on_startup_toggled)
+        menu.addAction(startup_act)
+
+        menu.addSeparator()
+
+        quit_act = QAction("Quit LayerCut", menu)
+        quit_act.triggered.connect(self.quit_application)
+        menu.addAction(quit_act)
+
+        menu.aboutToShow.connect(self._sync_startup_actions)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self._tray_icon = tray
+        self._tray_menu = menu
+        self._startup_tray_action = startup_act
+
+        self._sync_startup_actions()
+        self.update_tray_tooltip(hotkey_registered=hotkey_registered, hotkey_label=hotkey_label)
+        tray.show()
+        return tray
+
+    def update_tray_tooltip(
+        self,
+        *,
+        hotkey_registered: bool,
+        hotkey_label: str = HOTKEY_LABEL,
+    ) -> None:
+        self._hotkey_registered = bool(hotkey_registered)
+        self._hotkey_label = hotkey_label
+        if self._tray_icon is None:
+            return
+        if hotkey_registered:
+            self._tray_icon.setToolTip(f"LayerCut — Press {hotkey_label} to show")
+        else:
+            self._tray_icon.setToolTip(
+                f"LayerCut — {hotkey_label} unavailable (click icon to show)"
+            )
+
+    def _sync_startup_actions(self) -> None:
+        supported = startup_supported()
+        checked = is_startup_enabled() if supported else False
+        for action in (self._startup_file_action, self._startup_tray_action):
+            if action is None:
+                continue
+            blocker = QSignalBlocker(action)
+            action.setEnabled(supported)
+            action.setChecked(checked)
+            del blocker
+
+    def _on_startup_toggled(self, checked: bool) -> None:
+        if not startup_supported():
+            self._sync_startup_actions()
+            return
+        try:
+            enabled = set_startup_enabled(bool(checked))
+        except OSError as exc:
+            self._sync_startup_actions()
+            self.statusBar().showMessage("Could not update Windows startup setting")
+            QMessageBox.warning(
+                self,
+                "Windows Startup",
+                f"Could not update the Windows startup entry:\n{exc}",
+            )
+            return
+        self._sync_startup_actions()
+        self.statusBar().showMessage(
+            "LayerCut will start automatically in the tray at Windows login"
+            if enabled
+            else "Removed LayerCut from Windows startup"
+        )
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_and_activate()
+
+    def show_and_activate(self) -> None:
+        """Show the window (restoring from tray or minimized state) and focus it."""
+        bring_window_to_front(self)
+
+    def prepare_for_quit(self) -> None:
+        """Ensure the next closeEvent performs full shutdown instead of hiding to tray."""
+        self._force_quit = True
+
+    def quit_application(self) -> None:
+        """Exit LayerCut completely, even when minimize-to-tray is active."""
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def cleanup_desktop_integration(self) -> None:
+        """Idempotently release tray icon, global hotkey, and single-instance server."""
+        hooks = self._shutdown_hooks
+        self._shutdown_hooks = []
+        for hook in hooks:
+            hook()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+            self._tray_icon.deleteLater()
+            self._tray_icon = None
+        if self._tray_menu is not None:
+            self._tray_menu.deleteLater()
+            self._tray_menu = None
+        self._startup_tray_action = None
 
     def _build_layout(self) -> None:
         top_splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -176,9 +345,19 @@ class MainWindow(QMainWindow):
 
         file_menu.addSeparator()
 
+        self._startup_file_action = QAction("Start at Windows Startup", self)
+        self._startup_file_action.setCheckable(True)
+        self._startup_file_action.setEnabled(startup_supported())
+        self._startup_file_action.setChecked(is_startup_enabled() if startup_supported() else False)
+        self._startup_file_action.triggered.connect(self._on_startup_toggled)
+        file_menu.addAction(self._startup_file_action)
+        file_menu.aboutToShow.connect(self._sync_startup_actions)
+
+        file_menu.addSeparator()
+
         exit_act = QAction("Exit", self)
         exit_act.setShortcut(QKeySequence.StandardKey.Quit)
-        exit_act.triggered.connect(self.close)
+        exit_act.triggered.connect(self.quit_application)
         file_menu.addAction(exit_act)
 
         undo_act = self._undo_stack.createUndoAction(self, "Undo")
@@ -1021,10 +1200,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Added text overlay — start typing (Enter = new line)")
 
     def _on_preview_live_transform_changed(self) -> None:
-        self._refresh_inspector()
+        self._inspector.sync_live_transform_readout()
         self._timeline._canvas.update()
         self._preview_panel.notify_project_edited()
-        self._preview_panel.request_refresh()
+        self._preview_panel.refresh_live_transforms()
 
     def _on_live_refresh(self) -> None:
         self._refresh_inspector()
@@ -1323,9 +1502,35 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def closeEvent(self, event: Any) -> None:
+        if (
+            self._minimize_to_tray
+            and not self._force_quit
+            and self._tray_icon is not None
+            and self._tray_icon.isVisible()
+        ):
+            self._preview_panel.pause()
+            self.hide()
+            if not self._tray_notice_shown:
+                self._tray_notice_shown = True
+                hint = (
+                    f"Press {self._hotkey_label} to show the editor."
+                    if self._hotkey_registered
+                    else "Click the tray icon to show the editor."
+                )
+                self._tray_icon.showMessage(
+                    "LayerCut is still running",
+                    f"Minimized to the system tray. {hint}",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3500,
+                )
+            event.ignore()
+            return
+
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
+
+        self.cleanup_desktop_integration()
 
         if self._demo_worker is not None and self._demo_worker.isRunning():
             self._demo_worker.wait(5000)

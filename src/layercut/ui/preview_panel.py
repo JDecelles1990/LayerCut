@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
@@ -20,10 +21,17 @@ from PySide6.QtWidgets import (
 )
 
 from layercut.core.media_probe import MediaInfo
-from layercut.core.models import Project, ResolutionPreset
+from layercut.core.models import (
+    Project,
+    ResolutionPreset,
+    TrackKind,
+    evaluate_clip_opacity,
+    evaluate_clip_transform,
+    is_clip_active_at_time,
+)
 from layercut.preview.audio_player import PreviewAudioPlayer, audio_state_signature
 from layercut.preview.callout_renderer import build_callout_layer_frames
-from layercut.preview.compositor import composite_layers_cpu, compute_preview_render_size
+from layercut.preview.compositor import LayerFrame, composite_layers_cpu, compute_preview_render_size
 from layercut.preview.gl_preview import (
     CpuPreviewCanvas,
     GLPreviewWidget,
@@ -108,6 +116,7 @@ class PreviewPanel(QFrame):
         self._last_presented_key: tuple[int, int] | None = None
         self._last_audio_sig: tuple[Any, ...] = ()
         self._track_pick_armed: bool = False
+        self._cached_video_frame: tuple[float, tuple[int, int], list[LayerFrame]] | None = None
         self._use_cpu_fallback: bool = not probe_opengl_33_available()
 
         layout = QVBoxLayout(self)
@@ -147,6 +156,7 @@ class PreviewPanel(QFrame):
         self._overlay.trackPickRequested.connect(self.trackPickRequested.emit)
         self._overlay.liveTransformChanged.connect(self.liveTransformChanged.emit)
         self._overlay.transformDragCommitted.connect(self.transformDragCommitted.emit)
+        self._overlay.set_alpha_sampler(self.sample_clip_alpha)
         self._viewport_container = _ViewportContainer(self._stack, self._overlay, self)
         layout.addWidget(self._viewport_container, 1)
 
@@ -282,6 +292,7 @@ class PreviewPanel(QFrame):
     ) -> None:
         """Bind project state and refresh preset selector + rendered preview frame."""
         self._project = project
+        self._cached_video_frame = None
         if media_catalog is not None:
             self._media_catalog = media_catalog
         self._overlay.set_project(project, self._media_catalog)
@@ -291,6 +302,7 @@ class PreviewPanel(QFrame):
         self.request_refresh()
 
     def set_media_catalog(self, media_catalog: Mapping[str, MediaInfo]) -> None:
+        self._cached_video_frame = None
         self._media_catalog = media_catalog
         self._overlay.set_media_catalog(media_catalog)
         self.request_refresh()
@@ -308,6 +320,8 @@ class PreviewPanel(QFrame):
     def set_playhead(self, seconds: float, *, emit_signal: bool = False) -> None:
         """Update playhead position, timecode readout, and schedule async decode."""
         clamped = max(0.0, float(seconds))
+        if abs(clamped - self._playhead_sec) > 1e-6:
+            self._cached_video_frame = None
         self._playhead_sec = clamped
         self._overlay.set_playhead(clamped)
         self._update_timecode_label()
@@ -400,17 +414,118 @@ class PreviewPanel(QFrame):
             extra_top_layers=callout_layers,
         )
 
+    def sample_clip_alpha(self, clip_id: str, clip_u: float, clip_v: float) -> float | None:
+        """Sample normalized opacity [0..1] for clip_id at local UV from cached preview frame."""
+        cached = self._cached_video_frame
+        if cached is None or self._project is None:
+            return None
+        ts_key, canvas_size, cached_layers = cached
+        if (
+            abs(ts_key - round(self._playhead_sec, 6)) > 1e-6
+            or canvas_size != self._project.resolution.dimensions
+        ):
+            return None
+        target: LayerFrame | None = None
+        for layer in cached_layers:
+            if layer.source_clip_id == clip_id:
+                target = layer
+                break
+        if target is None:
+            return None
+        if not (0.0 <= clip_u <= 1.0 and 0.0 <= clip_v <= 1.0):
+            return 0.0
+        rgba = target.rgba
+        if rgba.size == 0:
+            return 0.0
+        h, w = rgba.shape[:2]
+        ix = min(w - 1, max(0, int(clip_u * w)))
+        iy = min(h - 1, max(0, int(clip_v * h)))
+        alpha = float(rgba[iy, ix, 3]) / 255.0 if (rgba.ndim == 3 and rgba.shape[2] >= 4) else 1.0
+        cutout = target.cutout
+        if (
+            cutout is not None
+            and cutout.enabled
+            and cutout.remove_background
+            and target.matte is not None
+            and target.matte.size > 0
+        ):
+            matte = target.matte
+            mh, mw = matte.shape[:2]
+            mx = min(mw - 1, max(0, int(clip_u * mw)))
+            my = min(mh - 1, max(0, int(clip_v * mh)))
+            m_val = float(matte[my, mx, 0] if matte.ndim == 3 else matte[my, mx]) / 255.0
+            lo = float(cutout.matte_threshold) - 0.1
+            alpha *= min(1.0, max(0.0, (m_val - lo) * 5.0))
+        return alpha
+
+    def refresh_live_transforms(self) -> None:
+        """Re-composite cached video layers + callouts synchronously during live drag."""
+        if self._project is None:
+            return
+        if self._playing or self._cached_video_frame is None:
+            self.request_refresh()
+            return
+
+        ts_key, cached_canvas, cached_video_layers = self._cached_video_frame
+        canvas_size = self._project.resolution.dimensions
+        t = self._playhead_sec
+        if abs(ts_key - round(t, 6)) > 1e-6 or cached_canvas != canvas_size:
+            self.request_refresh()
+            return
+
+        active_clips: list[Any] = []
+        for track in self._project.tracks:
+            if track.kind is not TrackKind.VIDEO or not track.visible:
+                continue
+            for clip in sorted(track.clips, key=lambda c: (c.timeline_start, c.id)):
+                if is_clip_active_at_time(clip, t, track.clips):
+                    active_clips.append(clip)
+
+        cached_by_id = {
+            layer.source_clip_id: layer
+            for layer in cached_video_layers
+            if layer.source_clip_id is not None
+        }
+        updated_layers: list[LayerFrame] = []
+        for clip in active_clips:
+            op = evaluate_clip_opacity(clip, t)
+            if op <= 0.0:
+                continue
+            base_layer = cached_by_id.get(clip.id)
+            if base_layer is None:
+                self.request_refresh()
+                return
+            updated_layers.append(
+                replace(
+                    base_layer,
+                    blend_mode=clip.blend_mode,
+                    opacity=op,
+                    transform=evaluate_clip_transform(clip, t),
+                    color_grade=clip.color_grade,
+                    video_fx=clip.video_fx,
+                )
+            )
+
+        updated_layers.extend(build_callout_layer_frames(self._project, t))
+        if self._use_cpu_fallback:
+            self._cpu_canvas.set_frame_layers(updated_layers, canvas_size)
+        else:
+            self._gl_canvas.set_frame_layers(updated_layers, canvas_size)
+
     def register_proxy(self, source_path: str, proxy_path: str) -> None:
         """Hot-swap a finished upright editing proxy into the preview decoder."""
+        self._cached_video_frame = None
         self._worker.register_proxy(source_path, proxy_path)
 
     def register_retimed_proxy(self, cache_key: Any, proxy_path: str) -> None:
         """Hot-swap a finished retimed/reversed preview cache and refresh frame."""
+        self._cached_video_frame = None
         self._worker.register_retimed_proxy(cache_key, proxy_path)
         self.request_refresh()
 
     def set_use_proxies(self, enabled: bool) -> None:
         """Toggle fast editing proxy decoding and refresh preview."""
+        self._cached_video_frame = None
         self._worker.set_use_proxies(enabled)
         self.request_refresh()
 
@@ -483,6 +598,16 @@ class PreviewPanel(QFrame):
     ) -> None:
         if gen_id < self._generation_id:
             return
+        if not self._playing and isinstance(layers, list):
+            self._cached_video_frame = (
+                round(self._playhead_sec, 6),
+                canvas_size,
+                [
+                    layer
+                    for layer in layers
+                    if isinstance(layer, LayerFrame) and layer.source_clip_id is not None
+                ],
+            )
         if self._use_cpu_fallback:
             if cpu_rgba is not None:
                 self._cpu_canvas.set_composited_rgba(cpu_rgba, canvas_size)
